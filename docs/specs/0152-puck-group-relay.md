@@ -131,11 +131,12 @@ sequenceDiagram
 
 ### 5.4 1:1 优先，被打断的群唤醒回队
 
-`Module.message` 继续可以打断正在跑的大脑回合（1:1 优先）。若被打断的是群唤醒（`pending.groupID != ""` 或 `queueKey` 以 `group:` 开头）：
+`Module.message` 继续可以打断正在跑的大脑回合（1:1 优先）。若被打断的是群唤醒（`pending.groupID != ""` 或 `queueKey` 以 `group:` 开头），是否回队取决于这一跳有没有已经成功的 `post_group`：
 
-1. 不要丢掉那条 @。把对应的 `brain_wakes` 写回队列，`NotBefore` 设为现在（仍受群唤醒间隔约束），`DedupeKey` 保持不变以便合并重复结论。
-2. 1:1 回合结束后，现有 `finishBrainTurnMessage` 里的 `pumpAssistant` 会投递这条回队的唤醒。
+1. **尚未成功 `post_group`**：不要丢掉那条 @。把对应的 `brain_wakes` 写回队列，`NotBefore` 设为现在（仍受群唤醒间隔约束），`DedupeKey` 保持不变以便合并重复结论。1:1 回合结束后，现有 `finishBrainTurnMessage` 里的 `pumpAssistant` 会投递这条回队的唤醒。
+2. **已经成功 `post_group`**：**不要**把这条唤醒写回 `brain_wakes`。群里那一条发言和下一位的唤醒已经生效，回队会造成第二次 `post_group`、下一位被叫醒两次。本回合还没做完的工作（未完成的执行会话、未写完的结论等）记入该 Bot 自己的 `bot_tasks` 或未归属 inbox，由现有 `scheduleBotQueue` 在空闲后处理，不再当作同一条群唤醒重跑。
 3. 群唤醒不得反过来打断 1:1。这是相对 0146 §3.3 的行为反转。
+4. 大脑空闲且队列里同时有 1:1 inbox 唤醒（`queue:inbox:` / `source='conversation'`）和群唤醒（`group:`）时，先投 1:1 inbox，再投群唤醒。
 
 ## 6. 工具契约（工具集 14）
 
@@ -152,7 +153,13 @@ sequenceDiagram
 | `chainKey` | 可选。省略时继承本回合唤醒所关联的链；本回合不是群唤醒且群里又没有可继承的链时，不建链、不记跳数 |
 | `output` | 可选，枚举 `none` / `commit` / `pr_state` / `verdict`，默认 `none` |
 
-成功：`{messageId, groupId, posted: true, mentions, chainKey, hop}`。随后按 5.1 的同一套规则写 inbox、enqueue wake，并按 §8 记跳数。`text` 里的 @ 与解析规则相同。
+成功：`{messageId, groupId, posted: true, mentions, chainKey, hop, wakeId}`。随后按 5.1 的同一套规则写 inbox、enqueue wake，并按 §8 记跳数。`text` 里的 @ 与解析规则相同。
+
+`post_group` 对同一次唤醒幂等，键是本次投递的 `BrainWake.ID`（`wakeId`）：
+
+- 同一 `wakeId` 里第一次成功的调用写入恰好一条 `group_messages`，并只按这一条正文解析 @。
+- 同一 `wakeId` 里再调用，返回同一个 `messageId` 和 `posted: true`，不新增群消息，也不再 enqueue 任何唤醒。
+- 每个目标成员在同一 `wakeId` 下最多被唤醒一次，即使正文里被 @ 了多次，或同一唤醒里发生了重复调用。
 
 此工具不得进入执行会话的工具集。旧的 `send_message` 保持 1:1，不增加目标助理字段。
 
@@ -170,7 +177,9 @@ P1 / P2 忽略该字段，行为与现在完全一样：`Handler.bootstrapStart`
 
 ## 7. 数据模型（schema 14）
 
-当前已发布的 `storeSchemaVersion` 是 13。本稿把库升到 14，工具集升到 14。这是两个计数。高于本二进制的 `user_version` 仍按 `store.go` 拒绝打开。升级在一个事务里完成，失败则回滚，版本号保持 13。已有的 `internal/puck/memory_test.go` 把 14 当作「比受支持版本更新」的探针，实现时要改到 15。
+当前已发布的 `storeSchemaVersion` 是 13。本稿把库升到 14，工具集升到 14。这是两个计数。高于本二进制的 `user_version` 仍按 `store.go` 拒绝打开。已有的 `internal/puck/memory_test.go` 把 14 当作「比受支持版本更新」的探针，实现时要改到 15。
+
+全部 DDL、把旧 `bot_inbox` 迁入新表、以及其它 schema 14 的改动，必须在**同一个事务**里完成；`PRAGMA user_version = 14` 是该事务的最后一步，只有提交成功后版本号才变成 14。中途任何一步失败都整笔回滚：`user_version` 保持 13，`bot_inbox` 的行数和每一行内容与迁移前逐字相同。验收用故障注入覆盖「重建 inbox 之后、提交之前」失败的路径。正常迁移则断言：迁移前所有 1:1 inbox 行迁入后 `source='conversation'`、`group_id=''`，行数不变，`(assistant_id, message_id)` 对应关系不变。
 
 ### 7.1 `bot_inbox`
 
@@ -235,9 +244,12 @@ CREATE TABLE group_relay_chains (
 1. **跳数上限**：一条链默认最多 6 跳（群可改 `hop_cap`）。Walk 的发言不计跳。Bot 被群 @ 唤醒后，只要在群里 `post_group`（无论是否再次 @ 别人），计一跳。
 2. **连续无产出**：`output` 只有 `commit`（有新 commit）、`pr_state`（PR 状态变化）、`verdict`（新的验收结论）算有产出，该跳把 `idle_hops` 清零；`none` 则 `idle_hops+1`。连续 2 跳都是 `none`，停下来在群里 @Walk，链 `status='stopped'`，不再唤醒成员。
 
-停下之后，Walk 在该群的下一句回复（带或不带 @）从**当前这一跳**接着走：链重新 `active`，`hop_count` 与 `idle_hops` 清零。若 Walk 点名了某位成员，只叫醒该成员；否则叫醒停下前的 `last_assistant_id`。
+停下之后，Walk 如何把链接上，取决于他的回复能不能唯一确定一条 `stopped` 链：
 
-`group:` 唤醒不使用 5 分钟的 `wakeTaskInterval`。比照 `nextWakeTimeLocked` 里对 `queue:inbox:` 已有的短间隔特例，新增 `wakeGroupInterval`，默认 2 秒。群唤醒使用单独的全局窗口（默认每分钟 20 次），不要和任务事件的 6 次/分钟挤在一起。刷屏主要靠链预算和总开关，不靠 5 分钟间隔。
+- 回复里写了可唯一对应的 `chain_key`（或 issue / PR 标识），只恢复那一条：重新 `active`，`hop_count` 与 `idle_hops` 清零，从当前这一跳接着走。若同时 @ 了某位成员，只叫醒该成员；否则叫醒该链的 `last_assistant_id`。
+- **不带 @、正文也指不出唯一一条链**时：该群恰好有一条 `stopped` 链，才按上款恢复。若该群有多于一条 `stopped` 链，**一条都不恢复**，由 Relay 在群里发一条提示，请 Walk 点名要接上的那一条。Walk 随后点名后，只恢复被点名的那一条。
+
+`group:` 唤醒不使用 5 分钟的 `wakeTaskInterval`。比照 `nextWakeTimeLocked` 里对 `queue:inbox:` 已有的短间隔特例，新增 `wakeGroupInterval`，默认 2 秒。群唤醒使用单独的全局窗口（默认每分钟 20 次），不要和任务事件的 6 次/分钟挤在一起。超过每分钟 20 次的群唤醒必须推迟（写入或更新 `NotBefore`），**不得丢弃**。刷屏主要靠链预算和总开关，不靠 5 分钟间隔。用可注入的时钟（fake clock）覆盖这套限频与定时器，见 §10 与 §14.6。
 
 ## 9. 合并与打 tag（扩展 0138）
 
@@ -256,9 +268,11 @@ CREATE TABLE group_relay_chains (
 
 本稿把这一秒轮询换成：
 
-1. 回合结束：沿用现有 `finishBrainTurnMessage` → `pumpAssistant`（已经是事件驱动）。
-2. `NotBefore` 到期：维护一个定时器，设到当前未投递唤醒里最早的 `NotBefore`，到点只泵该助理。
+1. 回合结束：沿用现有 `finishBrainTurnMessage` → `pumpAssistant`（已经是事件驱动）。大脑刚空闲、队列里同时有 1:1 inbox 和群唤醒时，先投 1:1 inbox，再投 `group:` 唤醒（与 §5.4 第 4 款一致）。
+2. `NotBefore` 到期：维护一个定时器，设到当前未投递唤醒里最早的 `NotBefore`，到点只泵该助理。超过每分钟 20 次窗口的群唤醒只更新 `NotBefore`、留在队列里，不得删除。
 3. 不再用 1 秒 `ticker` 做 `pumpAll`。设备重新上线仍走现有的 `DeviceStatus` → `reconcileDevice`。
+4. Relay 重启后，必须根据库里尚未投递的 `brain_wakes.not_before` 重新设置定时器（re-arm），不得丢掉已推迟的唤醒，也不得等到下一次偶然泵才投递。
+5. 群 @ 到达时目标成员的 Agent（大脑所在设备）离线：唤醒仍然入库，不当场失败丢弃。设备重新上线后经 `reconcileDevice`（或与之等价的重订阅／补拉）投递**恰好一次**。
 
 ## 11. Harness
 
@@ -303,7 +317,9 @@ Schema 14 的回滚必须按下列步骤执行，没有就地 14→13 降级迁�
 ### 14.2 puck-e2e 无头打断用例（P1，`-fake` 与真实 Codex 都跑）
 
 - **群 @ 到达时大脑正在跑 1:1 回合**：向该成员的 1:1 发出并确认回合已开始后，再在群里 @ 该成员。1:1 回合不被 `puck.brain.turn.interrupt`，该回合里的工具调用不丢、能正常结束；这条群 @ 进入 `brain_wakes` 排队，不当场投递；1:1 结束后这条唤醒被投递恰好一次。
-- **1:1 用户消息打断正在进行的群唤醒回合**：该 @ 被写回 `brain_wakes` 重新排队，消息不丢；1:1 结束后这条唤醒被投递恰好一次，不因回队而产生第二次投递或两条群回复。
+- **1:1 用户消息打断尚未 `post_group` 的群唤醒回合**：该 @ 被写回 `brain_wakes` 重新排队，消息不丢；1:1 结束后这条唤醒被投递恰好一次，随后群里恰好一条 `post_group`，下一位被点名的 Bot 恰好被唤醒一次，不因回队而产生第二次投递或两条群回复。
+- **1:1 用户消息打断已经成功 `post_group` 的群唤醒回合**：这条唤醒**不得**回队。群里始终只有那一条发言，下一位被点名的 Bot 始终只被唤醒一次。未做完的工作进入该 Bot 自己的 `bot_tasks` 或未归属 inbox，不得再以同一条群唤醒重跑。
+- **空闲时的投递顺序**：大脑结束回合时，队列里同时挂着一条 1:1 inbox 唤醒和一条群唤醒，必须先投 1:1 inbox，再投群唤醒，两条都恰好一次。
 
 ### 14.3 唤醒边界（P1）
 
@@ -317,7 +333,9 @@ Schema 14 的回滚必须按下列步骤执行，没有就地 14→13 降级迁�
 
 - 跳数到达 6 后，再一次 `post_group` 不得唤醒任何成员；链变为 `stopped`，并在群里 @Walk **恰好一次**（不得连续发两条停下通知）。
 - 连续 2 跳 `output=none` 时同样停下，并在群里 @Walk **恰好一次**。跳数上限与连续无产出两条同时满足时，也只 @Walk 一次。
-- Walk 在该群回复（带或不带 @）之后：链重新 `active`，`hop_count` 与 `idle_hops` 都清零，从当前这一跳继续，而不是从头再跑一遍。
+- **自报产出夹具**（§15 第 2 条已接受的风险）：两个 Bot 每一跳都把 `output` 报成 `commit`、`pr_state` 或 `verdict`（虚报有产出，连续无产出口不会触发）。链仍然必须在第 6 跳停下，并只 @Walk 一次，不得因为自报有产出而无限转下去。
+- Walk 的回复能唯一确定一条 `stopped` 链时：该链重新 `active`，`hop_count` 与 `idle_hops` 都清零，从当前这一跳继续，而不是从头再跑一遍。
+- Walk **不带 @**、正文也指不出唯一一条链：该群恰好一条 `stopped` 链时按上款恢复；该群有多于一条 `stopped` 链时，**一条都不恢复**，群里出现请 Walk 点名要接上哪一条的提示。
 
 ### 14.5 跨 Bot 交接（P1）
 
@@ -328,6 +346,9 @@ Schema 14 的回滚必须按下列步骤执行，没有就地 14→13 降级迁�
 ### 14.6 Relay 在队列中途重启（P1 起；链字段在 P2 一并覆盖）
 
 - 一条尚未投递的 `group:` `brain_wakes` 留在库里时重启 Relay（进程退出再拉起，打开同一份 Puck SQLite）。重启后该行仍在，字段不变；大脑空闲后被投递恰好一次，不丢也不因重启多投一次。
+- **用 fake clock**：同一助理在一分钟窗口内第 21 条及之后的群唤醒必须推迟（`NotBefore` 落到窗口之后），队列里还在，不得被删除或静默丢弃；时间推进到 `NotBefore` 后再投递恰好一次。
+- Relay 重启时若库里有未来的 `NotBefore`：定时器必须按这些值重新设置（re-arm）。把时钟拨到该时刻后，唤醒被投递恰好一次，不必再等下一轮偶然的泵。
+- 目标成员的 Agent 离线时向群里 @ 该成员：唤醒入库；Agent 重新上线后经 `reconcileDevice`（或等价路径）投递恰好一次，不得在离线期间丢弃，也不得在重连后投两次。
 - P2：重启前后 `group_relay_chains` 的 `chain_key`、`hop_count`、`idle_hops`、`status`、`last_message_id` 与停机前一致；已 `stopped` 的链重启后不会自行恢复为 `active`。
 
 ### 14.7 Schema 14 回滚（P1，QA 必须按 §13 真实演练）
@@ -335,6 +356,8 @@ Schema 14 的回滚必须按下列步骤执行，没有就地 14→13 降级迁�
 - 旧 Relay（`storeSchemaVersion=13`）只接受 schema 13：用已经升到 14 的库文件启动旧二进制必须被拒绝，库不被改写。
 - 回滚必须先恢复升级前的 DB13 备份，确认 `user_version=13`，再启动旧 Relay；跳过恢复、直接用 14 的库开旧 Relay 不能成功。
 - 恢复 DB13 并启动旧 Relay 之后，库可读写，群消息发送不因这次回滚而崩溃。
+- **迁移原子性（故障注入）**：在「重建 `bot_inbox` 之后、提交事务之前」注入失败。结束后 `PRAGMA user_version` 仍为 13，`bot_inbox` 的行数和每一行内容与迁移前逐字相同。不得留下半迁完的新表或只写了一半的 `source` 列。
+- **正常迁移**：一份含有若干 1:1 inbox 行的 schema 13 库打开后变为 14；这些行全部存在，且 `source='conversation'`、`group_id=''`，行数与 `(assistant_id, message_id)` 对应关系不变。
 
 ### 14.8 其它行为
 
@@ -348,6 +371,6 @@ Schema 14 的回滚必须按下列步骤执行，没有就地 14→13 降级迁�
 ## 15. 未决问题
 
 1. 仓库动作规则要不要额外绑定设备，防止同一 Bot 在另一台机器上对同名克隆仓库执行。默认不绑定，如需收紧可在批准前改成「仓库 + 设备」。
-2. `output` 先采信 Bot 在 `post_group` 里申报的值，验收用夹具覆盖。是否在 P2 用 watch 摘要交叉校验，留给实现时看误报情况再决定，不阻塞批准。
+2. ~~`output` 是否要用 watch 摘要交叉校验。~~ **已接受**：继续采信 Bot 在 `post_group` 里自报的 `output`，P2 不做交叉校验。误报由 §14.4 的夹具约束——两个 Bot 每一跳都虚报有产出时，链仍在第 6 跳停下并只 @Walk 一次。
 3. P3 的 Claude Code 适配用 CLI 还是 SDK，开工前用探针确认。
 4. 群唤醒注入 40 条是否够用。不够只改这个数字，不在代码里另设隐藏上限。
