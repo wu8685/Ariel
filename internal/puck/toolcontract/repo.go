@@ -44,7 +44,9 @@ func NormalizeRepo(raw string) (RepoReference, error) {
 	case strings.HasPrefix(lower, "git@") && strings.Contains(input, ":"):
 		host, path, _ = strings.Cut(input[len("git@"):], ":")
 		host = strings.ToLower(host)
-	case strings.HasPrefix(lower, "ssh://"), strings.HasPrefix(lower, "http://"), strings.HasPrefix(lower, "https://"):
+	case strings.HasPrefix(lower, "http://"):
+		return RepoReference{}, repoError("INVALID_ARGUMENT", "repo URL must use https")
+	case strings.HasPrefix(lower, "ssh://"), strings.HasPrefix(lower, "https://"):
 		parsed, err := url.Parse(input)
 		if err != nil {
 			return RepoReference{}, repoError("INVALID_ARGUMENT", "repo URL is invalid")

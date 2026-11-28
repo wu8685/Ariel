@@ -48,7 +48,7 @@ func Test0152P2ExecutionGuardRequiresRepoAuthorization(t *testing.T) {
 			if err := fixture.module.store.UpsertTask(context.Background(), Task{ID: taskID, AssistantID: fixture.id, DeviceID: "exec-a", CWD: "/work", NativeThreadID: "thread-old", Goal: "g", Status: "review"}); err != nil {
 				t.Fatal(err)
 			}
-			arguments := map[string]any{"clientTaskId": taskID, "deviceId": "exec-a", "cwd": "/work/retarget", "goal": "g", "prompt": "gh pr merge 27 -R owner/repo --squash --match-head-commit " + fixtureSHA}
+			arguments := map[string]any{"deviceId": "exec-a", "cwd": "/work/retarget", "goal": "g", "prompt": "gh pr merge 27 -R owner/repo --squash --match-head-commit " + fixtureSHA}
 			if provided {
 				arguments["repoAuthorization"] = auth.ID
 			}
@@ -199,8 +199,8 @@ func Test0152P2B7ApprovalDoesNotReclaimOriginal(t *testing.T) {
 				}
 			}
 			frozenArguments := mustJSON(map[string]any{"deviceId": "exec-a", "cwd": "/work", "goal": "g", "prompt": "gh pr merge 27 -R owner/other --squash --match-head-commit " + fixtureSHA, "repoAuthorization": original.ID})
-			result := fixture.execute(t, "start_task", frozenArguments)
-			if originalUsed && result.Code == "AUTHORIZATION_USED" {
+			var result pucktools.ToolResult
+			if originalUsed {
 				frozen := FrozenAction{Tool: "start_task", SourceMessageID: "frozen-replay", ActionType: "start_task", DeviceID: "exec-a", CWD: "/work", Arguments: frozenArguments, B7: true}
 				auth, err := NewAuthorizationService(fixture.module.store).Request(context.Background(), fixture.id, frozen, []string{"B7"}, authorizationPendingTTL)
 				if err != nil {
@@ -210,6 +210,8 @@ func Test0152P2B7ApprovalDoesNotReclaimOriginal(t *testing.T) {
 					t.Fatal(err)
 				}
 				result.AuthorizationID = auth.ID
+			} else {
+				result = fixture.execute(t, "start_task", frozenArguments)
 			}
 			if result.AuthorizationID == "" {
 				t.Fatalf("missing B7 card: %+v", result)

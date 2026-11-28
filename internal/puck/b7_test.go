@@ -71,6 +71,8 @@ func TestB7CommandParserTable(t *testing.T) {
 		"gh release create v1 -R owner/repo --target " + sha + "; gh pr merge 27 -R owner/repo --squash --match-head-commit " + sha,
 		"cat <<'EOF'\ngh pr merge 27 -R owner/repo --squash --match-head-commit " + sha + "\nEOF",
 		"gh pr merge https://github.com/owner/repo/pull/27 -R owner/other --squash --match-head-commit " + sha,
+		"gh pr merge https://github.com/owner/repo/pull/27 28 -R owner/repo --squash --match-head-commit " + sha,
+		"gh pr merge 28 -R https://github.com/owner/repo/pull/27 --squash --match-head-commit " + sha,
 	}
 	for _, prompt := range cardOnly {
 		t.Run("card_"+prompt, func(t *testing.T) {
