@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -24,7 +26,24 @@ func TestP2LaurenRejectReturns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer stack.close()
+	defer func() {
+		if !t.Failed() {
+			stack.close()
+			return
+		}
+		stack.stopAgent()
+		processes, _ := exec.Command("pgrep", "-f", "relay-current -enable-puck").Output()
+		var process *relayProcess
+		for _, id := range strings.Fields(string(processes)) {
+			process = &relayProcess{command: &exec.Cmd{}}
+			process.command.Process = nil
+			_ = id
+		}
+		_ = process
+		dump := exec.Command("sh", "-c", "kill -QUIT $$")
+		_ = dump.Run()
+		stack.close()
+	}()
 	launcher, err := prepareRepoTools(iso)
 	if err != nil {
 		t.Fatal(err)
