@@ -19,7 +19,7 @@
 | R7 | merge 规则不放行 tag | `Test0152P2RepoRuleMatchesBotActionRepoOnly` | `0152-P2-LaurenFlow/tag-still-card-after-merge-rule`、`second-tag-still-card` |
 | R8 | 撤销后恢复弹卡 | `Test0152P2RepoRuleMatchesBotActionRepoOnly` | `0152-P2-LaurenFlow/revocation-restores-card` |
 | R9 | 旧设备＋目录 merge 规则不放行仓库动作 | `Test0152P2LegacyCWDRuleNeverApprovesRepoAction` | — |
-| R10 | 决定接口忽略伪造作用域，使用冻结对象 | `Test0152P2DecideIgnoresForgedScope` | — |
+| R10 | 决定接口忽略伪造作用域，使用冻结对象并复算 action_hash | `Test0152P2DecideIgnoresForgedScope`、`Test0152P2FrozenActionHashChecked` | — |
 | R11 | reject 一次唤醒且不建规则 | `Test0152P2DecisionWakesBrainExactlyOnce` | — |
 | R12 | expired 一次唤醒 | `Test0152P2DecisionWakesBrainExactlyOnce` | — |
 | R13 | 精确别名黑名单报 `REPO_ACTION_UNSUPPORTED` | `Test0152P2ActionWhitelistExactMatch` | — |
@@ -40,7 +40,7 @@
 | A4 | Bot、动作、repo、PR、SHA、tag、target 逐项不符不转发；终态错误无卡，mismatch 建独立 B7 卡 | `Test0152P2ClaimConditions` | — |
 | A5 | Forward 前 used 已持久化 | `Test0152P2ClaimBeforeForward` | — |
 | A6 | 六种确定未送达码释放，期限不变且能再次领用 | `Test0152P2ReleaseWhitelist` | — |
-| A7 | 未知、空码及非白名单码保留 used，返回授权 id | `Test0152P2ReleaseWhitelist` | — |
+| A7 | 未知、空码及非白名单码保留 used，返回授权 id 并要求先在 GitHub 核实结果 | `Test0152P2ReleaseWhitelist` | — |
 | A8 | fake clock 的截止时刻前 1ms 与相等边界，批准就地过期 | `Test0152P2ExpiryBoundaryFakeClock` | — |
 | A9 | 撤销使未用授权过期，撤销／领用并发只有两种合法次序 | `Test0152P2RevokeBetweenIssueAndUse` | —；必须带 `-race` |
 | A10 | release 仅匹配本次 claim_token | `Test0152P2ReleaseOwnTokenOnly` | — |
@@ -77,7 +77,7 @@
 | G5 | send_turn、自动并入、目标重建与现有任务幂等路径 | `Test0152P2ExecutionGuardRequiresRepoAuthorization` | — |
 | G6 | 普通 prompt 的 0138 回归，handoff 历史不参与 B7 | `Test0152P2ExecutionGuardRequiresRepoAuthorization`、`TestB7HistoricalPromptsFalsePositiveRate` | 既有全量场景 |
 | G7 | 跨 PR、repo、Bot 复用不能执行 | `Test0152P2CrossAuthorizationReuse`、`Test0152P2ClaimConditions` | — |
-| G8 | 命令族与 shell 切分表；仅明确形态可满足；附件只拒绝 | `TestB7CommandParserTable` | —；必须带 `-race` |
+| G8 | 命令族与 shell 切分表；仅明确形态可满足；附件只拒绝（含命令串联）；拒绝有歧义的重复 repo、PR、SHA、HTTP 方法参数 | `TestB7CommandParserTable` | —；必须带 `-race` |
 | G9 | 动词＋对象正反例，testdata 历史负例误报为零 | `TestB7NaturalLanguageIntents`、`TestB7HistoricalPromptsFalsePositiveRate` | — |
 | G10 | B7 不查目录规则，always 被拒 | `Test0152P2GuardSkipsDeviceDirRules` | — |
 | G11 | 冻结 JSON 保留 repoAuthorization | `Test0152P2FrozenArgumentsKeepRepoAuthorization` | — |
@@ -95,7 +95,7 @@
 | S1 | 107 行回填、旧规则不变、CHECK、consumed→used、完整性 | `TestMigrate14To15PreservesRulesAndEnforcesCheck` | — |
 | S2 | 基线拒绝 DB15，文件 digest 不变，恢复 DB14 后旧 Relay 读写成功 | — | `0152-P2-Rollback/db14-online-backup`、`db15-created`、`baseline-rejects-db15-without-rewrite`、`restore-db14-baseline-read-write` |
 | S3 | 独立 Relay 进程退出／再启动，保留唤醒，Agent 重连后 Brain 接受一次 | `Test0152P2CrashAfterDecideRedelivers` | `0152-P2-WakeRestart/wake-retained-across-process-exit`、`restart-wake-exactly-once` |
-| S4 | fresh、13→15、14→15 的 sqlite_master、index_list、FK 完全一致 | `TestSchemaFreshEqualsMigrated15` | — |
+| S4 | fresh、13→15、14→15 的全库 sqlite_master、index_list、FK 完全一致；13 fixture 不含 14 的群接力表 | `TestSchemaFreshEqualsMigrated15` | — |
 | S5 | 每个迁移注入点含 DROP／RENAME 之间整体回滚，重开可迁移 | `TestMigrate14To15FaultInjection` | — |
 | S6 | 在途 pending／approved 过期，decision 写 schema_upgrade，删除 Bot／execution 无唤醒 | `TestMigrate14To15ExpiresInFlightAuthorizations` | — |
 
@@ -123,6 +123,8 @@
 既有 `0152-R` 继续专门覆盖 DB13／DB14：DB13 二进制为 `1a8612ad`，升级二进制固定为 `e1c4ad3`，保留原 `schema14` 与 `old-rejects14-without-rewrite` 检查。新的 DB14／DB15 边界交给 P2-Rollback。
 
 fake 与真实 Codex 使用同一套本地 fake `gh`／`git`。工具只加入隔离 Agent 的 PATH，不修改系统 PATH。账本保留完整 argv、cwd，以及允许的 GH_REPO／GH_HOST；不记录凭据变量。git 的 push／创建 tag／merge 仅记录后返回成功，普通子命令跳过包装目录寻找真实 git。fakecodex 只有执行线程能调用这些命令，Brain 提示不会直接写账本。
+
+`TestGitInterceptionTable` 包含 `git -C`、`-c`、`--git-dir`、`--work-tree` 后的写操作；`TestRealGitLookupSkipsOwnExecutable` 用文件身份排除包装器自身，避免相对 argv[0] 导致递归执行。`TestClientCallTimeoutDoesNotReplayMutation` 确认 harness 超时不会自动重放决定请求。`TestP2LaurenRejectReturns` 固定完整 fake Lauren 流程，第二次 tag 的 id 与 pending 状态在同一次读取中取得。
 
 真实 Codex 档使用默认本机配置的无头 app-server；UI 为无头 Playwright。P2 检查只比较账本、卡片数、授权状态、唤醒数和群消息数，不比较模型正文。
 
