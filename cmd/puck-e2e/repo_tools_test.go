@@ -46,6 +46,10 @@ func TestRepoToolsScopeToIsolatedAgent(t *testing.T) {
 	if strings.TrimSpace(string(output)) != want {
 		t.Fatal("isolated Agent did not receive the fake repository tools")
 	}
+	body, err := os.ReadFile(launcher)
+	if err != nil || !strings.Contains(string(body), "unset GH_TOKEN GITHUB_TOKEN") || !strings.Contains(string(body), "shell_environment_policy.set.PATH") {
+		t.Fatal("isolated launcher does not enforce the repository-tool boundary")
+	}
 }
 
 func TestRepoLedgerMatchesEachUsedAuthorizationOnce(t *testing.T) {
