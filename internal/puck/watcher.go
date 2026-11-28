@@ -536,6 +536,9 @@ func (m *Module) pumpLocked(ctx context.Context, assistantID string) {
 		now := m.now()
 		index := -1
 		for i := range wakes {
+			if suspended, err := m.store.groupTaskWakeSuspended(ctx, wakes[i]); err != nil || suspended {
+				continue
+			}
 			if wakes[i].NotBefore.After(now) {
 				continue
 			}
@@ -620,17 +623,22 @@ func (m *Module) deliverWakeLocked(ctx context.Context, wake BrainWake) bool {
 }
 
 func (m *Module) deliverGroupWakeLocked(ctx context.Context, wake BrainWake, groupID, messageID, chainKey string) bool {
-	if chainKey != "" {
-		var status string
-		err := m.store.db.QueryRowContext(ctx, `SELECT status FROM group_relay_chains WHERE group_id=? AND chain_key=?`, groupID, chainKey).Scan(&status)
-		if err != nil {
+	if chainKey == "" {
+		return false
+	}
+	var status string
+	err := m.store.db.QueryRowContext(ctx, `SELECT status FROM group_relay_chains WHERE group_id=? AND chain_key=?`, groupID, chainKey).Scan(&status)
+	if err != nil {
+		return false
+	}
+	if status == "stopped" {
+		if !strings.HasPrefix(wake.TaskKey, "group:") {
+			_ = m.store.UpsertBrainWake(ctx, wake)
 			return false
 		}
-		if status == "stopped" {
-			_ = m.store.DeleteBrainWake(ctx, wake.ID)
-			_, _ = m.store.db.ExecContext(ctx, `DELETE FROM bot_inbox WHERE assistant_id=? AND source='group' AND message_id=?`, wake.AssistantID, messageID)
-			return true
-		}
+		_ = m.store.DeleteBrainWake(ctx, wake.ID)
+		_, _ = m.store.db.ExecContext(ctx, `DELETE FROM bot_inbox WHERE assistant_id=? AND source='group' AND message_id=?`, wake.AssistantID, messageID)
+		return true
 	}
 	assistant, err := m.store.Assistant(ctx, wake.AssistantID)
 	if err != nil || !m.brainReady(assistant.BrainDeviceID) || assistant.BrainThreadID == "" {

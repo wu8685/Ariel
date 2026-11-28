@@ -15,8 +15,13 @@ import (
 
 func groupFixture(t *testing.T) (*Module, *fakeModuleBridge, Group) {
 	t.Helper()
+	return groupFixtureWithClock(t, realWakeClock{})
+}
+
+func groupFixtureWithClock(t *testing.T, clock WakeClock) (*Module, *fakeModuleBridge, Group) {
+	t.Helper()
 	bridge := &fakeModuleBridge{}
-	module, err := NewModule(t.TempDir(), bridge)
+	module, err := NewModuleWithClock(t.TempDir(), bridge, clock)
 	if err != nil {
 		t.Fatal(err)
 	}

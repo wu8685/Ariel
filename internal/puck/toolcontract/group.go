@@ -16,7 +16,7 @@ type PostGroupRequest struct {
 func groupDefinition() Definition {
 	return Definition{
 		Name:        "post_group",
-		Description: "在自己加入的小组发言；用 @成员名称或 @助理标识接力。同一次唤醒只会成功发出一条消息，重复调用返回原结果。chainKey 使用稳定的 issue 或 PR 标识；省略则继承当前接力。output 如实填写本跳的新产出，没有则填 none。执行子会话不能使用此工具。",
+		Description: "在自己加入的小组发言；用 @成员名称或 @助理标识接力。同一次唤醒只会成功发出一条消息，重复调用返回原结果。群唤醒及其任务结果只能向来源群发言，跨群返回 WAKE_GROUP_MISMATCH；chainKey 强制继承来源链，填写其它值也不会重置预算。没有群来源时可指定稳定的 issue 或 PR 标识；省略且无法唯一继承时，带有效 @ 的发言自动建链并计第 1 跳。普通私聊回合可向不同所属群发言，各群内分别幂等。output 如实填写本跳的新产出，没有则填 none。执行子会话不能使用此工具。",
 		InputSchema: map[string]any{
 			"type": "object", "additionalProperties": false, "required": []string{"groupId", "text"},
 			"properties": map[string]any{

@@ -54,6 +54,9 @@ func (m *Module) armWakeTimerLocked(ctx context.Context) {
 			continue
 		}
 		for _, wake := range wakes {
+			if suspended, err := m.store.groupTaskWakeSuspended(ctx, wake); err != nil || suspended {
+				continue
+			}
 			if target == "" || wake.NotBefore.Before(next) {
 				target, next = id, wake.NotBefore
 			}

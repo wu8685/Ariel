@@ -351,10 +351,19 @@ func (r *runner) scenario0152Restart() ScenarioResult {
 	_, inboxErr := db.Exec(`INSERT INTO bot_inbox(assistant_id,source,message_id,group_id,created_at) VALUES(?,'group',?,?,?)`, fixture.second, stoppedMessage, fixture.group, future)
 	_, stoppedWakeErr := db.Exec(`INSERT INTO brain_wakes(id,assistant_id,task_key,dedupe_key,status,summary,not_before,created_at)
 		VALUES(?,?,?,?,'group_mention','',?,?)`, newID(), fixture.second, "group:"+stoppedMessage, "group:"+stoppedMessage+":"+fixture.second, future, future)
+	resultTask := newID()
+	_, taskErr := db.Exec(`INSERT INTO tasks(task_id,assistant_id,device_id,cwd,native_thread_id,goal,status,source_message_id,source,created_at,updated_at)
+		VALUES(?,?,'fixture','fixture','','fixture','review',?,'group',?,?)`, resultTask, fixture.second, stoppedMessage, future, future)
+	_, taskOriginErr := db.Exec(`INSERT INTO task_group_context(task_id,group_id,message_id,chain_key) VALUES(?,?,?,'restart-stopped')`, resultTask, fixture.group, stoppedMessage)
+	_, resultWakeErr := db.Exec(`INSERT INTO brain_wakes(id,assistant_id,task_key,dedupe_key,status,summary,not_before,created_at)
+		VALUES(?,?,?,'completed','review','',?,?)`, newID(), fixture.second, resultTask, future, future)
+	var resultBefore string
+	resultReadErr := db.QueryRow(`SELECT id||'|'||dedupe_key||'|'||status||'|'||summary||'|'||watch_only||'|'||not_before||'|'||created_at FROM brain_wakes WHERE task_key=?`, resultTask).Scan(&resultBefore)
 	chainsBefore, chainsReadErr := read0152RestartChains(r.ctx, db, fixture.group)
 	db.Close()
 	if err != nil || wakeReadErr != nil || activeErr != nil || chainErr != nil || messageErr != nil ||
-		contextErr != nil || inboxErr != nil || stoppedWakeErr != nil || chainsReadErr != nil || len(chainsBefore) != 2 {
+		contextErr != nil || inboxErr != nil || stoppedWakeErr != nil || taskErr != nil || taskOriginErr != nil ||
+		resultWakeErr != nil || resultReadErr != nil || chainsReadErr != nil || len(chainsBefore) != 2 {
 		return passResult(id, name, append(checks, Check{Name: "defer"}))
 	}
 	r.client.Close()
@@ -387,10 +396,13 @@ func (r *runner) scenario0152Restart() ScenarioResult {
 	var after string
 	wakeReadErr = db.QueryRow(`SELECT id||'|'||dedupe_key||'|'||not_before||'|'||created_at FROM brain_wakes WHERE assistant_id=? AND task_key=?`, fixture.first, "group:"+message).Scan(&after)
 	chainsAfter, chainsReadErr := read0152RestartChains(r.ctx, db, fixture.group)
+	var resultAfter string
+	resultReadErr = db.QueryRow(`SELECT id||'|'||dedupe_key||'|'||status||'|'||summary||'|'||watch_only||'|'||not_before||'|'||created_at FROM brain_wakes WHERE task_key=?`, resultTask).Scan(&resultAfter)
 	db.Close()
 	checks = append(checks, Check{Name: "process-exit-preserves-wake", Pass: wakeReadErr == nil && before != "" && before == after})
 	checks = append(checks, Check{Name: "stopped-chain-survives", Pass: chainsReadErr == nil && chainsBefore["restart-stopped"] == chainsAfter["restart-stopped"]})
 	checks = append(checks, check0152RestartChains("restart", chainsBefore, chainsAfter, chainsReadErr)...)
+	checks = append(checks, Check{Name: "suspended-result-survives-restart", Pass: resultReadErr == nil && resultBefore != "" && resultBefore == resultAfter})
 	r.stack.listen = process.address
 	r.client, err = process.owner(r.ctx)
 	if err != nil {
@@ -424,6 +436,20 @@ func (r *runner) scenario0152Restart() ScenarioResult {
 	}
 	checks = append(checks, check0152RestartChains("stopped-after-delivery",
 		map[string]restartChainState{"restart-stopped": chainsBefore["restart-stopped"]}, stoppedAfter, chainsReadErr)...)
+	checks = append(checks, Check{Name: "stopped-result-retained-not-delivered",
+		Pass: r.groupScalar(`SELECT count(*) FROM brain_wakes WHERE task_key=?`, resultTask) == 1 &&
+			r.groupScalar(`SELECT count(*) FROM wake_log WHERE task_key=?`, resultTask) == 0})
+	resumeErr := r.groupSend(fixture, newID(), "restart-stopped @"+fixture.first+"\n"+groupAction(map[string]any{"mode": "silent"}))
+	resultDelivered := r.awaitGroup(func() bool {
+		return r.groupScalar(`SELECT count(*) FROM wake_log WHERE task_key=?`, resultTask) == 1 &&
+			r.groupScalar(`SELECT count(*) FROM brain_wakes WHERE task_key=?`, resultTask) == 0
+	})
+	time.Sleep(500 * time.Millisecond)
+	checks = append(checks, Check{Name: "resumed-result-delivered-once", Pass: resumeErr == nil && resultDelivered &&
+		r.groupScalar(`SELECT count(*) FROM wake_log WHERE task_key=?`, resultTask) == 1 &&
+		r.groupScalar(`SELECT count(*) FROM brain_wakes WHERE task_key=?`, resultTask) == 0},
+		Check{Name: "resume-never-replays-stopped-mention", Pass: r.groupScalar(`SELECT count(*) FROM wake_log WHERE task_key=?`, "group:"+stoppedMessage) == 0 &&
+			r.groupQueued(fixture.second, stoppedMessage) == 0})
 	r.client.Close()
 	return passResult(id, name, checks)
 }

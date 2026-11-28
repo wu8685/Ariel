@@ -40,7 +40,24 @@
 
 §8 的“不再 @ 别人也计跳”另由 `Test0152UnmentionedPostConsumesChainBudget` 覆盖。§14.6 的队列持久化、离线重连与限频验收保持原断言：`Test0152GroupWindowIndependentOfTaskWindow`、`Test0152FutureWakeRearmsAfterRestartWithFakeClock`，以及 `0152-G` 的 `offline-durable`、`process-exit-preserves-wake`、`not-before-blocks-early`、`reconnected-exactly-once`。
 
-本轮补验的群链实现已存在，新增断言首次直接通过；随后临时取消预算、制造重复通知、破坏恢复复位／多链判定／提示／开关，实际运行并确认对应测试失败，再还原实现。停链再次发帖同时检查持久 receipt，避免“先错误入队再被投递层清除”掩盖问题。重启 check 先有红测再实现，并在隔离 e2e 中注入错误 reactivation 验证投递后的状态断言。故障注入不进入提交，生产实现保持原样；原始失败、还原后的绿测与最终 HEAD 门禁分别留证。
+上一轮 P1b 补验的群链实现已存在，新增断言首次直接通过；随后临时取消预算、制造重复通知、破坏恢复复位／多链判定／提示／开关，实际运行并确认对应测试失败，再还原实现。停链再次发帖同时检查持久 receipt，避免“先错误入队再被投递层清除”掩盖问题。重启 check 先有红测再实现，并在隔离 e2e 中注入错误 reactivation 验证投递后的状态断言。P1b 的故障注入不进入提交；本轮 P1c 的生产修复及红绿证据见下一节。
+
+## P1c：QA 驳回修复映射
+
+本轮按 Walk 明确授权的 QA 选项修复。对应的 spec 条文提案另行交付，由外部 spec 分支同步，本仓库不修改 `docs/specs`。
+
+| QA 项目／规范章节 | 选定语义与 Go 测试 | e2e 场景／check 名 |
+| --- | --- | --- |
+| 1．换 key 绕预算；§6.1、§8、§14.4 | 群回合和群来源任务结果强制继承 canonical key，调用方不同 key 被忽略；issue→PR 不重置预算。`Test0152QACanonicalChainBudget/group`、`/group_task` 覆盖 none／verdict、其它 active 链为 0／1／2 的组合；每跳换 key，2／6 跳停止，停后换 key 仍不叫醒成员；通知一条、`@Walk` 一次 | `0152-E` 保留 `none-hop-2-delivery`、`verdict-hop-6-delivery`、两种 `*-stops`、`*-one-owner-notice`；新增 `none-rotating-key-single-budget`、`verdict-rotating-key-single-budget` |
+| 2．无链接力；§6.1、§8 | 普通 1:1 或其结果 wake：指定 key 或继承唯一 active 链；否则以该次成功消息的 `group:<messageId>` 建链并计第 1 跳。`Test0152QACanonicalChainBudget/conversation`、`/conversation_task` 覆盖无链、唯一链、多链以及 none／verdict。`Test0152QAEveryQueuedGroupWakeHasChain` 断言排队群 wake 必有非空、存在的链；所有预算夹具同时检查已投递 pending 的 chain | 本项由 Go 确定性测试覆盖；`0152-E/*-rotating-key-single-budget` 另覆盖后续继承，不宣称真实 Codex 已覆盖私聊发起的所有组合 |
+| 3．跨群 receipt 静默错配；§6.1 | 群来源 wake 首次跨群也返回 `WAKE_GROUP_MISMATCH`；无群来源的任务 wake 成功后绑定首次发帖群。普通 1:1 无 wake 时以 turn + group 幂等，可向不同所属群发言。`Test0152QAWakeGroupMismatch` 覆盖普通群／群任务结果／私聊任务结果／普通私聊，无错误群消息、inbox 或新 receipt，原群重试仍幂等 | Go 测试覆盖；既有 `0152-B`、`0152-C` 的幂等和打断检查继续保留 |
+| 4．停链丢任务结果；§8、§10、§14.6 | 只清理旧群 @，结果 wake 持久挂起；pump 和 timer 跳过挂起结果，不能阻塞其它链或形成零延迟循环。`Test0152QATaskResultSuspendedUntilResume` 覆盖停前排队／停后完成 × 重启／不重启，实际 task watch 结论入队，恢复后恰好一次，重复结论和重连不重复；`Test0152QASuspendedResultRetainsFutureDeadline` 覆盖恢复后仍等待 NotBefore | `0152-G`：`suspended-result-survives-restart`、`stopped-result-retained-not-delivered`、`resumed-result-delivered-once`、`resume-never-replays-stopped-mention`；原 `stopped-wake-not-delivered` 与所有 stopped 字段检查保留，在 Walk 恢复前执行 |
+| 5．持锁同步 Bridge 调用风险；§5.4、§10 | 本轮不改 `Module.message` 的锁范围：锁外 start／interrupt 需要回合预留及竞态补偿，不能作为安全小改。`Test0152StaleGroupToolCallCannotPostFromNewConversation`、`Test0152GroupPostIdempotentAndInterruptRequeue` 和全量 race 继续覆盖原行为；这些通过不等于已经消除外部调用阻塞风险 | `0152-A`、`0152-B`、`0152-C`、`0152-P` 保留原 checks；没有新增锁范围修复 check |
+| 自 @；§5.3、§14.3 | `Test0152QASelfMentionDoesNotEnqueue` 使用名称和精确 ID 重复自 @，确认消息落库但 `bot_inbox` 与 `brain_wakes` 均为 0，实际群唤醒为 0 | Go 测试覆盖；既有 `0152-D` 保持原边界断言 |
+| QA 探针吸收 | 原样探针先跑红、修复后同命令跑绿，无编译适配。正式文件 `internal/puck/group_qa_probe_test.go`：`Test0152QAProbeChainKeyRotationBypassesHopCap`、`Test0152QAProbeChainlessRelayFromConversationTurn`、`Test0152QAProbeSecondGroupPostInSameWake`、`Test0152QAProbeHopCapBounds`；保留原断言并加强 2 跳、单链、单通知及明确错误码断言，删除临时 `zz_` 文件 | 原始探针的两个预算问题与 `0152-E/*-rotating-key-single-budget` 互补；hopCap 边界由 Go 测试覆盖 |
+| e2e 链夹具约束 | `Test0152QABudgetScriptOffersExtraHopWithRotatingKeys` 检查脚本提供 cap + 1 次发帖机会、两 Bot 交替、每跳 key 不同、产出枚举不变、每条工具正文 ≤ 4000 码位 | `0152-E` 改为一次用户发起后的自动接棒；每跳按实际消息来源核对 Bridge 与 wake_log 投递次数，最后一跳为 0，总回合数等于预算，不再用多个用户消息人为创建新链 |
+
+P1c 的红证据来自未改实现上的实际失败：原样探针出现换 key 的 `hops=12 chains=13`、无链的 `hops=12 chains=0`，跨群返回了原群 receipt；新增 Go 回归也先实际失败，再修复。停止期间结果完成及停前排队结果丢失均在新增红测中复现。自 @ 已满足需求，新增断言首次通过，不冒称该项经历了生产缺陷红测。所有原有断言继续保留。
 
 ## 全量门禁
 
@@ -52,7 +69,7 @@ go test -race -count=1 ./...
 go vet ./...
 ```
 
-前端：
+仅 `web/` 有改动时运行前端门禁：
 
 ```sh
 cd web
@@ -81,7 +98,7 @@ sh scripts/e2e/puck-e2e.sh -llm-retries 2 \
   -json /tmp/0152-only-real.json
 ```
 
-`-only` 支持单个 ID。fake 门禁必须全量运行。P1 补验经 Walk 授权：本轮只修改群／链代码、测试和 0152 场景时，真实 Codex 可运行上述 9 个场景及新增的全部 `0152-*`；若改到 module 通用路径、watcher、store 通用部分、bridge、fakecodex 公共部分或 desktopagent，真实 Codex 必须全量。提交后的 HEAD 重跑门禁，逐项保存命令、开始时间、耗时、退出码与 HEAD；没有 Web 改动时，明确沿用上一轮 Web 单测和构建结果。
+`-only` 支持单个 ID，用于开发期定位。P1c 修改 `group.go`、watcher 和 timer 的通用路径，fake 与真实 Codex 均必须全量，包含全部九个 0152 场景；此前 P1b 的真实子集授权不适用于本轮。提交后的 HEAD 重跑门禁，逐项保存命令、开始时间、耗时、退出码与 HEAD；没有 Web 改动时记为本轮不适用，不把历史结果冒充本轮重跑。
 
 每个场景结束后即写一次 JSON 进度，进程结束后写最终结果。结果中的 `checks` 是自动断言，不需要从消息正文猜测是否成功。补验的 focused 单测入口：
 
@@ -94,9 +111,9 @@ go test -count=1 ./cmd/puck-e2e -run Test0152RestartChainChecksDetectEveryFieldC
 
 - `0152-A/B/C/P` 通过包装实际 PuckBridge，单次暂停指定工具回执，确定性地制造忙碌或打断窗口。Brain 和工具调用仍经真实 Agent 协议。fake 与真实 Codex 使用同一个场景及断言。
 - `0152-P` 在隔离库中同时准备 conversation inbox 与群 wake，释放正在执行的回合后核对实际投递顺序、wake_log 和 inbox 归属。
-- `0152-E` 逐跳给两位 Bot 提供明确的发帖参数，核对每跳的自动接棒唤醒，直到预算阻止下一位。`verdict` 分支由 Bot 自报新结论，仍受 6 跳上限限制；`none` 分支在第二跳停止。单测以 `commit`、`pr_state`、`verdict` 三种连续自报及混合自报覆盖虚报产出。多 stopped 链用隔离库 fixture 准备，恢复动作经 Web 请求和实际 Brain 回合完成。
+- `0152-E` 用一条用户发起消息提供逐层接棒指令，两位 Bot 自动交替发帖，每跳提供不同 chainKey；额外提供第 7／3 跳机会，但预算必须在第 6／2 跳阻止下一位。按每条已发消息的来源分别核对实际 Bridge 和 wake_log，核对单链、总回合数及只含一次 `@Walk` 的单条通知。`verdict` 分支由 Bot 自报新结论；Go 测试另以 `commit`、`pr_state` 和混合产出覆盖虚报。多 stopped 链用隔离库 fixture 准备，恢复动作经 Web 请求和实际 Brain 回合完成。
 - `0152-F` 的执行线程和目标目录均在临时 fixture。退出群成员和无关 Bot 都要对 `read_thread`、`watch_thread`、`send_turn`、`start_task(referenceThreads)` 获得 `UNAUTHORIZED`。
-- `0152-G` 启动真正的 `cmd/relay` 子进程，两次打开同一临时 SQLite。构建完成后才设置未来 NotBefore；Agent 重连时必须仍在截止时间前，队列仍存在且尚未投递，然后由 timer 到期投递。停机前准备非零 hop／idle 的 active 链和 stopped 链，逐字段比较重启前后值；另给 stopped 链准备过期后可被泵处理的旧 wake，证明重连、投递和额外等待不会使其自动恢复。限频窗口的时间推进另由 Go fake clock 单测证明，不用等待真实一分钟。
+- `0152-G` 启动真正的 `cmd/relay` 子进程，两次打开同一临时 SQLite。构建完成后才设置未来 NotBefore；Agent 重连时必须仍在截止时间前，队列仍存在且尚未投递，然后由 timer 到期投递。停机前准备非零 hop／idle 的 active 链和 stopped 链，逐字段比较重启前后值；另给 stopped 链准备旧群 @ wake 和任务结果 wake。重连、投递及额外等待后，旧群 @ 已清理，结果仍挂起，链仍 stopped；最后由 Walk 回复恢复，仅结果投递一次，旧群 @ 不重放。这里的任务结果行由隔离 DB fixture 准备，真实 task watch 完成路径由 Go 回归覆盖。限频窗口的时间推进另由 Go fake clock 单测证明，不用等待真实一分钟。
 - 临时认证材料由 harness 自行生成，仅用于 loopback fixture。不读取生产部署凭据。默认结束后清理临时目录；需要保留备份核验时加 `-keep`。
 
 ## Schema 与回滚
@@ -109,11 +126,11 @@ schema 和 toolset 都是 14，但分别计数。
 | --- | --- |
 | `group_relay_chains` | 链预算、当前状态与最后发言者 |
 | `group_message_context` | 群消息与链的关联 |
-| `group_posts` | 按 wakeId 持久化第一次成功发帖的 receipt |
+| `group_posts` | 按 wakeId 持久化首次成功 receipt；普通 1:1 无 wake 时，内部存储键为 turn + group，外部 wakeId 仍为回合身份 |
 | `task_group_context` | 群内启动的执行任务回到原群的来源证明 |
 | `puck_settings` | 群接力总开关 |
 
-`brain_wakes` 仍是持久队列。运行中的群回合被私聊打断时，用原 wakeId 和 DedupeKey 回队；`group_posts` 已有成功 receipt 的回合不回队。群投递使用独立窗口和可注入时钟，最早的可投递 `NotBefore` 只设置一个 timer。回合结束和设备上线负责事件驱动投递。
+`brain_wakes` 仍是持久队列。运行中的群回合被私聊打断时，用原 wakeId 和 DedupeKey 回队；`group_posts` 已有成功 receipt 的回合不回队。stopped 链的执行结果保留在原队列，以持久化来源和链状态决定挂起，不新增 schema 或第二套队列。群投递使用独立窗口和可注入时钟，最早的可投递 `NotBefore` 只设置一个 timer；挂起结果不参与 timer 候选。回合结束、Walk 恢复链和设备上线负责事件驱动投递。
 
 真实回滚入口：
 

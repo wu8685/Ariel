@@ -208,6 +208,9 @@ func (b toolBackend) PostGroup(ctx context.Context, assistantID string, input to
 		return nil, pucktools.FinishError{Code: "UNAUTHORIZED"}
 	}
 	pending := m.pendingTurn(assistantID)
+	if pending.groupID != "" && pending.groupID != group.ID {
+		return nil, pucktools.FinishError{Code: "WAKE_GROUP_MISMATCH"}
+	}
 	wakeID := pending.wake.ID
 	if wakeID == "" {
 		wakeID = pending.turnID
@@ -216,7 +219,7 @@ func (b toolBackend) PostGroup(ctx context.Context, assistantID string, input to
 		return nil, pucktools.FinishError{Code: "TURN_NOT_FOUND"}
 	}
 	chain := input.ChainKey
-	if chain == "" && pending.groupID == group.ID {
+	if pending.groupID == group.ID && pending.chainKey != "" {
 		chain = pending.chainKey
 	}
 	if chain == "" && pending.groupID == "" {
@@ -229,9 +232,13 @@ func (b toolBackend) PostGroup(ctx context.Context, assistantID string, input to
 			chain = ""
 		}
 	}
+	receiptKey := wakeID
+	if pending.wake.ID == "" && pending.groupID == "" {
+		receiptKey = "conversation:" + pending.turnID + ":" + group.ID
+	}
 	data, targets, err := m.store.commitGroupPost(ctx, groupPost{
 		Message: GroupMessage{ID: newUUID(), GroupID: group.ID, Role: "assistant", AuthorAssistantID: assistantID, Kind: "text", Text: input.Text},
-		WakeID:  wakeID, Chain: chain, Output: input.Output, CountHop: pending.groupID != "",
+		WakeID:  wakeID, ReceiptKey: receiptKey, Chain: chain, Output: input.Output, CountHop: pending.groupID != "",
 	}, m.now())
 	if err != nil {
 		return nil, err

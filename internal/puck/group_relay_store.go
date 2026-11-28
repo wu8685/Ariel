@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	pucktools "github.com/wu8685/Ariel/internal/puck/tools"
 )
 
 type relayChain struct {
@@ -17,11 +19,12 @@ type relayChain struct {
 }
 
 type groupPost struct {
-	Message  GroupMessage
-	WakeID   string
-	Chain    string
-	Output   string
-	CountHop bool
+	Message    GroupMessage
+	WakeID     string
+	ReceiptKey string
+	Chain      string
+	Output     string
+	CountHop   bool
 }
 
 func (s *Store) commitGroupPost(ctx context.Context, post groupPost, now time.Time) (map[string]any, []string, error) {
@@ -30,9 +33,12 @@ func (s *Store) commitGroupPost(ctx context.Context, post groupPost, now time.Ti
 		return nil, nil, err
 	}
 	defer tx.Rollback()
+	if post.ReceiptKey == "" {
+		post.ReceiptKey = post.WakeID
+	}
 	if post.WakeID != "" {
 		var cached, author string
-		err := tx.QueryRowContext(ctx, `SELECT assistant_id,result_json FROM group_posts WHERE wake_id=?`, post.WakeID).Scan(&author, &cached)
+		err := tx.QueryRowContext(ctx, `SELECT assistant_id,result_json FROM group_posts WHERE wake_id=?`, post.ReceiptKey).Scan(&author, &cached)
 		if err == nil {
 			if author != post.Message.AuthorAssistantID {
 				return nil, nil, errors.New("wake belongs to another assistant")
@@ -40,6 +46,9 @@ func (s *Store) commitGroupPost(ctx context.Context, post groupPost, now time.Ti
 			var result map[string]any
 			if err := json.Unmarshal([]byte(cached), &result); err != nil {
 				return nil, nil, err
+			}
+			if result["groupId"] != post.Message.GroupID {
+				return nil, nil, pucktools.FinishError{Code: "WAKE_GROUP_MISMATCH"}
 			}
 			return result, nil, nil
 		}
@@ -98,9 +107,12 @@ func (s *Store) commitGroupPost(ctx context.Context, post groupPost, now time.Ti
 		if len(targets) == 0 && !ambiguous && group.UnmentionedPolicy == "owner" && groupHasMember(group, group.OwnerAssistantID) {
 			targets = []string{group.OwnerAssistantID}
 		}
-		if post.Chain == "" && len(targets) > 0 {
-			post.Chain = "group:" + post.Message.ID
-		}
+	}
+	if post.Chain == "" && len(targets) > 0 {
+		post.Chain = "group:" + post.Message.ID
+	}
+	if !isUser && len(targets) > 0 {
+		post.CountHop = true
 	}
 	if post.Chain != "" {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO group_relay_chains(id,group_id,chain_key,hop_cap,status,created_at,updated_at)
@@ -133,9 +145,8 @@ func (s *Store) commitGroupPost(ctx context.Context, post groupPost, now time.Ti
 	}
 	if justStopped {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM brain_wakes WHERE
-			task_key IN (SELECT 'group:'||message_id FROM group_message_context WHERE group_id=? AND chain_key=?)
-			OR task_key IN (SELECT task_id FROM task_group_context WHERE group_id=? AND chain_key=?)`,
-			group.ID, post.Chain, group.ID, post.Chain); err != nil {
+			task_key IN (SELECT 'group:'||message_id FROM group_message_context WHERE group_id=? AND chain_key=?)`,
+			group.ID, post.Chain); err != nil {
 			return nil, nil, err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM bot_inbox WHERE source='group' AND
@@ -189,7 +200,7 @@ func (s *Store) commitGroupPost(ctx context.Context, post groupPost, now time.Ti
 		if err != nil {
 			return nil, nil, err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO group_posts(wake_id,assistant_id,result_json) VALUES(?,?,?)`, post.WakeID, post.Message.AuthorAssistantID, string(body)); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO group_posts(wake_id,assistant_id,result_json) VALUES(?,?,?)`, post.ReceiptKey, post.Message.AuthorAssistantID, string(body)); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -303,6 +314,20 @@ func (s *Store) groupWakePosted(ctx context.Context, wakeID string) bool {
 	var exists int
 	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM group_posts WHERE wake_id=?`, wakeID).Scan(&exists)
 	return err == nil && exists > 0
+}
+
+func (s *Store) groupTaskWakeSuspended(ctx context.Context, wake BrainWake) (bool, error) {
+	if strings.HasPrefix(wake.TaskKey, "group:") {
+		return false, nil
+	}
+	var suspended bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM task_group_context g
+		JOIN tasks t ON t.task_id=g.task_id
+		JOIN group_relay_chains c ON c.group_id=g.group_id AND c.chain_key=g.chain_key
+		WHERE t.task_id=? AND t.assistant_id=? AND t.source='group' AND c.status='stopped')`,
+		wake.TaskKey, wake.AssistantID).Scan(&suspended)
+	return suspended, err
 }
 
 func (s *Store) saveTaskOrigin(ctx context.Context, task Task, groupID, chainKey string) error {

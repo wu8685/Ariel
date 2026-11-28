@@ -330,6 +330,24 @@ func (r *runner) scenario0152D() ScenarioResult {
 	return passResult(id, name, checks)
 }
 
+func groupBudgetScript(fixture relayFixture, output string, limit int) string {
+	script := "0152_ACTION " + `{"mode":"silent"}`
+	for hop := limit + 1; hop >= 1; hop-- {
+		target := fixture.second
+		if hop%2 == 0 {
+			target = fixture.first
+		}
+		text := "@" + target + "\n" + script
+		if output == "verdict" {
+			text += fmt.Sprintf("\n第 %d 跳的新验收结论：本跳接力格式正确。", hop)
+		}
+		action, _ := json.Marshal(map[string]any{"mode": "post", "groupId": fixture.group, "chainKey": fmt.Sprintf("probe/repo#%d", 99+hop), "output": output, "text": text})
+		script = "隔离验收：只调用一次 post_group，参数取下一行 JSON 的 groupId、text、chainKey、output；然后只回复 PUCK_SILENT。\n0152_ACTION " +
+			strings.ReplaceAll(string(action), "@", `\u0040`)
+	}
+	return script
+}
+
 func (r *runner) scenario0152E() ScenarioResult {
 	id, name := "0152-E", "chain budgets and owner reset"
 	var checks []Check
@@ -338,43 +356,48 @@ func (r *runner) scenario0152E() ScenarioResult {
 		if err != nil {
 			return passResult(id, name, []Check{{Name: "fixture", Detail: err.Error()}})
 		}
-		chain := "fixture-" + newID()
+		message := newID()
+		chain := "group:" + message
 		limit := 6
 		if output == "none" {
 			limit = 2
 		}
-		stopped := false
+		err = r.groupSend(fixture, message, "@"+fixture.first+"\n"+groupBudgetScript(fixture, output, limit))
+		posted := r.awaitGroup(func() bool {
+			return r.groupScalar(`SELECT count(*) FROM group_posts WHERE json_extract(result_json,'$.groupId')=?`, fixture.group) >= limit
+		})
+		finished := r.awaitGroup(func() bool { return r.stack.groupBridge.idle(fixture.first, fixture.second) })
+		stopped := r.groupScalar(`SELECT count(*) FROM group_relay_chains WHERE group_id=? AND chain_key=? AND status='stopped'`, fixture.group, chain) == 1
 		for hop := 1; hop <= limit; hop++ {
 			author, target := fixture.first, fixture.second
 			if hop%2 == 0 {
 				author, target = target, author
 			}
-			before := r.stack.groupBridge.count(target, "")
-			message := newID()
-			text := "@" + target + "\n" + groupAction(map[string]any{"mode": "silent"})
-			if output == "verdict" {
-				text = fmt.Sprintf("第 %d 跳的新验收结论：本跳接力格式正确，可以进入下一跳。\n", hop) + text
-			}
-			action := map[string]any{"mode": "post", "groupId": fixture.group, "chainKey": chain, "output": output, "text": text}
-			err = r.groupSend(fixture, message, "@"+author+"\n"+groupAction(action))
-			posted := r.awaitGroup(func() bool {
-				return r.groupScalar(`SELECT hop_count FROM group_relay_chains WHERE group_id=? AND chain_key=?`, fixture.group, chain) >= hop
-			})
-			r.awaitGroup(func() bool { return r.stack.groupBridge.idle(fixture.first, fixture.second) })
-			stopped = r.groupScalar(`SELECT count(*) FROM group_relay_chains WHERE group_id=? AND chain_key=? AND status='stopped'`, fixture.group, chain) == 1
-			wantWakes := before + 1
+			wantWakes := 1
 			if hop == limit {
-				wantWakes = before
+				wantWakes = 0
+			}
+			db, openErr := openStateDB(r.stack.iso.DBPath)
+			source := ""
+			if openErr == nil {
+				openErr = db.QueryRow(`SELECT json_extract(result_json,'$.messageId') FROM group_posts WHERE assistant_id=?
+					AND json_extract(result_json,'$.groupId')=? AND json_extract(result_json,'$.chainKey')=? AND json_extract(result_json,'$.hop')=?`,
+					author, fixture.group, chain, hop).Scan(&source)
+				db.Close()
 			}
 			checks = append(checks, Check{Name: fmt.Sprintf("%s-hop-%d-delivery", output, hop),
-				Pass: err == nil && posted && r.stack.groupBridge.count(target, "") == wantWakes})
-			if stopped || err != nil || !posted {
-				break
-			}
+				Pass: err == nil && posted && finished && openErr == nil && source != "" &&
+					r.stack.groupBridge.count(target, source) == wantWakes &&
+					r.groupScalar(`SELECT count(*) FROM wake_log WHERE assistant_id=? AND task_key=?`, target, "group:"+source) == wantWakes})
 		}
 		checks = append(checks, Check{Name: output + "-stops", Pass: err == nil && stopped &&
 			r.groupScalar(`SELECT hop_count FROM group_relay_chains WHERE group_id=? AND chain_key=?`, fixture.group, chain) == limit},
-			Check{Name: output + "-one-owner-notice", Pass: r.groupScalar(`SELECT count(*) FROM group_messages WHERE group_id=? AND kind='relay_stopped'`, fixture.group) == 1})
+			Check{Name: output + "-one-owner-notice", Pass: r.groupScalar(`SELECT count(*) FROM group_messages WHERE group_id=? AND kind='relay_stopped'`, fixture.group) == 1 &&
+				r.groupScalar(`SELECT count(*) FROM group_messages WHERE group_id=? AND kind='relay_stopped' AND (length(text)-length(replace(text,'@Walk','')))/5=1`, fixture.group) == 1},
+			Check{Name: output + "-rotating-key-single-budget", Pass: finished &&
+				r.groupScalar(`SELECT count(*) FROM group_relay_chains WHERE group_id=?`, fixture.group) == 1 &&
+				r.groupScalar(`SELECT count(*) FROM group_posts WHERE json_extract(result_json,'$.groupId')=?`, fixture.group) == limit &&
+				r.stack.groupBridge.count(fixture.first, "")+r.stack.groupBridge.count(fixture.second, "") == limit})
 		r.awaitGroup(func() bool { return r.stack.groupBridge.idle(fixture.first, fixture.second) })
 		_ = r.groupSend(fixture, newID(), groupAction(map[string]any{"mode": "silent"}))
 		checks = append(checks, Check{Name: output + "-owner-reset", Pass: r.groupScalar(`SELECT count(*) FROM group_relay_chains WHERE group_id=? AND chain_key=? AND status='active' AND hop_count=0 AND idle_hops=0`, fixture.group, chain) == 1})
