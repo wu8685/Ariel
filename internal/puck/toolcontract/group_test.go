@@ -3,8 +3,8 @@ package toolcontract
 import "testing"
 
 func Test0152PostGroupVersionGate(t *testing.T) {
-	if Version != 14 {
-		t.Fatalf("toolset=%d want=14", Version)
+	if Version != 15 {
+		t.Fatalf("toolset=%d want=15", Version)
 	}
 	for version := 1; version <= 14; version++ {
 		_, declared := DefinitionFor(version, "post_group")

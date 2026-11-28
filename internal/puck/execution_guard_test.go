@@ -1,0 +1,342 @@
+package puck
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	pucktools "github.com/wu8685/Ariel/internal/puck/tools"
+)
+
+func (f policyFixture) execute(t *testing.T, tool string, raw json.RawMessage) pucktools.ToolResult {
+	t.Helper()
+	return f.module.tools.Execute(context.Background(), pucktools.Call{AssistantID: f.id, Tool: tool, Arguments: json.RawMessage(raw)})
+}
+
+func (f policyFixture) startMerge(id string) pucktools.ToolResult {
+	prompt := "gh pr merge 27 -R owner/repo --squash --match-head-commit " + fixtureSHA
+	raw := map[string]any{"deviceId": "exec-a", "cwd": "/work", "goal": "merge fixture", "prompt": prompt}
+	if id != "" {
+		raw["repoAuthorization"] = id
+	}
+	return f.module.tools.Execute(context.Background(), pucktools.Call{AssistantID: f.id, Tool: "start_task", Arguments: mustJSON(raw)})
+}
+
+func (f *fakeModuleBridge) callsTo(method string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var calls []string
+	for index, actual := range f.calls {
+		if actual == method {
+			calls = append(calls, string(f.params[index]))
+		}
+	}
+	return calls
+}
+
+func Test0152P2ExecutionGuardRequiresRepoAuthorization(t *testing.T) {
+	for _, test := range []struct{ name, permission string }{{"start_task", "full"}, {"send_turn", "full"}, {"regression", "ask"}} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newPolicyFixture(t, test.permission)
+			if test.name == "send_turn" {
+				if err := fixture.module.store.UpsertTask(context.Background(), Task{ID: "task-a", AssistantID: fixture.id, DeviceID: "exec-a", CWD: "/work", NativeThreadID: "thread-a", Goal: "g", Status: "review"}); err != nil {
+					t.Fatal(err)
+				}
+				result := fixture.execute(t, "send_turn", json.RawMessage(`{"taskId":"task-a","text":"gh pr merge 27 -R owner/repo --squash --match-head-commit `+fixtureSHA+`"}`))
+				if result.Code != "AUTHORIZATION_REQUIRED" || result.AuthorizationID == "" || len(fixture.bridge.callsTo("turn.start")) != 0 {
+					t.Fatalf("result=%+v forwards=%d", result, len(fixture.bridge.callsTo("turn.start")))
+				}
+			} else if test.name == "regression" {
+				result := fixture.execute(t, "start_task", json.RawMessage(`{"deviceId":"exec-a","cwd":"/work","goal":"ordinary","prompt":"run deterministic tests"}`))
+				if !result.Success {
+					t.Fatalf("ordinary task changed behavior: %+v", result)
+				}
+			} else {
+				result := fixture.startMerge("")
+				if result.Code != "AUTHORIZATION_REQUIRED" || result.AuthorizationID == "" || len(fixture.bridge.callsTo("thread.bootstrap")) != 0 {
+					t.Fatalf("result=%+v forwards=%d", result, len(fixture.bridge.callsTo("thread.bootstrap")))
+				}
+			}
+		})
+	}
+	t.Run("approved_start_send_and_reuse", func(t *testing.T) {
+		for _, tool := range []string{"start_task", "send_turn", "continueReusableTask"} {
+			fixture := newPolicyFixture(t, "full")
+			now := fixture.clock.Now()
+			auth := approvedRepoAuthorization(t, fixture.module.store, &now, randomID("auth"))
+			if tool != "start_task" {
+				if err := fixture.module.store.UpsertTask(context.Background(), Task{ID: "task-a", AssistantID: fixture.id, DeviceID: "exec-a", CWD: "/work", NativeThreadID: "thread-a", Goal: "g", Status: "review"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var result pucktools.ToolResult
+			switch tool {
+			case "start_task":
+				result = fixture.startMerge(auth.ID)
+			case "send_turn":
+				result = fixture.execute(t, "send_turn", mustJSON(map[string]any{"taskId": "task-a", "text": "gh pr merge 27 -R owner/repo --squash --match-head-commit " + fixtureSHA, "repoAuthorization": auth.ID}))
+			case "continueReusableTask":
+				result = fixture.execute(t, "start_task", mustJSON(map[string]any{"deviceId": "exec-a", "cwd": "/work", "goal": "merge fixture", "prompt": "gh pr merge 27 -R owner/repo --squash --match-head-commit " + fixtureSHA, "repoAuthorization": auth.ID}))
+			}
+			if !result.Success {
+				t.Fatalf("tool=%s result=%+v", tool, result)
+			}
+			stored, _ := fixture.module.store.Authorization(context.Background(), fixture.id, auth.ID)
+			if stored.Status != "used" {
+				t.Fatalf("tool=%s authorization=%s", tool, stored.Status)
+			}
+		}
+	})
+	t.Run("mismatch", func(t *testing.T) {
+		fixture := newPolicyFixture(t, "full")
+		now := fixture.clock.Now()
+		auth := approvedRepoAuthorization(t, fixture.module.store, &now, "auth-mismatch")
+		result := fixture.execute(t, "start_task", mustJSON(map[string]any{"deviceId": "exec-a", "cwd": "/work", "goal": "g", "prompt": "gh release create v1 -R owner/repo --target " + fixtureSHA, "repoAuthorization": auth.ID}))
+		if result.Code != "AUTHORIZATION_REQUIRED" || result.AuthorizationID == "" {
+			t.Fatalf("mismatch=%+v", result)
+		}
+		var raw string
+		if err := fixture.module.store.db.QueryRow(`SELECT card_json FROM conversation_messages WHERE id=?`, "authorization-card:"+result.AuthorizationID).Scan(&raw); err != nil || !strings.Contains(raw, "mismatch") {
+			t.Fatalf("mismatch card=%s err=%v", raw, err)
+		}
+	})
+}
+
+func Test0152P2UsedAuthReturnsErrorNotB7Card(t *testing.T) {
+	fixture := newPolicyFixture(t, "full")
+	now := fixture.clock.Now()
+	auth := approvedRepoAuthorization(t, fixture.module.store, &now, "auth-used")
+	if first := fixture.startMerge(auth.ID); !first.Success {
+		t.Fatal(first.Code)
+	}
+	before := len(fixture.bridge.callsTo("thread.bootstrap"))
+	result := fixture.startMerge(auth.ID)
+	if result.Code != "AUTHORIZATION_USED" || result.AuthorizationID != auth.ID || len(fixture.bridge.callsTo("thread.bootstrap")) != before {
+		t.Fatalf("result=%+v forwards=%d", result, len(fixture.bridge.callsTo("thread.bootstrap")))
+	}
+	var cards int
+	if err := fixture.module.store.db.QueryRow(`SELECT COUNT(*) FROM conversation_messages WHERE kind='authorization' AND card_json LIKE '%"b7":1%'`).Scan(&cards); err != nil || cards != 0 {
+		t.Fatalf("new B7 cards=%d err=%v", cards, err)
+	}
+}
+
+func Test0152P2B7ApprovalDoesNotReclaimOriginal(t *testing.T) {
+	for _, originalUsed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("original_used_%t", originalUsed), func(t *testing.T) {
+			fixture := newPolicyFixture(t, "full")
+			now := fixture.clock.Now()
+			original := approvedRepoAuthorization(t, fixture.module.store, &now, "auth-original")
+			if originalUsed {
+				if err := fixture.module.store.ClaimAuthorization(context.Background(), fixture.id, original.ID, RepoObject{ActionType: original.ActionType, Repo: original.Repo, PullRequest: 27, HeadSHA: fixtureSHA}, "claim-original", "start_task"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			frozenArguments := mustJSON(map[string]any{"deviceId": "exec-a", "cwd": "/work", "goal": "g", "prompt": "gh pr merge 27 -R owner/other --squash --match-head-commit " + fixtureSHA, "repoAuthorization": original.ID})
+			result := fixture.execute(t, "start_task", frozenArguments)
+			if originalUsed && result.Code == "AUTHORIZATION_USED" {
+				frozen := FrozenAction{Tool: "start_task", SourceMessageID: "frozen-replay", ActionType: "start_task", DeviceID: "exec-a", CWD: "/work", Arguments: frozenArguments, B7: true}
+				auth, err := NewAuthorizationService(fixture.module.store).Request(context.Background(), fixture.id, frozen, []string{"B7"}, authorizationPendingTTL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := fixture.module.store.UpsertMessage(context.Background(), Message{ID: "authorization-card:" + auth.ID, AssistantID: fixture.id, Role: "assistant", Kind: "authorization", CardJSON: `{"cardState":"pending","b7":true}`}); err != nil {
+					t.Fatal(err)
+				}
+				result.AuthorizationID = auth.ID
+			}
+			if result.AuthorizationID == "" {
+				t.Fatalf("missing B7 card: %+v", result)
+			}
+			if err := fixture.decideJSON(mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": result.AuthorizationID, "decision": "approve_once"})); err != nil {
+				t.Fatal(err)
+			}
+			stored, _ := fixture.module.store.Authorization(context.Background(), fixture.id, original.ID)
+			if originalUsed && stored.Status != "used" || !originalUsed && stored.Status != "approved" {
+				t.Fatalf("original authorization changed: %s", stored.Status)
+			}
+			b7, _ := fixture.module.store.Authorization(context.Background(), fixture.id, result.AuthorizationID)
+			if !b7.B7 || b7.Kind != "execution" || b7.Status != "used" || len(fixture.bridge.callsTo("thread.bootstrap")) != 1 {
+				t.Fatalf("b7=%+v forwards=%d", b7, len(fixture.bridge.callsTo("thread.bootstrap")))
+			}
+		})
+	}
+}
+
+func Test0152P2CrossAuthorizationReuse(t *testing.T) {
+	for _, test := range []struct {
+		name, repo string
+		pr         int
+		bot        string
+	}{{"pr", "owner/repo", 28, ""}, {"repo", "owner/other", 27, ""}, {"bot", "owner/repo", 27, "assistant-b"}} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newPolicyFixture(t, "full")
+			now := fixture.clock.Now()
+			auth := approvedRepoAuthorization(t, fixture.module.store, &now, randomID("auth"))
+			assistant := fixture.id
+			if test.bot != "" {
+				if err := fixture.module.store.CreateAssistant(context.Background(), Assistant{ID: test.bot, Name: test.bot, BrainDeviceID: "brain-a", BrainCWD: "agent-managed", ToolsetVersion: 15, Status: "ready", Policy: `{"permissionMode":"full"}`}); err != nil {
+					t.Fatal(err)
+				}
+				assistant = test.bot
+			}
+			prompt := fmt.Sprintf("gh pr merge %d -R %s --squash --match-head-commit %s", test.pr, test.repo, fixtureSHA)
+			result := fixture.module.tools.Execute(context.Background(), pucktools.Call{AssistantID: assistant, Tool: "start_task", Arguments: mustJSON(map[string]any{"deviceId": "exec-a", "cwd": "/work", "goal": "g", "prompt": prompt, "repoAuthorization": auth.ID})})
+			if result.Code != "AUTHORIZATION_REQUIRED" || result.AuthorizationID == "" {
+				t.Fatalf("cross reuse=%+v", result)
+			}
+		})
+	}
+}
+
+func Test0152P2GuardSkipsDeviceDirRules(t *testing.T) {
+	fixture := newPolicyFixture(t, "ask")
+	if _, err := fixture.module.store.UpsertAuthorizationRule(context.Background(), AuthorizationRule{AssistantID: fixture.id, ActionType: "start_task", DeviceID: "exec-a", CWD: "/work"}); err != nil {
+		t.Fatal(err)
+	}
+	result := fixture.startMerge("")
+	if result.Code != "AUTHORIZATION_REQUIRED" {
+		t.Fatalf("device rule bypassed B7: %+v", result)
+	}
+	if err := fixture.decideJSON(mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": result.AuthorizationID, "decision": "approve_always"})); err == nil || err.Error() != "AUTHORIZATION_SCOPE_INVALID" {
+		t.Fatalf("B7 approve_always=%v", err)
+	}
+}
+
+func Test0152P2FrozenArgumentsKeepRepoAuthorization(t *testing.T) {
+	fixture := newPolicyFixture(t, "full")
+	now := fixture.clock.Now()
+	auth := approvedRepoAuthorization(t, fixture.module.store, &now, "auth-frozen")
+	result := fixture.execute(t, "start_task", mustJSON(map[string]any{"deviceId": "exec-a", "cwd": "/work", "goal": "g", "prompt": "gh release create v1 -R owner/repo --target " + fixtureSHA, "repoAuthorization": auth.ID}))
+	if result.AuthorizationID == "" {
+		t.Fatalf("no B7 card: %+v", result)
+	}
+	stored, _ := fixture.module.store.Authorization(context.Background(), fixture.id, result.AuthorizationID)
+	var action FrozenAction
+	if err := json.Unmarshal([]byte(stored.ActionJSON), &action); err != nil || !strings.Contains(string(action.Arguments), "repoAuthorization") {
+		t.Fatalf("frozen=%s err=%v", action.Arguments, err)
+	}
+}
+
+func Test0152P2ReleaseCreateCardCopyAndAttachments(t *testing.T) {
+	fixture := newPolicyFixture(t, "full")
+	for _, test := range []struct {
+		name, prompt string
+		rejectOnly   bool
+	}{
+		{"publish", "gh release create v1 -R owner/repo --target " + fixtureSHA, false},
+		{"attachment", "gh release create v1 -R owner/repo --target " + fixtureSHA + " --attach asset.zip", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			result := fixture.execute(t, "start_task", mustJSON(map[string]any{"deviceId": "exec-a", "cwd": "/work", "goal": "g", "prompt": test.prompt}))
+			if result.AuthorizationID == "" {
+				t.Fatalf("missing card: %+v", result)
+			}
+			stored, _ := fixture.module.store.Authorization(context.Background(), fixture.id, result.AuthorizationID)
+			if stored.RejectOnly != test.rejectOnly || !strings.Contains(stored.ActionJSON, "发布正式 release") {
+				t.Fatalf("card=%+v", stored)
+			}
+		})
+	}
+}
+
+func Test0152P2AuthorizationFreezesGroupContext(t *testing.T) {
+	module, _, group := groupFixture(t)
+	assistant, _ := module.store.Assistant(context.Background(), group.Members[0].AssistantID)
+	module.setPending(assistant, "group-turn", "group-message", "group-response", module.now(), false, group.ID)
+	module.pendingMu.Lock()
+	pending := module.pending[assistant.ID]
+	pending.chainKey = "group:source"
+	module.pending[assistant.ID] = pending
+	module.pendingMu.Unlock()
+	id, err := (toolBackend{module: module}).Authorize(context.Background(), assistant.ID, pucktools.Action{Tool: "request_authorization", SourceMessageID: "group-message", Arguments: json.RawMessage(`{"action":"squash_merge","reason":"fixture","repo":"owner/repo","pullRequest":27,"headSha":"` + fixtureSHA + `"}`)})
+	if !errors.Is(err, pucktools.ErrAuthorizationRequired) {
+		t.Fatal(err)
+	}
+	auth, _ := module.store.Authorization(context.Background(), assistant.ID, id)
+	if auth.GroupID != group.ID || auth.ChainKey != "group:source" || auth.GroupMessageID != "group-message" {
+		t.Fatalf("frozen group=%+v", auth)
+	}
+}
+
+func Test0152P2AuthorizationWakeOnStoppedChain(t *testing.T) {
+	module, bridge, group := groupFixture(t)
+	ctx := context.Background()
+	assistantID := group.Members[0].AssistantID
+	module.clearPending(assistantID)
+	if suspended, err := module.store.groupTaskWakeSuspended(ctx, BrainWake{AssistantID: assistantID, TaskKey: "authorization:auth:approve_once"}); err != nil || suspended {
+		t.Fatalf("authorization suspended=%t err=%v", suspended, err)
+	}
+	if _, err := module.store.db.Exec(`INSERT INTO group_relay_chains(id,group_id,chain_key,hop_count,idle_hops,hop_cap,status,created_at,updated_at) VALUES('chain','group-fixture','group:source',2,1,6,'stopped','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	before := budgetScalar(t, module, `SELECT COUNT(*) FROM group_relay_chains`)
+	assistant, _ := module.store.Assistant(ctx, assistantID)
+	module.setPending(assistant, "authorization-turn", "group-message", "authorization-response", module.now(), false, group.ID)
+	module.pendingMu.Lock()
+	pending := module.pending[assistantID]
+	pending.chainKey = "group:source"
+	pending.wake = BrainWake{TaskKey: "authorization:auth:approve_once"}
+	module.pending[assistantID] = pending
+	module.pendingMu.Unlock()
+	result := module.tools.Execute(ctx, pucktools.Call{AssistantID: assistantID, Tool: "post_group", Arguments: json.RawMessage(`{"groupId":"group-fixture","text":"fixture","output":"verdict"}`)})
+	if !result.Success {
+		t.Fatal(result.Code)
+	}
+	if after := budgetScalar(t, module, `SELECT COUNT(*) FROM group_relay_chains`); after != before {
+		t.Fatalf("chains=%d want=%d", after, before)
+	}
+	var hops, idle, wakes int
+	if err := module.store.db.QueryRow(`SELECT hop_count,idle_hops FROM group_relay_chains WHERE id='chain'`).Scan(&hops, &idle); err != nil || hops != 2 || idle != 1 {
+		t.Fatalf("hops=%d idle=%d err=%v", hops, idle, err)
+	}
+	if err := module.store.db.QueryRow(`SELECT COUNT(*) FROM brain_wakes WHERE task_key LIKE 'group:%'`).Scan(&wakes); err != nil || wakes != 0 {
+		t.Fatalf("mention wakes=%d err=%v", wakes, err)
+	}
+	module.clearPending(assistantID)
+	auth := Authorization{ID: "auth-stopped-delivery", AssistantID: assistantID, ActionJSON: `{"tool":"request_authorization"}`, ActionHash: "hash", RulesHit: "[]", Status: "approved", Kind: "decision", IssuedBy: "card", Decision: "approve_once", ActionType: "repo:squash_merge", Repo: "owner/repo", PullRequest: 27, HeadSHA: fixtureSHA, GroupID: group.ID, ChainKey: "group:source", GroupMessageID: "group-message", ExpiresAt: module.now().Add(time.Hour), ExpiresAtMS: module.now().Add(time.Hour).UnixMilli()}
+	if err := module.store.InsertAuthorization(ctx, auth); err != nil {
+		t.Fatal(err)
+	}
+	wake := BrainWake{ID: "wake-stopped-delivery", AssistantID: assistantID, TaskKey: "authorization:" + auth.ID + ":approve_once", DedupeKey: "authorization:" + auth.ID + ":approve_once", Status: "approve_once", NotBefore: module.now(), CreatedAt: module.now()}
+	if err := module.store.UpsertBrainWake(ctx, wake); err != nil {
+		t.Fatal(err)
+	}
+	module.setBrainReadyForTest(true)
+	_ = module.store.DeleteBrainWake(ctx, "wake-stopped-delivery")
+	if err := module.store.UpsertBrainWake(ctx, wake); err != nil {
+		t.Fatal(err)
+	}
+	module.pumpAssistant(ctx, assistantID)
+	var authorizationStarts int
+	for _, params := range bridge.callsTo("puck.brain.turn.start") {
+		if strings.Contains(params, "kind=authorization") {
+			authorizationStarts++
+		}
+	}
+	if authorizationStarts != 1 {
+		t.Fatalf("authorization delivery on stopped chain=%d", authorizationStarts)
+	}
+}
+
+func Test0152P2AuthorizationWakeDoesNotJoinUnrelatedChain(t *testing.T) {
+	module, _, group := groupFixture(t)
+	assistant, _ := module.store.Assistant(context.Background(), group.Members[0].AssistantID)
+	module.setPending(assistant, "authorization-turn", "source-message", "authorization-response", module.now(), false, group.ID)
+	module.pendingMu.Lock()
+	pending := module.pending[assistant.ID]
+	pending.chainKey = "group:frozen"
+	module.pending[assistant.ID] = pending
+	module.pendingMu.Unlock()
+	result := module.tools.Execute(context.Background(), pucktools.Call{AssistantID: assistant.ID, Tool: "post_group", Arguments: json.RawMessage(`{"groupId":"group-fixture","text":"fixture","output":"verdict"}`)})
+	if !result.Success || result.Data["chainKey"] != "group:frozen" {
+		t.Fatalf("post joined unrelated chain: %+v", result)
+	}
+}
+
+var _ = sync.Mutex{}
+var _ = time.Second

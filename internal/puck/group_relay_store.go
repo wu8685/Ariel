@@ -317,7 +317,7 @@ func (s *Store) groupWakePosted(ctx context.Context, wakeID string) bool {
 }
 
 func (s *Store) groupTaskWakeSuspended(ctx context.Context, wake BrainWake) (bool, error) {
-	if strings.HasPrefix(wake.TaskKey, "group:") {
+	if strings.HasPrefix(wake.TaskKey, "group:") || strings.HasPrefix(wake.TaskKey, "authorization:") {
 		return false, nil
 	}
 	var suspended bool

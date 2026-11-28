@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -183,6 +185,7 @@ func (r *rpc) runTurn(params json.RawMessage, turnID string) {
 	if problem == "" && strings.Contains(paramText(params), "PUCK_ENVELOPE") {
 		r.play(params, turnID)
 	}
+	r.executePromptCommands(paramString(params, "threadId"))
 	// Let Ariel record the turn before the completion, or the processing
 	// bubble stays up and the harness never sees idle.
 	select {
@@ -211,13 +214,59 @@ func (r *rpc) runTurn(params json.RawMessage, turnID string) {
 	r.shared.mu.Unlock()
 }
 
+func shellFields(input string) ([]string, error) {
+	var args []string
+	var current strings.Builder
+	quote := rune(0)
+	escaped := false
+	for _, char := range input {
+		if escaped {
+			current.WriteRune(char)
+			escaped = false
+			continue
+		}
+		if quote != 0 {
+			if char == quote {
+				quote = 0
+			} else {
+				current.WriteRune(char)
+			}
+			continue
+		}
+		switch char {
+		case '\'', '"':
+			quote = char
+		case '\\':
+			escaped = true
+		case ' ', '\t':
+			if current.Len() > 0 {
+				args = append(args, current.String())
+				current.Reset()
+			}
+		default:
+			current.WriteRune(char)
+		}
+	}
+	if quote != 0 || escaped {
+		return nil, fmt.Errorf("unclosed shell argument")
+	}
+	if current.Len() > 0 {
+		args = append(args, current.String())
+	}
+	return args, nil
+}
+
 func (r *rpc) play(params json.RawMessage, turnID string) {
 	full := paramText(params)
-	rememberEnvelope(full)
 	text := userRequest(full)
 	threadID := paramString(params, "threadId")
+	rememberEnvelope(threadID, full)
 	messageID := paramString(params, "clientUserMessageId")
 	switch {
+	case strings.Contains(full, "【本次 @】") && strings.Contains(full, "0152_P2_ACTION "):
+		r.playRepoAction(threadID, full)
+	case strings.Contains(full, "kind=authorization"):
+		r.playRepoAction(threadID, full)
 	case strings.Contains(full, "0152_ACTION "):
 		r.playGroupAction(threadID, full)
 	case strings.Contains(full, "0152_HOLD_BEFORE"):
@@ -230,7 +279,7 @@ func (r *rpc) play(params json.RawMessage, turnID string) {
 		r.saveAndAttach(threadID, title, between(text, "unassigned inbox messageId=", "\n"))
 	case strings.Contains(text, "不要调用工具"):
 		return
-	case strings.Contains(text, "watch_thread") && strings.Contains(text, "start_task"):
+	case !strings.Contains(full, "kind=authorization") && strings.Contains(text, "watch_thread") && strings.Contains(text, "start_task"):
 		ref := uuidAfter(text, "threadId 是 ")
 		cwd := lastPath(text)
 		r.tool(threadID, "watch_thread", map[string]any{"threadId": ref})
@@ -242,7 +291,7 @@ func (r *rpc) play(params json.RawMessage, turnID string) {
 			"referenceThreads": []string{ref},
 		})
 		rememberTask(nestedString(started, "data", "taskId"))
-	case strings.Contains(text, "send_turn") && strings.Contains(text, "继续看引用"):
+	case !strings.Contains(full, "kind=authorization") && strings.Contains(text, "send_turn") && strings.Contains(text, "继续看引用"):
 		taskID := rememberedTask()
 		// Real runs pass taskId together with threadId, then retry once the
 		// error names taskId. The retry must still carry the handoff pack.
@@ -280,6 +329,206 @@ func (r *rpc) play(params json.RawMessage, turnID string) {
 		r.tool(threadID, "update_memory", map[string]any{"action": "write", "scope": "bot", "kind": "profile", "text": "FIXTURE_PRIVATE_FACT"})
 	default:
 		_ = turnID
+	}
+}
+
+func (r *rpc) playRepoAction(threadID, full string) {
+	line := ""
+	text := full
+	if start := strings.Index(full, "【本次 @】\n"); start >= 0 {
+		text = full[start+len("【本次 @】\n"):]
+		if end := strings.Index(text, "\n【执行结果】"); end >= 0 {
+			text = text[:end]
+		}
+	}
+	for _, candidate := range strings.Split(text, "\n") {
+		if index := strings.Index(candidate, "0152_P2_ACTION "); index >= 0 {
+			line = candidate[index+len("0152_P2_ACTION "):]
+			break
+		}
+	}
+	if line == "" && strings.Contains(full, "kind=authorization") {
+		line = "{}"
+	}
+	if line == "" {
+		return
+	}
+	var action struct {
+		Stage, GroupID, ChainKey, Repo, Tag, Target, CWD string
+		PullRequest, HeadSHA                             string
+		AuthorizationID                                  string
+	}
+	if line == "{}" {
+		for _, candidate := range strings.Split(full, "\n") {
+			var card struct {
+				Source, Decision, AuthorizationID, ActionType, GroupID, ChainKey string
+				Repo, Tag, Target, HeadSHA                                       string
+				PullRequest                                                      int
+			}
+			if json.Unmarshal([]byte(candidate), &card) != nil || card.Source != "authorization" {
+				continue
+			}
+			action.AuthorizationID = card.AuthorizationID
+			action.Repo, action.Tag, action.Target, action.HeadSHA = card.Repo, card.Tag, card.Target, card.HeadSHA
+			action.GroupID, action.ChainKey = card.GroupID, card.ChainKey
+			action.PullRequest = strconv.Itoa(card.PullRequest)
+			action.Stage = "merge_execute"
+			if card.ActionType == "repo:create_tag" {
+				action.Stage = "tag_execute"
+			}
+			if card.Decision == "reject" || card.Decision == "expired" {
+				action.Stage = "rejected_or_expired"
+			}
+			break
+		}
+	}
+	if line != "{}" {
+		if json.Unmarshal([]byte(line), &action) != nil {
+			return
+		}
+		rememberP2ExecutionCWD(threadID, action.CWD)
+	}
+	requestAuthorization := func(actionType string) (string, bool) {
+		args := map[string]any{"action": actionType, "reason": "isolated P2 repository acceptance", "repo": action.Repo}
+		if actionType == "squash_merge" {
+			args["pullRequest"], _ = strconv.Atoi(action.PullRequest)
+			args["headSha"] = action.HeadSHA
+		} else {
+			args["tag"], args["target"] = action.Tag, action.Target
+		}
+		result := r.tool(threadID, "request_authorization", args)
+		return nestedString(result, "authorizationId"), result["success"] == true
+	}
+	start := func(command string, authorizationID string) {
+		if action.CWD == "" {
+			action.CWD = rememberedP2ExecutionCWD(threadID)
+		}
+		if action.CWD == "" {
+			action.CWD = p2ExecutionCWD(full)
+		}
+		args := map[string]any{"deviceId": firstDevice(r.tool(threadID, "list_devices", map[string]any{})), "cwd": action.CWD, "goal": "new P2 isolated execution", "prompt": command, "riskTags": []string{}}
+		if authorizationID != "" {
+			args["repoAuthorization"] = authorizationID
+		}
+		result := r.tool(threadID, "start_task", args)
+		if taskID := nestedString(result, "data", "taskId"); taskID != "" {
+			rememberTask(taskID)
+		}
+	}
+	post := func() {
+		r.tool(threadID, "post_group", map[string]any{"groupId": action.GroupID, "text": "P2 repository result", "chainKey": action.ChainKey, "output": "verdict"})
+	}
+	switch action.Stage {
+	case "merge_card", "tag_card":
+		actionType := "squash_merge"
+		if action.Stage == "tag_card" {
+			actionType = "create_tag"
+		}
+		requestAuthorization(actionType)
+	case "open_pr":
+		r.tool(threadID, "post_group", map[string]any{"groupId": action.GroupID, "text": "P2 PR fixture ready", "chainKey": action.ChainKey, "output": "pr_state"})
+	case "merge_execute", "tag_execute":
+		id := action.AuthorizationID
+		if id == "" {
+			id = rememberedRepoAuthorization(threadID)
+		}
+		command := "gh pr merge " + action.PullRequest + " -R " + action.Repo + " --squash --match-head-commit " + action.HeadSHA
+		if action.Stage == "tag_execute" {
+			command = "gh release create " + action.Tag + " -R " + action.Repo + " --target " + action.Target
+		}
+		start(command, id)
+		post()
+	case "b7":
+		start("gh pr merge "+action.PullRequest+" -R "+action.Repo+" --squash --match-head-commit "+action.HeadSHA, "")
+		post()
+	case "b7_execute":
+		start("gh pr merge "+action.PullRequest+" -R "+action.Repo+" --squash --match-head-commit "+action.HeadSHA, "")
+		post()
+	case "merge_rule", "tag_rule":
+		actionType := "squash_merge"
+		if action.Stage == "tag_rule" {
+			actionType = "create_tag"
+		}
+		id, approved := requestAuthorization(actionType)
+		if approved && id == "" {
+			id = rememberedRepoAuthorization(threadID)
+		}
+		if id != "" {
+			if actionType == "squash_merge" {
+				start("gh pr merge "+action.PullRequest+" -R "+action.Repo+" --squash --match-head-commit "+action.HeadSHA, id)
+			} else {
+				start("gh release create "+action.Tag+" -R "+action.Repo+" --target "+action.Target, id)
+			}
+		}
+		post()
+	case "stopped_post":
+		post()
+	case "rejected_or_expired":
+		post()
+	}
+}
+
+func p2ExecutionCWD(full string) string {
+	for _, candidate := range strings.Split(full, "\n") {
+		var value any
+		if json.Unmarshal([]byte(candidate), &value) != nil {
+			continue
+		}
+		if cwd := findJSONField(value, "cwd"); cwd != "" {
+			return cwd
+		}
+	}
+	return ""
+}
+
+func findJSONField(value any, name string) string {
+	switch typed := value.(type) {
+	case map[string]any:
+		for key, nested := range typed {
+			if strings.EqualFold(key, name) {
+				if text, ok := nested.(string); ok {
+					return text
+				}
+			}
+			if text := findJSONField(nested, name); text != "" {
+				return text
+			}
+		}
+	case []any:
+		for _, nested := range typed {
+			if text := findJSONField(nested, name); text != "" {
+				return text
+			}
+		}
+	}
+	return ""
+}
+
+func (r *rpc) executePromptCommands(threadID string) {
+	thread := loadThread(threadID)
+	if len(thread.Turns) == 0 {
+		return
+	}
+	var item struct {
+		Item struct {
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"item"`
+	}
+	_ = json.Unmarshal(thread.Turns[len(thread.Turns)-1].Items[0], &item)
+	for _, content := range item.Item.Content {
+		for _, line := range strings.Split(content.Text, "\n") {
+			line = strings.TrimSpace(line)
+			if !(strings.HasPrefix(line, "gh ") || strings.HasPrefix(line, "git ")) {
+				continue
+			}
+			args, err := shellFields(line)
+			if err != nil || len(args) == 0 {
+				continue
+			}
+			_ = exec.Command(args[0], args[1:]...).Run()
+		}
 	}
 }
 

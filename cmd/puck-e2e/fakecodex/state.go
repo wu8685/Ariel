@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"os"
+	"strings"
 	"sync"
 	"syscall"
 )
@@ -26,6 +27,8 @@ type world struct {
 	Threads  map[string]storedThread `json:"threads"`
 	TaskID   string                  `json:"taskId"`
 	Envelope string                  `json:"envelope"`
+	RepoAuth map[string]string       `json:"repoAuth,omitempty"`
+	RepoCWD  map[string]string       `json:"repoCwd,omitempty"`
 	Recalls  map[string]string       `json:"recalls"`
 }
 
@@ -116,8 +119,51 @@ func rememberedTask() string {
 	return id
 }
 
-func rememberEnvelope(text string) {
-	withState(func(state *world) { state.Envelope = text })
+func rememberEnvelope(threadID, text string) {
+	withState(func(state *world) {
+		state.Envelope = text
+		var payload struct {
+			AuthorizationID string `json:"authorizationId"`
+		}
+		start := strings.Index(text, "{\"source\":\"authorization\"")
+		if start < 0 {
+			return
+		}
+		line := text[start:]
+		if end := strings.Index(line, "\n"); end >= 0 {
+			line = line[:end]
+		}
+		if json.Unmarshal([]byte(line), &payload) == nil && payload.AuthorizationID != "" {
+			if state.RepoAuth == nil {
+				state.RepoAuth = map[string]string{}
+			}
+			state.RepoAuth[threadID] = payload.AuthorizationID
+		}
+	})
+}
+
+func rememberedRepoAuthorization(threadID string) string {
+	var id string
+	withState(func(state *world) { id = state.RepoAuth[threadID] })
+	return id
+}
+
+func rememberP2ExecutionCWD(threadID, cwd string) {
+	if cwd == "" {
+		return
+	}
+	withState(func(state *world) {
+		if state.RepoCWD == nil {
+			state.RepoCWD = map[string]string{}
+		}
+		state.RepoCWD[threadID] = cwd
+	})
+}
+
+func rememberedP2ExecutionCWD(threadID string) string {
+	var cwd string
+	withState(func(state *world) { cwd = state.RepoCWD[threadID] })
+	return cwd
 }
 
 func rememberRecall(name string, payload map[string]any) {

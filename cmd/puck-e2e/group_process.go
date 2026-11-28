@@ -238,7 +238,7 @@ func (r *runner) scenario0152Rollback() ScenarioResult {
 	_ = db.QueryRow(`PRAGMA user_version`).Scan(&version)
 	db.Close()
 	upgraded.stop()
-	checks = append(checks, Check{Name: "schema14", Pass: version == 14})
+	checks = append(checks, Check{Name: "schema15", Pass: version == 15})
 	before, _ := fileDigest(path)
 	rejected, err := start(legacy)
 	if err != nil {
@@ -258,7 +258,7 @@ func (r *runner) scenario0152Rollback() ScenarioResult {
 	db, _ = openStateDB(path)
 	_ = db.QueryRow(`PRAGMA user_version`).Scan(&version)
 	db.Close()
-	checks = append(checks, Check{Name: "old-rejects14-without-rewrite", Pass: code == "PUCK_UNAVAILABLE" && before == after && version == 14})
+	checks = append(checks, Check{Name: "old-rejects15-without-rewrite", Pass: code == "PUCK_UNAVAILABLE" && before == after && version == 15})
 	contents, err := os.ReadFile(backup)
 	if err != nil {
 		return passResult(id, name, append(checks, Check{Name: "restore-read"}))

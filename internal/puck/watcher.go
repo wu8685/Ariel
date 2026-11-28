@@ -51,6 +51,17 @@ func (m *Module) runTaskWatches(ctx context.Context) {
 				m.armWakeTimerLocked(ctx)
 			}
 			m.wakeMu.Unlock()
+		case generation := <-m.authorizationAlarm:
+			m.wakeMu.Lock()
+			current := generation == m.authorizationGeneration
+			if current {
+				_ = m.expireDueAuthorizations(ctx)
+				m.rearmAuthorizationExpiryLocked()
+			}
+			m.wakeMu.Unlock()
+			if current {
+				m.pumpAll(ctx)
+			}
 		case status, ok := <-device:
 			if !ok {
 				m.stopWatches()
@@ -476,6 +487,9 @@ func (m *Module) enqueueLocked(ctx context.Context, wake BrainWake) {
 }
 
 func (m *Module) nextWakeTimeLocked(ctx context.Context, assistantID, taskKey string, now time.Time) time.Time {
+	if strings.HasPrefix(taskKey, "authorization:") {
+		return now
+	}
 	notBefore := now
 	count, oldest, lastTask, err := m.store.WakeStats(ctx, assistantID, taskKey, now.Add(-wakeGlobalWindow))
 	if err != nil {
@@ -567,6 +581,9 @@ func (m *Module) pumpLocked(ctx context.Context, assistantID string) {
 }
 
 func (m *Module) deliverWakeLocked(ctx context.Context, wake BrainWake) bool {
+	if strings.HasPrefix(wake.TaskKey, "authorization:") {
+		return m.deliverAuthorizationWakeLocked(ctx, wake)
+	}
 	groupID, messageID, chainKey, groupErr := m.store.groupWakeContext(ctx, wake)
 	if groupErr == nil && groupID != "" {
 		return m.deliverGroupWakeLocked(ctx, wake, groupID, messageID, chainKey)
@@ -620,6 +637,53 @@ func (m *Module) deliverWakeLocked(ctx context.Context, wake BrainWake) bool {
 	m.noteQueueTarget(assistant.ID, wake.TaskKey)
 	m.markPendingTaskEvent(assistant.ID, string(card))
 	return true
+}
+
+func (m *Module) deliverAuthorizationWakeLocked(ctx context.Context, wake BrainWake) bool {
+	parts := strings.Split(wake.TaskKey, ":")
+	if len(parts) != 3 {
+		return false
+	}
+	auth, err := m.store.Authorization(ctx, wake.AssistantID, parts[1])
+	if err != nil {
+		_ = m.store.DeleteBrainWake(ctx, wake.ID)
+		return true
+	}
+	assistant, err := m.store.Assistant(ctx, wake.AssistantID)
+	if err != nil || assistant.Status == "deleted" {
+		_ = m.store.DeleteBrainWake(ctx, wake.ID)
+		return true
+	}
+	if !m.brainReady(assistant.BrainDeviceID) || assistant.BrainThreadID == "" {
+		return false
+	}
+	request := mustJSON(map[string]any{"assistantId": assistant.ID, "threadId": assistant.BrainThreadID, "clientMessageId": newUUID(), "text": authorizationEnvelope(assistant, auth), "model": assistant.BrainModel, "effort": assistant.BrainReasoning})
+	result := m.startBrainTurnTriggered(ctx, assistant, request, "event")
+	if result.Error != nil || result.Outcome != "accepted" {
+		if m.expireBeforeAuthorizationRequeueForTest {
+			m.clockAdvanceAuthorizationForTest(ctx, auth)
+		}
+		_, _ = m.store.db.ExecContext(ctx, `UPDATE brain_wakes SET not_before=? WHERE id=?`, nowText(m.now().Add(wakeGroupInterval)), wake.ID)
+		return false
+	}
+	turnID, _ := result.Data["turnId"].(string)
+	m.setPending(assistant, turnID, auth.GroupMessageID, "authorization-response:"+wake.ID, m.now(), false, auth.GroupID)
+	m.pendingMu.Lock()
+	pending := m.pending[assistant.ID]
+	pending.wake, pending.chainKey = wake, auth.ChainKey
+	m.pending[assistant.ID] = pending
+	m.pendingMu.Unlock()
+	if m.holdAuthorizationWakeDeletionForTest {
+		m.clockAdvanceAuthorizationForTest(ctx, auth)
+	}
+	_ = m.store.DeleteBrainWake(ctx, wake.ID)
+	return true
+}
+
+func (m *Module) clockAdvanceAuthorizationForTest(ctx context.Context, auth Authorization) {
+	if m.advanceAuthorizationClockForTest != nil {
+		m.advanceAuthorizationClockForTest()
+	}
 }
 
 func (m *Module) deliverGroupWakeLocked(ctx context.Context, wake BrainWake, groupID, messageID, chainKey string) bool {

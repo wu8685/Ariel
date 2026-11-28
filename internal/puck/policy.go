@@ -20,6 +20,7 @@ type PolicyInput struct {
 	OwnedThread                                       bool
 	ExecutionPolicyEnforceable                        bool
 	AssistantWorkspaceRoot                            string
+	B7                                                bool
 }
 
 type PolicyDecision struct {
@@ -37,6 +38,13 @@ func EvaluatePolicy(input PolicyInput) PolicyDecision {
 	// B2 protects other people's threads. Full Access on the brain does not waive it.
 	if (input.Tool == "send_turn" || input.Tool == "interrupt") && !input.OwnedThread {
 		decision.Rules = append(decision.Rules, "B2")
+	}
+	if input.B7 {
+		decision.Rules = append(decision.Rules, "B7")
+		slices.Sort(decision.Rules)
+		decision.Rules = slices.Compact(decision.Rules)
+		decision.RequiresAuthorization = true
+		return decision
 	}
 	if input.PermissionMode == "full" {
 		decision.RequiresAuthorization = len(decision.Rules) > 0
