@@ -342,7 +342,11 @@ func (h *Handler) startTask(ctx context.Context, call Call, authorized bool) Too
 	}
 	created := h.bootstrapStart(ctx, call, input, authorized)
 	if created.Outcome != "accepted" {
-		return fromResult(created)
+		result := fromResult(created)
+		if result.Data == nil && input.RepoAuthorization != "" {
+			result.Data = map[string]any{"authorizationId": input.RepoAuthorization}
+		}
+		return result
 	}
 	threadID, _ := created.Data["threadId"].(string)
 	turnID, _ := created.Data["turnId"].(string)
@@ -376,7 +380,11 @@ func (h *Handler) reuseStartTask(ctx context.Context, call Call, existing Task, 
 	}
 	created := h.bootstrapStart(ctx, call, input, authorized)
 	if created.Outcome != "accepted" {
-		return fromResult(created)
+		result := fromResult(created)
+		if result.Data == nil && input.RepoAuthorization != "" {
+			result.Data = map[string]any{"authorizationId": input.RepoAuthorization}
+		}
+		return result
 	}
 	threadID, _ := created.Data["threadId"].(string)
 	turnID, _ := created.Data["turnId"].(string)

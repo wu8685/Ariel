@@ -3,6 +3,7 @@ package puck
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -186,8 +187,13 @@ func Test0152P2ClaimConditions(t *testing.T) {
 }
 
 func Test0152P2ClaimBeforeForward(t *testing.T) {
-	for _, code := range []string{"", "DEVICE_OFFLINE", "OUTCOME_UNKNOWN"} {
-		t.Run(map[string]string{"": "accepted", "DEVICE_OFFLINE": "offline", "OUTCOME_UNKNOWN": "unknown"}[code], func(t *testing.T) {
+	codes := []string{"", "DEVICE_OFFLINE", "PROTOCOL_UNSUPPORTED", "EXECUTION_POLICY_UNENFORCEABLE", "UNAUTHORIZED", "RECURSION_DENIED", "OVERLOADED", "OUTCOME_UNKNOWN", "PUCK_UNAVAILABLE", "AGENT_FOO"}
+	for _, code := range codes {
+		name := code
+		if name == "" {
+			name = "accepted"
+		}
+		t.Run(name, func(t *testing.T) {
 			fixture := newPolicyFixture(t, "full")
 			now := fixture.clock.Now()
 			a := approvedRepoAuthorization(t, fixture.module.store, &now, "auth-before-forward")
@@ -200,12 +206,12 @@ func Test0152P2ClaimBeforeForward(t *testing.T) {
 			fixture.bridge.bootstrapCode = code
 			result := fixture.startMerge(a.ID)
 			stored, _ := fixture.module.store.Authorization(context.Background(), fixture.id, a.ID)
-			switch code {
-			case "":
+			switch {
+			case code == "":
 				if !result.Success || stored.Status != "used" {
 					t.Fatalf("accepted result=%+v stored=%+v", result, stored)
 				}
-			case "DEVICE_OFFLINE":
+			case ReleaseAllowed(code):
 				if result.Code != code || stored.Status != "approved" {
 					t.Fatalf("release result=%+v stored=%+v", result, stored)
 				}
@@ -219,8 +225,6 @@ func Test0152P2ClaimBeforeForward(t *testing.T) {
 }
 
 func Test0152P2ReleaseWhitelist(t *testing.T) {
-	store, ctx := newAuthorizationFixture(t)
-	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
 	for _, test := range []struct {
 		code    string
 		release bool
@@ -230,25 +234,33 @@ func Test0152P2ReleaseWhitelist(t *testing.T) {
 		{"", false}, {"PUCK_UNAVAILABLE", false}, {"OUTCOME_UNKNOWN", false}, {"AGENT_FOO", false}, {"FEATURE_DISABLED", false}, {"INVALID_ARGUMENT", false},
 	} {
 		t.Run(fmt.Sprintf("%s_%t", test.code, test.release), func(t *testing.T) {
-			a := approvedRepoAuthorization(t, store, &now, randomID("auth"))
-			if err := store.ClaimAuthorization(ctx, "assistant-a", a.ID, RepoObject{ActionType: a.ActionType, Repo: a.Repo, PullRequest: 27, HeadSHA: fixtureSHA}, "claim-release", "start_task"); err != nil {
-				t.Fatal(err)
-			}
-			if ReleaseAllowed(test.code) {
-				if err := store.ReleaseAuthorization(ctx, "assistant-a", a.ID, "claim-release", now); err != nil {
-					t.Fatal(err)
-				}
-			}
-			stored, _ := store.Authorization(ctx, "assistant-a", a.ID)
+			fixture := newPolicyFixture(t, "full")
+			now := fixture.clock.Now()
+			a := approvedRepoAuthorization(t, fixture.module.store, &now, randomID("auth"))
+			fixture.bridge.bootstrapCode = test.code
+			result := fixture.startMerge(a.ID)
+			stored, _ := fixture.module.store.Authorization(context.Background(), fixture.id, a.ID)
 			want := "used"
 			if test.release {
 				want = "approved"
 			}
-			if stored.Status != want || ReleaseAllowed(test.code) != test.release {
-				t.Fatalf("status=%s releaseAllowed=%t", stored.Status, ReleaseAllowed(test.code))
+			if stored.Status != want || result.Code != "" && fmt.Sprint(result.Data["authorizationId"]) != a.ID {
+				t.Fatalf("result=%+v status=%s", result, stored.Status)
+			}
+			if test.code != "" && result.Code != test.code || test.code == "" && !result.Success {
+				t.Fatalf("result code=%+v", result)
+			}
+			if test.code != "" {
+				encoded, _ := json.Marshal(result.Data)
+				if !json.Valid(encoded) {
+					t.Fatal("invalid result data")
+				}
 			}
 			if test.release {
-				if err := store.ClaimAuthorization(ctx, "assistant-a", a.ID, a.RepoObject(), randomID("claim"), "start_task"); err != nil {
+				if stored.ExpiresAtMS != a.ExpiresAtMS {
+					t.Fatalf("release extended expiry %d -> %d", a.ExpiresAtMS, stored.ExpiresAtMS)
+				}
+				if err := fixture.module.store.ClaimAuthorization(context.Background(), fixture.id, a.ID, a.RepoObject(), randomID("claim"), "start_task"); err != nil {
 					t.Fatalf("released authorization cannot be claimed again: %v", err)
 				}
 			}
@@ -274,14 +286,29 @@ func Test0152P2ExpiryBoundaryFakeClock(t *testing.T) {
 	if err := store.ClaimAuthorization(ctx, "assistant-a", a.ID, RepoObject{}, "claim-expiry-boundary", "start_task"); !errors.Is(err, ErrAuthorizationExpired) {
 		t.Fatalf("equal expiry claim=%v", err)
 	}
+	fixture := newPolicyFixture(t, "ask")
+	fixture.module.setBrainReadyForTest(false)
+	now = time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	store.now = func() time.Time { return now }
 	b, err := service.Request(ctx, "assistant-a", FrozenAction{Tool: "request_authorization", ActionType: "request_authorization:deploy", Arguments: []byte(`{}`)}, []string{"B5"}, 30*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
 	now = b.ExpiresAt
 	store.now = func() time.Time { return now }
-	if err := service.Decide(ctx, "assistant-a", b.ID, "approve_once", b.ActionHash); !errors.Is(err, ErrAuthorizationExpired) {
+	fixture.module.now = func() time.Time { return now }
+	if err := fixture.module.store.UpsertMessage(ctx, Message{ID: "authorization-card:" + b.ID, AssistantID: "assistant-a", Role: "assistant", Kind: "authorization", CardJSON: `{"cardState":"pending"}`}); err != nil {
+		t.Fatal(err)
+	}
+	migrated, err := store.Authorization(ctx, "assistant-a", b.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.module.decideStoredAuthorization(ctx, migrated, "approve_once", "brain-a"); !errors.Is(err, ErrAuthorizationExpired) {
 		t.Fatalf("equal expiry approval=%v", err)
+	}
+	if _, err := store.BrainWakeByTask(ctx, "assistant-a", "authorization:"+b.ID+":expired"); err != nil {
+		t.Fatalf("approval boundary did not expire in place: %v", err)
 	}
 }
 

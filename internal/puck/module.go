@@ -2000,7 +2000,11 @@ func (m *Module) decideAuthorization(ctx context.Context, raw json.RawMessage) r
 	}
 	if auth.Kind == "decision" {
 		m.pumpAssistant(ctx, input.AssistantID)
-		return accepted(map[string]any{"state": auth.Decision, "decision": input.Decision})
+		state := input.Decision
+		if input.Decision != "reject" {
+			state = "approved"
+		}
+		return accepted(map[string]any{"state": state, "decision": input.Decision})
 	}
 	var action FrozenAction
 	if err := json.Unmarshal([]byte(auth.ActionJSON), &action); err != nil {
