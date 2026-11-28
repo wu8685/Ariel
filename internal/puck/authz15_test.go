@@ -346,6 +346,24 @@ func Test0152P2ReleaseWhitelist(t *testing.T) {
 	}
 }
 
+func Test0152P2ReleaseWhitelistEntries(t *testing.T) {
+	for _, code := range []string{"DEVICE_OFFLINE", "PROTOCOL_UNSUPPORTED", "EXECUTION_POLICY_UNENFORCEABLE", "UNAUTHORIZED", "RECURSION_DENIED", "OVERLOADED"} {
+		t.Run(code, func(t *testing.T) {
+			fixture := newPolicyFixture(t, "full")
+			now := fixture.clock.Now()
+			a := approvedRepoAuthorization(t, fixture.module.store, &now, randomID("auth"))
+			fixture.bridge.bootstrapCode = code
+			if result := fixture.startMerge(a.ID); result.Code != code {
+				t.Fatalf("result=%+v", result)
+			}
+			stored, err := fixture.module.store.Authorization(context.Background(), fixture.id, a.ID)
+			if err != nil || stored.Status != "approved" {
+				t.Fatalf("release code %s left status=%s err=%v", code, stored.Status, err)
+			}
+		})
+	}
+}
+
 func Test0152P2ExpiryBoundaryFakeClock(t *testing.T) {
 	t.Run("claim", func(t *testing.T) {
 		fixture := newPolicyFixture(t, "ask")

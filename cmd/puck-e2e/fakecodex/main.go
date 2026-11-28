@@ -447,7 +447,7 @@ func (r *rpc) playRepoAction(threadID, full string) {
 		start("gh pr merge "+action.PullRequest+" -R "+action.Repo+" --squash --match-head-commit "+action.HeadSHA, "")
 		post()
 	case "b7_execute":
-		start("gh pr merge "+action.PullRequest+" -R "+action.Repo+" --squash --match-head-commit "+action.HeadSHA, "")
+		start("gh pr merge "+action.PullRequest+" -R "+action.Repo+" --squash --match-head-commit "+action.HeadSHA, action.AuthorizationID)
 		post()
 	case "merge_rule", "tag_rule":
 		actionType := "squash_merge"
