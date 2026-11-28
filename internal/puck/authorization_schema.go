@@ -27,6 +27,7 @@ func migrateAuthorizations15(ctx context.Context, tx *sql.Tx, oldVersion int) er
 		return migrationFault(step)
 	}
 	if oldVersion < 15 {
+		upgradedAt := time.Now()
 		var authorizationsTable int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='authorizations'`).Scan(&authorizationsTable); err != nil {
 			return err
@@ -138,7 +139,7 @@ func migrateAuthorizations15(ctx context.Context, tx *sql.Tx, oldVersion int) er
 		if err := exec(`UPDATE authorizations SET status='used',used_at=decided_at,used_at_ms=CAST(strftime('%s',decided_at) AS INTEGER)*1000 WHERE status='consumed'`); err != nil {
 			return err
 		}
-		if err := exec(`UPDATE authorizations SET status='expired',decision='expired',decided_at=? WHERE status IN ('pending','approved')`, nowText(time.Now())); err != nil {
+		if err := exec(`UPDATE authorizations SET status='expired',decision='expired',decided_at=?,expires_at_ms=? WHERE status IN ('pending','approved')`, nowText(upgradedAt), upgradedAt.UnixMilli()); err != nil {
 			return err
 		}
 		rows, err = tx.QueryContext(ctx, `SELECT id,assistant_id FROM authorizations WHERE kind='decision' AND status='expired' AND decision='expired'`)
@@ -167,7 +168,7 @@ func migrateAuthorizations15(ctx context.Context, tx *sql.Tx, oldVersion int) er
 				continue
 			}
 			key := "authorization:" + row.id + ":expired"
-			if _, err := tx.ExecContext(ctx, `INSERT INTO brain_wakes(id,assistant_id,task_key,dedupe_key,status,summary,not_before,created_at) VALUES(?,?,?,?,?,'schema_upgrade',?,?) ON CONFLICT(assistant_id,task_key) DO NOTHING`, randomID("wake"), row.assistant, key, key, "expired", nowText(time.Now()), nowText(time.Now())); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO brain_wakes(id,assistant_id,task_key,dedupe_key,status,summary,not_before,created_at) VALUES(?,?,?,?,?,'schema_upgrade',?,?) ON CONFLICT(assistant_id,task_key) DO NOTHING`, randomID("wake"), row.assistant, key, key, "expired", nowText(upgradedAt), nowText(upgradedAt)); err != nil {
 				return err
 			}
 		}

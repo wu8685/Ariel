@@ -388,7 +388,7 @@ func parseB7GH(args []string, environment map[string]string) B7Scan {
 		if repoFlag != "" && scan.Repo == "" {
 			scan.Reason = b7RepositoryErrorCode(repoFlag)
 		}
-		positional := b7Positionals(args[3:], map[string]bool{"-R": true, "--repo": true, "--target": true, "--title": true, "--notes": true, "--notes-file": true, "--discussion-category": true, "--attach": true})
+		positional := b7Positionals(args[3:], map[string]bool{"-R": true, "--repo": true, "--target": true, "--title": true, "--notes": true, "--notes-file": true, "--discussion-category": true, "--attach": true, "--branch": true, "--verify-tag": false, "--draft": false, "--latest": false, "--prerelease": false, "--generate-notes": false, "--notes-start-tag": true})
 		if len(positional) > 0 {
 			scan.Tag = positional[0]
 		}
@@ -482,11 +482,10 @@ func b7Positionals(args []string, valueFlags map[string]bool) []string {
 	var result []string
 	for index := 0; index < len(args); index++ {
 		arg := args[index]
-		if valueFlags[arg] {
-			index++
-			continue
-		}
 		if strings.HasPrefix(arg, "-") {
+			if !strings.Contains(arg, "=") && valueFlags[arg] {
+				index++
+			}
 			continue
 		}
 		result = append(result, arg)

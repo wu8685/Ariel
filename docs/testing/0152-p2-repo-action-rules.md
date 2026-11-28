@@ -101,6 +101,8 @@
 
 `Test0152P2ExecutionDecisionCrashDoesNotReplay` 另固定 §12.7：执行卡决定与领用提交后崩溃，启动标注「已批准，未执行」，不自动重放。
 
+额外防御回归：`Test0152P2ExecutionGuardRequiresRepoAuthorization/terminal_status_before_same_target_idempotency` 保证已用授权不被同目标任务的幂等分支吞掉；`Test0152P2RejectedExecutionAuthorizationNeverForwards` 保证拒绝执行卡零 Forward。`TestMigrate14To15ExpiresInFlightAuthorizations` 还实际启动 Module，确认 schema_upgrade 不会被启动扫描再写一条 pending_expired。
+
 ## 工具契约与 Web
 
 - `Test0152P2ToolsetDefinitionSnapshots` 固定每个版本完整动态工具定义的 SHA-256，包含描述与 schema。1–14 的值直接来自本地 Git 对象 `e1c4ad3` 的独立源码构建；15 为本实现的新快照。不是用 15 的定义覆盖旧版本。
