@@ -77,7 +77,7 @@ type AuthorizationService struct {
 }
 
 func NewAuthorizationService(store *Store) *AuthorizationService {
-	return &AuthorizationService{store: store, now: time.Now}
+	return &AuthorizationService{store: store, now: store.now}
 }
 
 func HashAction(action FrozenAction) string {
@@ -101,16 +101,30 @@ func (s *AuthorizationService) Request(ctx context.Context, assistantID string, 
 		lifetime = 30 * time.Minute
 	}
 	if action.SourceMessageID != "" {
-		var existing Authorization
-		var expires string
+		var existingID string
 		actionHash := HashAction(action)
-		err := s.store.db.QueryRowContext(ctx, `SELECT id,assistant_id,source_message_id,action_json,action_hash,rules_hit,status,expires_at FROM authorizations WHERE assistant_id=? AND source_message_id=? AND action_hash=? AND status='pending'`, assistantID, action.SourceMessageID, actionHash).Scan(&existing.ID, &existing.AssistantID, &existing.SourceMessageID, &existing.ActionJSON, &existing.ActionHash, &existing.RulesHit, &existing.Status, &expires)
+		err := s.store.db.QueryRowContext(ctx, `SELECT id FROM authorizations WHERE assistant_id=? AND source_message_id=? AND action_hash=? AND status='pending'`, assistantID, action.SourceMessageID, actionHash).Scan(&existingID)
 		if err == nil {
-			existing.ExpiresAt, _ = time.Parse(time.RFC3339Nano, expires)
-			if s.now().Before(existing.ExpiresAt) {
+			existing, err := s.store.Authorization(ctx, assistantID, existingID)
+			if err != nil {
+				return Authorization{}, err
+			}
+			if s.now().UnixMilli() < existing.ExpiresAtMS {
 				return existing, nil
 			}
-			_, _ = s.store.db.ExecContext(ctx, `UPDATE authorizations SET status='expired',decided_at=? WHERE id=? AND status='pending'`, nowText(s.now()), existing.ID)
+			tx, err := s.store.db.BeginTx(ctx, nil)
+			if err != nil {
+				return Authorization{}, err
+			}
+			err = expireAuthorizationTx(ctx, tx, s.store, existing, s.now(), "")
+			if err == nil {
+				err = tx.Commit()
+			} else {
+				_ = tx.Rollback()
+			}
+			if err != nil && !errors.Is(err, ErrAuthorizationConsumed) {
+				return Authorization{}, err
+			}
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return Authorization{}, err
 		}
@@ -243,7 +257,7 @@ func (s *AuthorizationService) IssueRuleAuthorization(ctx context.Context, assis
 	action.ActionType, action.Repo, action.PullRequest, action.HeadSHA, action.Tag, action.Target = object.ActionType, object.Repo, object.PullRequest, object.HeadSHA, object.Tag, object.Target
 	actionJSON, _ := json.Marshal(action)
 	now := s.now()
-	a := Authorization{ID: randomID("auth"), AssistantID: assistantID, SourceMessageID: action.SourceMessageID, ActionJSON: string(actionJSON), ActionHash: HashAction(action), RulesHit: `["B7"]`, Status: "approved", Kind: "decision", IssuedBy: "rule", RuleID: ruleID, Decision: "rule", ActionType: object.ActionType, Repo: object.Repo, PullRequest: object.PullRequest, HeadSHA: object.HeadSHA, Tag: object.Tag, Target: object.Target, ExpiresAt: now.Add(authorizationUseTTL), ExpiresAtMS: now.Add(authorizationUseTTL).UnixMilli()}
+	a := Authorization{ID: randomID("auth"), AssistantID: assistantID, SourceMessageID: action.SourceMessageID, ActionJSON: string(actionJSON), ActionHash: HashAction(action), RulesHit: `["B7"]`, Status: "approved", Kind: "decision", IssuedBy: "rule", RuleID: ruleID, Decision: "rule", ActionType: object.ActionType, Repo: object.Repo, PullRequest: object.PullRequest, HeadSHA: object.HeadSHA, Tag: object.Tag, Target: object.Target, GroupID: action.GroupID, ChainKey: action.ChainKey, GroupMessageID: action.GroupMessageID, ExpiresAt: now.Add(authorizationUseTTL), ExpiresAtMS: now.Add(authorizationUseTTL).UnixMilli()}
 	approved := now
 	a.ApprovedAt = &approved
 	if err := s.store.InsertAuthorization(ctx, a); err != nil {

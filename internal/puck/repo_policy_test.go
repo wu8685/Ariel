@@ -235,6 +235,31 @@ func Test0152P2SameTurnTwoActionsTwoCards(t *testing.T) {
 	if err := fixture.module.store.db.QueryRow(`SELECT COUNT(*) FROM authorizations WHERE source_message_id='source-a' AND status='pending'`).Scan(&count); err != nil || count != 2 {
 		t.Fatalf("count=%d err=%v", count, err)
 	}
+	t.Run("expired_pending_is_finalized_before_replacement", func(t *testing.T) {
+		service := NewAuthorizationService(fixture.module.store)
+		action := FrozenAction{Tool: "request_authorization", SourceMessageID: "lazy-source", ActionType: "request_authorization:deploy", Arguments: json.RawMessage(`{}`)}
+		auth, err := service.Request(context.Background(), fixture.id, action, []string{"B5"}, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if auth.ExpiresAtMS != fixture.clock.Now().Add(time.Minute).UnixMilli() {
+			t.Fatal("request ignored the injected clock")
+		}
+		fixture.module.wakeMu.Lock()
+		fixture.clock.advance(auth.ExpiresAt)
+		replacement, err := service.Request(context.Background(), fixture.id, action, []string{"B5"}, time.Minute)
+		fixture.module.wakeMu.Unlock()
+		if err != nil || replacement.ID == auth.ID {
+			t.Fatalf("replacement err=%v same=%t", err, replacement.ID == auth.ID)
+		}
+		stored, err := fixture.module.store.Authorization(context.Background(), fixture.id, auth.ID)
+		if err != nil || stored.Status != "expired" || stored.Decision != "expired" {
+			t.Fatalf("expired pending was not finalized: status=%s decision=%s err=%v", stored.Status, stored.Decision, err)
+		}
+		if _, err := fixture.module.store.BrainWakeByTask(context.Background(), fixture.id, "authorization:"+auth.ID+":expired"); err != nil {
+			t.Fatal("lazy expiry lost its decision wake")
+		}
+	})
 }
 
 func Test0152P2DecisionWakesBrainExactlyOnce(t *testing.T) {

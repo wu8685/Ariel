@@ -342,11 +342,7 @@ func (h *Handler) startTask(ctx context.Context, call Call, authorized bool) Too
 	}
 	created := h.bootstrapStart(ctx, call, input, authorized)
 	if created.Outcome != "accepted" {
-		result := fromResult(created)
-		if result.Data == nil && input.RepoAuthorization != "" {
-			result.Data = map[string]any{"authorizationId": input.RepoAuthorization}
-		}
-		return result
+		return fromExecutionResult(created, input.RepoAuthorization)
 	}
 	threadID, _ := created.Data["threadId"].(string)
 	turnID, _ := created.Data["turnId"].(string)
@@ -380,11 +376,7 @@ func (h *Handler) reuseStartTask(ctx context.Context, call Call, existing Task, 
 	}
 	created := h.bootstrapStart(ctx, call, input, authorized)
 	if created.Outcome != "accepted" {
-		result := fromResult(created)
-		if result.Data == nil && input.RepoAuthorization != "" {
-			result.Data = map[string]any{"authorizationId": input.RepoAuthorization}
-		}
-		return result
+		return fromExecutionResult(created, input.RepoAuthorization)
 	}
 	threadID, _ := created.Data["threadId"].(string)
 	turnID, _ := created.Data["turnId"].(string)
@@ -474,6 +466,17 @@ func ReleaseAllowed(code string) bool {
 	default:
 		return false
 	}
+}
+
+func fromExecutionResult(result Result, authorizationID string) ToolResult {
+	converted := fromResult(result)
+	if !converted.Success && authorizationID != "" {
+		converted.AuthorizationID = authorizationID
+		if converted.Data == nil {
+			converted.Data = map[string]any{"authorizationId": authorizationID}
+		}
+	}
+	return converted
 }
 
 func authorizationErrorCode(err error) string {
@@ -843,10 +846,7 @@ func (h *Handler) sendTurn(ctx context.Context, call Call, authorized bool) Tool
 		return failed
 	}
 	params := mustJSON(map[string]any{"threadId": threadID, "clientMessageId": input.ClientMessageID, "text": text})
-	result := fromResult(h.forwardExecution(ctx, call, authorized, input.RepoAuthorization, deviceID, "turn.start", input.Text, params))
-	if !result.Success && result.Code != "" && result.Data == nil && input.RepoAuthorization != "" {
-		result.Data = map[string]any{"authorizationId": input.RepoAuthorization}
-	}
+	result := fromExecutionResult(h.forwardExecution(ctx, call, authorized, input.RepoAuthorization, deviceID, "turn.start", input.Text, params), input.RepoAuthorization)
 	if result.Code == "NOT_FOUND" && deviceID != "" && threadID != "" {
 		_ = h.backend.NoteThreadGone(ctx, call.AssistantID, deviceID, threadID)
 	}
@@ -1099,7 +1099,7 @@ func (h *Handler) finishTask(ctx context.Context, call Call) ToolResult {
 }
 
 func (h *Handler) requestAuthorization(ctx context.Context, call Call) ToolResult {
-	id, err := h.backend.Authorize(ctx, call.AssistantID, Action{Tool: call.Tool, Arguments: call.Arguments})
+	id, err := h.backend.Authorize(ctx, call.AssistantID, Action{Tool: call.Tool, SourceMessageID: call.SourceMessageID, Arguments: call.Arguments})
 	if err != nil && !errors.Is(err, ErrAuthorizationRequired) {
 		code := "PUCK_UNAVAILABLE"
 		var repoErr *toolcontract.RepoError

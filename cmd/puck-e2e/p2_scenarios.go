@@ -223,7 +223,7 @@ func (r *runner) scenarioP2LaurenFlow() ScenarioResult {
 		return r.p2Send(qa, groupID, chain, p2Action{Stage: stage, Repo: "sandbox/lauren", PullRequest: pr, HeadSHA: p2FixtureSHA})
 	}
 	if err := merge("27", "merge_card"); err != nil || !r.p2Await(func() bool {
-		return r.p2WaitAuth(qa, "pending", 1) && r.p2AuthCardCount(qa, "repo:squash_merge") == 1
+		return r.p2WaitAuth(qa, "pending", 1) && r.p2AuthCardCount(qa, "repo:squash_merge") == 1 && r.groupScalar(`SELECT COUNT(*) FROM group_messages WHERE group_id=? AND role='assistant' AND author_assistant_id=?`, groupID, qa) >= 1
 	}) {
 		return passResult(id, name, append(checks, Check{Name: "first-merge-card"}))
 	}
@@ -365,7 +365,7 @@ func (r *runner) scenarioP2WakeRestart() ScenarioResult {
 	delivered := r.p2Await(func() bool { return r.p2LedgerCount("repo:squash_merge", "sandbox/lauren", "27") == 1 })
 	time.Sleep(500 * time.Millisecond)
 	brainDeliveries := 0
-	for _, clientMessageID := range r.stack.brainTurns {
+	for _, clientMessageID := range r.stack.drainBrainTurns() {
 		if clientMessageID != "" {
 			brainDeliveries++
 		}

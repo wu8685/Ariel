@@ -34,11 +34,8 @@ func (b toolBackend) authorizeRepoAction(ctx context.Context, assistantID string
 	if err != nil {
 		return "", err, true
 	}
-	pending := b.module.pendingTurn(assistantID)
 	frozen := FrozenAction{Tool: action.Tool, SourceMessageID: action.SourceMessageID, ActionType: actionType, Repo: repo, PullRequest: object.PullRequest, HeadSHA: object.HeadSHA, Tag: object.Tag, Target: object.Target, Kind: "decision", Arguments: action.Arguments}
-	if pending.messageID == action.SourceMessageID {
-		frozen.GroupID, frozen.ChainKey, frozen.GroupMessageID = pending.groupID, pending.chainKey, action.SourceMessageID
-	}
+	freezeAuthorizationGroupContext(b.module, assistantID, &frozen)
 	service := NewAuthorizationService(b.module.store)
 	service.now = b.module.now
 	if rule != nil && repo != "" {
@@ -66,6 +63,13 @@ func (b toolBackend) authorizeRepoAction(ctx context.Context, assistantID string
 		return "", err, true
 	}
 	return auth.ID, pucktools.ErrAuthorizationRequired, true
+}
+
+func freezeAuthorizationGroupContext(module *Module, assistantID string, action *FrozenAction) {
+	pending := module.pendingTurn(assistantID)
+	if pending.groupID != "" && pending.messageID == action.SourceMessageID {
+		action.GroupID, action.ChainKey, action.GroupMessageID = pending.groupID, pending.chainKey, action.SourceMessageID
+	}
 }
 
 func repoAuthorizationToolResult(auth Authorization) map[string]any {

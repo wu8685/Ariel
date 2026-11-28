@@ -70,9 +70,7 @@ func execute(ctx context.Context, opt options) (Report, error) {
 	}
 	var stack *stack
 	report := Report{}
-	cleanupTools := func() {}
 	defer func() {
-		cleanupTools()
 		writeReportFiles(root, opt.JSONPath, report)
 		if stack != nil {
 			stack.close()
@@ -105,10 +103,11 @@ func execute(ctx context.Context, opt options) (Report, error) {
 	if opt.UI {
 		stack.webDist = opt.WebDist
 	}
-	cleanupTools, err = prepareRepoTools(iso)
+	launcher, err := prepareRepoTools(iso)
 	if err != nil {
 		return Report{}, err
 	}
+	stack.iso.CodexBinary = launcher
 	if err := stack.startRelay(ctx); err != nil {
 		return Report{}, err
 	}

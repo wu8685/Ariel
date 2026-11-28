@@ -311,6 +311,7 @@ func TestMigrate14To15ExpiresInFlightAuthorizations(t *testing.T) {
 		{"approved-decision", "assistant-a", `{"tool":"request_authorization"}`, "approved"},
 		{"pending-execution", "assistant-a", `{"tool":"start_task"}`, "pending"},
 		{"deleted-decision", "deleted", `{"tool":"request_authorization"}`, "pending"},
+		{"already-expired-decision", "assistant-a", `{"tool":"request_authorization"}`, "expired"},
 	} {
 		if _, err := db.Exec(`INSERT INTO authorizations(id,assistant_id,action_json,action_hash,rules_hit,status,expires_at,created_at) VALUES(?,?,?,?,?,?,?,?)`, row.id, row.assistant, row.action, "hash", "[]", row.status, "2026-11-28T12:00:00Z", "2026-01-01T00:00:00Z"); err != nil {
 			t.Fatal(err)
@@ -330,7 +331,7 @@ func TestMigrate14To15ExpiresInFlightAuthorizations(t *testing.T) {
 	}
 	defer store.Close()
 	var expired, wakes int
-	if err := store.db.QueryRow(`SELECT COUNT(*) FROM authorizations WHERE status='expired'`).Scan(&expired); err != nil || expired != 4 {
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM authorizations WHERE status='expired'`).Scan(&expired); err != nil || expired != 5 {
 		t.Fatalf("expired=%d err=%v", expired, err)
 	}
 	if err := store.db.QueryRow(`SELECT COUNT(*) FROM brain_wakes WHERE task_key IN ('authorization:pending-decision:expired','authorization:approved-decision:expired') AND summary='schema_upgrade'`).Scan(&wakes); err != nil || wakes != 2 {
@@ -342,5 +343,9 @@ func TestMigrate14To15ExpiresInFlightAuthorizations(t *testing.T) {
 	}
 	if err := store.db.QueryRow(`SELECT COUNT(*) FROM brain_wakes WHERE task_key='authorization:pending-execution:expired'`).Scan(&executionWakes); err != nil || executionWakes != 0 {
 		t.Fatalf("execution wakes=%d err=%v", executionWakes, err)
+	}
+	var unrelatedWakes int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM brain_wakes WHERE task_key IN ('authorization:already-expired-decision:expired','authorization:deleted-decision:expired')`).Scan(&unrelatedWakes); err != nil || unrelatedWakes != 0 {
+		t.Fatalf("preexisting or deleted decision wakes=%d err=%v", unrelatedWakes, err)
 	}
 }

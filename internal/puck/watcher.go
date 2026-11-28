@@ -660,10 +660,23 @@ func (m *Module) deliverAuthorizationWakeLocked(ctx context.Context, wake BrainW
 	request := mustJSON(map[string]any{"assistantId": assistant.ID, "threadId": assistant.BrainThreadID, "clientMessageId": newUUID(), "text": authorizationEnvelope(assistant, auth), "model": assistant.BrainModel, "effort": assistant.BrainReasoning})
 	result := m.startBrainTurnTriggered(ctx, assistant, request, "event")
 	if result.Error != nil || result.Outcome != "accepted" {
-		if m.expireBeforeAuthorizationRequeueForTest {
+		if m.expireBeforeAuthorizationRequeue {
 			m.clockAdvanceAuthorizationForTest(ctx, auth)
 		}
-		_, _ = m.store.db.ExecContext(ctx, `UPDATE brain_wakes SET not_before=? WHERE id=?`, nowText(m.now().Add(wakeGroupInterval)), wake.ID)
+		if m.authorizationWakeRetries == nil {
+			m.authorizationWakeRetries = map[string]uint8{}
+		}
+		attempt := m.authorizationWakeRetries[wake.ID]
+		delay := min(2*time.Second<<min(attempt, 4), 30*time.Second)
+		result, updateErr := m.store.db.ExecContext(ctx, `UPDATE brain_wakes SET not_before=? WHERE id=?`, nowText(m.now().Add(delay)), wake.ID)
+		if updateErr == nil {
+			affected, _ := result.RowsAffected()
+			if affected == 0 {
+				delete(m.authorizationWakeRetries, wake.ID)
+				return false
+			}
+			m.authorizationWakeRetries[wake.ID] = min(attempt+1, 4)
+		}
 		return false
 	}
 	turnID, _ := result.Data["turnId"].(string)
@@ -677,6 +690,7 @@ func (m *Module) deliverAuthorizationWakeLocked(ctx context.Context, wake BrainW
 		m.clockAdvanceAuthorizationForTest(ctx, auth)
 	}
 	_ = m.store.DeleteBrainWake(ctx, wake.ID)
+	delete(m.authorizationWakeRetries, wake.ID)
 	return true
 }
 
