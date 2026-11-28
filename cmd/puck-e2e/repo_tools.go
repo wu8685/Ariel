@@ -45,7 +45,7 @@ func prepareRepoTools(iso Isolation) (string, error) {
 	}
 	quote := func(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'" }
 	launcher := filepath.Join(iso.Root, "isolated-codex")
-	body := "#!/bin/sh\nPATH=" + quote(iso.ToolBinDir) + ":\"$PATH\"\nexport PATH\nPUCK_E2E_REPO_LEDGER=" + quote(iso.RepoLedger) + "\nexport PUCK_E2E_REPO_LEDGER\nexec " + quote(iso.CodexBinary) + " \"$@\"\n"
+	body := "#!/bin/sh\nPATH=" + quote(iso.ToolBinDir) + ":\"$PATH\"\nexport PATH\nPUCK_E2E_REPO_LEDGER=" + quote(iso.RepoLedger) + "\nexport PUCK_E2E_REPO_LEDGER\nunset GH_TOKEN GITHUB_TOKEN\nif [ \"$1\" = \"app-server\" ]; then\nset -- \"$@\" -c shell_environment_policy.set.PATH=\"\\\"$PATH\\\"\"\nfi\nexec " + quote(iso.CodexBinary) + " \"$@\"\n"
 	if err := os.WriteFile(launcher, []byte(body), 0o700); err != nil {
 		return "", err
 	}
