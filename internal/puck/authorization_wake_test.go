@@ -100,6 +100,27 @@ func Test0152P2CrashAfterDecideRedelivers(t *testing.T) {
 	}
 }
 
+func Test0152P2AuthorizationDeliveryUsesFrozenPendingWake(t *testing.T) {
+	fixture, id := pendingDecisionFixture(t, "approve_once")
+	if err := fixture.decideJSON(mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": id, "decision": "approve_once"})); err != nil {
+		t.Fatal(err)
+	}
+	calls := fixture.bridge.callsTo("puck.brain.turn.start")
+	if len(calls) != 1 {
+		waitFor(t, func() bool { return len(fixture.bridge.callsTo("puck.brain.turn.start")) == 1 })
+		calls = fixture.bridge.callsTo("puck.brain.turn.start")
+	}
+	if len(calls) != 1 {
+		t.Fatalf("turn starts=%d", len(calls))
+	}
+	var request struct {
+		WakeKey string `json:"wakeKey"`
+	}
+	if err := json.Unmarshal([]byte(calls[0]), &request); err != nil || request.WakeKey != "authorization:"+id+":approve_once" {
+		t.Fatalf("pending wake was not preserved: key=%s err=%v", request.WakeKey, err)
+	}
+}
+
 func Test0152P2DecisionPumpDoesNotDeadlockOnRunningBrain(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

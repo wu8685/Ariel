@@ -14,18 +14,19 @@ import (
 )
 
 type options struct {
-	Root     string
-	Binary   string
-	Socket   string
-	Only     map[string]bool
-	Retries  int
-	Timeout  time.Duration
-	Keep     bool
-	UI       bool
-	Fake     bool
-	WebRoot  string
-	WebDist  string
-	JSONPath string
+	Root              string
+	Binary            string
+	Socket            string
+	Only              map[string]bool
+	Retries           int
+	Timeout           time.Duration
+	Keep              bool
+	UI                bool
+	Fake              bool
+	RealGitHubSandbox bool
+	WebRoot           string
+	WebDist           string
+	JSONPath          string
 }
 
 type metrics struct {
@@ -79,6 +80,9 @@ func execute(ctx context.Context, opt options) (Report, error) {
 			_ = os.RemoveAll(root)
 		}
 	}()
+	if opt.RealGitHubSandbox {
+		return Report{}, fmt.Errorf("real GitHub sandbox is unavailable until Walk provisions an isolated repository and token")
+	}
 	if opt.Socket != "" {
 		return Report{}, fmt.Errorf("refusing Desktop IPC: puck-e2e is headless and will not attach to Codex Desktop")
 	}

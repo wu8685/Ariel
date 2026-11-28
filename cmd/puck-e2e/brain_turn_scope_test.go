@@ -31,7 +31,7 @@ func TestP2WakeRestartCountsOnlyTargetBrain(t *testing.T) {
 }
 
 func TestBrainHostObservesOnlyAcceptedTurnOnce(t *testing.T) {
-	router, err := relay.New(relay.Config{Token: "test-token", WebPIN: "012345", AllowedOrigins: []string{"http://fixture.invalid"}, PuckState: "ready"})
+	router, err := relay.New(relay.Config{Token: "test-token", WebPIN: "012345", AllowedOrigins: []string{"http://fixture.invalid"}, PuckState: "ready", HelloTimeout: time.Second, MutationTimeout: time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +44,7 @@ func TestBrainHostObservesOnlyAcceptedTurnOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer agent.CloseNow()
-	if err := wsjson.Write(ctx, agent, map[string]any{"type": "hello", "v": 1, "role": "agent", "token": "test-token", "deviceId": "mock-mac", "deviceName": "Fixture", "agentEpoch": "fixture", "adapterVersion": "fixture", "capabilities": map[string]bool{"puckBrain": true}}); err != nil {
+	if err := wsjson.Write(ctx, agent, map[string]any{"type": "hello", "v": 1, "role": "agent", "token": "test-token", "deviceId": "mock-mac", "deviceName": "Fixture", "agentEpoch": "fixture", "adapterVersion": "fixture", "capabilities": map[string]bool{"autoLoad": false, "codexReady": true, "puckBrain": true}}); err != nil {
 		t.Fatal(err)
 	}
 	var hello map[string]any
@@ -63,11 +63,20 @@ func TestBrainHostObservesOnlyAcceptedTurnOnce(t *testing.T) {
 	if response := bridge.Forward(ctx, relay.Origin{Kind: "puck", AssistantID: "assistant-a", Trigger: "event"}, "", "puck.brain.turn.start", []byte(`{}`)); response.Error == nil {
 		t.Fatal("invalid request unexpectedly accepted")
 	}
-	request := `{"assistantId":"assistant-a","clientMessageId":"fixture-turn","text":"PUCK_ENVELOPE assistant=assistant-a\n{\"source\":\"authorization\",\"authorizationId\":\"auth-a\",\"decision\":\"approve_once\"}"}`
+	request := `{"assistantId":"assistant-a","threadId":"brain-a","clientMessageId":"00000000-0000-4000-8000-000000000001","text":"fixture","wakeKey":"authorization:auth-a:approve_once"}`
 	done := make(chan relay.PuckResponse, 1)
 	go func() {
 		done <- bridge.Forward(ctx, relay.Origin{Kind: "puck", AssistantID: "assistant-a", Trigger: "event"}, "mock-mac", "puck.brain.turn.start", []byte(request))
 	}()
+	select {
+	case response := <-done:
+		code := ""
+		if response.Error != nil {
+			code = response.Error.Code
+		}
+		t.Fatalf("turn was not forwarded: outcome=%s code=%s", response.Outcome, code)
+	case <-time.After(50 * time.Millisecond):
+	}
 	var forwarded map[string]any
 	if err := wsjson.Read(ctx, agent, &forwarded); err != nil {
 		t.Fatal(err)
@@ -80,7 +89,7 @@ func TestBrainHostObservesOnlyAcceptedTurnOnce(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(observed) != 1 || observed[0].assistantID != "assistant-a" || observed[0].clientMessageID != "fixture-turn" || observed[0].wakeKey != "authorization:auth-a:approve_once" {
+	if len(observed) != 1 || observed[0].assistantID != "assistant-a" || observed[0].clientMessageID != "00000000-0000-4000-8000-000000000001" || observed[0].wakeKey != "authorization:auth-a:approve_once" {
 		t.Fatalf("accepted turn observations=%+v", observed)
 	}
 }

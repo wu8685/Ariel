@@ -659,7 +659,7 @@ func (m *Module) deliverAuthorizationWakeLocked(ctx context.Context, wake BrainW
 	if !m.brainReady(assistant.BrainDeviceID) || assistant.BrainThreadID == "" {
 		return false
 	}
-	request := mustJSON(map[string]any{"assistantId": assistant.ID, "threadId": assistant.BrainThreadID, "clientMessageId": newUUID(), "text": authorizationEnvelope(assistant, auth), "model": assistant.BrainModel, "effort": assistant.BrainReasoning})
+	request := mustJSON(map[string]any{"assistantId": assistant.ID, "threadId": assistant.BrainThreadID, "clientMessageId": newUUID(), "text": authorizationEnvelope(assistant, auth), "model": assistant.BrainModel, "effort": assistant.BrainReasoning, "wakeKey": wake.TaskKey})
 	result := m.startBrainTurnTriggered(ctx, assistant, request, "event")
 	if result.Error != nil || result.Outcome != "accepted" {
 		if m.expireBeforeAuthorizationRequeue {

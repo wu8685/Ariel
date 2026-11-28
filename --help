@@ -1,0 +1,4 @@
+Traceback (most recent call last):
+  File "/Users/wu8685/.ariel-puck-session/detach.py", line 11, in <module>
+    os.execvp(cmd[0], cmd)
+IndexError: list index out of range

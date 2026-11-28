@@ -131,7 +131,7 @@ func (s *stack) startAgent(ctx context.Context) error {
 		done <- desktopagent.Run(agentCtx, desktopagent.Config{
 			URL: "ws://" + s.listen + "/ws", Token: s.token, DeviceID: s.deviceID, DeviceName: "Puck E2E",
 			Binary: s.iso.CodexBinary, CWD: s.iso.AgentStateDir,
-			PuckBrain: true, PuckRoot: s.iso.BrainRoot, Headless: true,
+			PuckBrain: true, PuckRoot: s.iso.BrainRoot, Headless: true, BrainTurnObserved: s.recordBrainTurn,
 		})
 	}()
 	s.agentCancel, s.agentDone = cancel, done

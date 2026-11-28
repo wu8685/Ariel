@@ -32,6 +32,7 @@ type groupBridge struct {
 	starts       []groupTrace
 	interrupts   map[string]int
 	busy         map[string]string
+	wakeKeys     map[string]string
 	gate         *resultGate
 	events       chan relay.BrainEvent
 	cancel       context.CancelFunc
@@ -40,7 +41,7 @@ type groupBridge struct {
 
 func observeGroupBridge(ctx context.Context, base *relay.PuckBridge) *groupBridge {
 	ctx, cancel := context.WithCancel(ctx)
-	bridge := &groupBridge{PuckBridge: base, interrupts: map[string]int{}, busy: map[string]string{}, events: make(chan relay.BrainEvent, 128), cancel: cancel}
+	bridge := &groupBridge{PuckBridge: base, interrupts: map[string]int{}, busy: map[string]string{}, wakeKeys: map[string]string{}, events: make(chan relay.BrainEvent, 128), cancel: cancel}
 	go func() {
 		defer close(bridge.events)
 		for {
@@ -138,6 +139,17 @@ func (bridge *groupBridge) Forward(ctx context.Context, origin relay.Origin, dev
 			}
 		}
 	}
+	if method == "puck.brain.turn.start" {
+		var request struct {
+			AssistantID string `json:"assistantId"`
+			WakeKey     string `json:"wakeKey"`
+		}
+		if json.Unmarshal(raw, &request) == nil && request.WakeKey != "" {
+			bridge.mu.Lock()
+			bridge.wakeKeys[request.AssistantID] = request.WakeKey
+			bridge.mu.Unlock()
+		}
+	}
 	result := bridge.PuckBridge.Forward(ctx, origin, device, method, raw)
 	bridge.mu.Lock()
 	defer bridge.mu.Unlock()
@@ -147,8 +159,10 @@ func (bridge *groupBridge) Forward(ctx context.Context, origin relay.Origin, dev
 	if method == "puck.brain.turn.start" && result.Outcome == "accepted" && result.Error == nil {
 		var params struct{ Text, ClientMessageID string }
 		_ = json.Unmarshal(raw, &params)
+		wakeKey := bridge.wakeKeys[origin.AssistantID]
+		delete(bridge.wakeKeys, origin.AssistantID)
 		if bridge.turnObserver != nil {
-			bridge.turnObserver(origin.AssistantID, params.ClientMessageID, authorizationWakeKey(params.Text))
+			bridge.turnObserver(origin.AssistantID, params.ClientMessageID, wakeKey)
 		}
 		trace := groupTrace{assistant: origin.AssistantID, group: strings.Contains(params.Text, "kind=group_mention")}
 		trace.queue = strings.Contains(params.Text, "kind=bot_queue")
@@ -169,20 +183,6 @@ func (bridge *groupBridge) Forward(ctx context.Context, origin relay.Origin, dev
 		bridge.busy[origin.AssistantID] = trace.turn
 	}
 	return result
-}
-
-func authorizationWakeKey(text string) string {
-	var envelope struct {
-		Source          string `json:"source"`
-		AuthorizationID string `json:"authorizationId"`
-		Decision        string `json:"decision"`
-	}
-	for _, line := range strings.Split(text, "\n") {
-		if json.Unmarshal([]byte(line), &envelope) == nil && envelope.Source == "authorization" && envelope.AuthorizationID != "" {
-			return "authorization:" + envelope.AuthorizationID + ":" + envelope.Decision
-		}
-	}
-	return ""
 }
 
 func (bridge *groupBridge) block(assistant string, posted bool) *resultGate {
