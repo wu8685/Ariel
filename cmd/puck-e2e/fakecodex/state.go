@@ -28,6 +28,7 @@ type world struct {
 	TaskID   string                  `json:"taskId"`
 	Envelope string                  `json:"envelope"`
 	RepoAuth map[string]string       `json:"repoAuth,omitempty"`
+	RepoCWD  map[string]string       `json:"repoCwd,omitempty"`
 	Recalls  map[string]string       `json:"recalls"`
 }
 
@@ -145,6 +146,24 @@ func rememberedRepoAuthorization(threadID string) string {
 	var id string
 	withState(func(state *world) { id = state.RepoAuth[threadID] })
 	return id
+}
+
+func rememberP2ExecutionCWD(threadID, cwd string) {
+	if cwd == "" {
+		return
+	}
+	withState(func(state *world) {
+		if state.RepoCWD == nil {
+			state.RepoCWD = map[string]string{}
+		}
+		state.RepoCWD[threadID] = cwd
+	})
+}
+
+func rememberedP2ExecutionCWD(threadID string) string {
+	var cwd string
+	withState(func(state *world) { cwd = state.RepoCWD[threadID] })
+	return cwd
 }
 
 func rememberRecall(name string, payload map[string]any) {

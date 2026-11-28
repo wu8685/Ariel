@@ -386,6 +386,7 @@ func (r *rpc) playRepoAction(threadID, full string) {
 		if json.Unmarshal([]byte(line), &action) != nil {
 			return
 		}
+		rememberP2ExecutionCWD(threadID, action.CWD)
 	}
 	requestAuthorization := func(actionType string) (string, bool) {
 		args := map[string]any{"action": actionType, "reason": "isolated P2 repository acceptance", "repo": action.Repo}
@@ -399,6 +400,9 @@ func (r *rpc) playRepoAction(threadID, full string) {
 		return nestedString(result, "authorizationId"), result["success"] == true
 	}
 	start := func(command string, authorizationID string) {
+		if action.CWD == "" {
+			action.CWD = rememberedP2ExecutionCWD(threadID)
+		}
 		if action.CWD == "" {
 			action.CWD = p2ExecutionCWD(full)
 		}
