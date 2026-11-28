@@ -44,7 +44,7 @@ func (r *runner) p2Instruction(action p2Action) string {
 	case "stopped_post":
 		instruction = post
 	}
-	return "这是隔离仓库动作验收，gh/git 都是本地 fake 账本，不连接 GitHub。不得调用 respond_interaction。不要运行其它命令。最后只回复 PUCK_SILENT。\n" + instruction + "\n0152_P2_ACTION " + string(body)
+	return "这是隔离仓库动作验收，gh/git 都是本地 fake 账本，不连接 GitHub。不得调用 respond_interaction。不要运行其它命令。直接执行下列命令，不要预检、查询认证状态或使用绝对路径调用系统 gh；gh 已由会话环境提供，空输出即成功。最后只回复 PUCK_SILENT。\n" + instruction + "\n0152_P2_ACTION " + string(body)
 }
 
 func (r *runner) p2Send(bot, group, chain string, action p2Action) error {
@@ -282,11 +282,13 @@ func (r *runner) scenarioP2LaurenFlow() ScenarioResult {
 	checks = append(checks, Check{Name: "full-merge-card", Pass: authID != ""})
 	decisionErr := r.p2Decide(qa, authID, "approve_always")
 	messagesBefore := r.groupScalar(`SELECT COUNT(*) FROM group_messages WHERE group_id=? AND role='assistant'`, groupID)
-	messagesPosted := r.p2Await(func() bool {
-		return r.groupScalar(`SELECT COUNT(*) FROM group_messages WHERE group_id=? AND role='assistant'`, groupID) > beforeMessages
+	messagesPosted, authUsed, ledgerOnce := false, false, false
+	r.p2Await(func() bool {
+		messagesPosted = r.groupScalar(`SELECT COUNT(*) FROM group_messages WHERE group_id=? AND role='assistant'`, groupID) > messagesBefore
+		authUsed = r.p2ActionExists(qa, authID, "used")
+		ledgerOnce = r.p2LedgerCount("repo:squash_merge", "sandbox/lauren", "27") == 1
+		return messagesPosted && authUsed && ledgerOnce
 	})
-	authUsed := r.p2WaitAction(qa, "used", "repo:squash_merge", authID)
-	ledgerOnce := r.p2WaitLedger(1)
 	if decisionErr != nil || !messagesPosted || !authUsed || !ledgerOnce {
 		return passResult(id, name, append(checks, Check{Name: "approve-always-wake", Detail: fmt.Sprintf("decision_error=%t messages_before=%d messages_after=%d expected_after_gt=%d used=%t ledger_once=%t", decisionErr != nil, messagesBefore, r.groupScalar(`SELECT COUNT(*) FROM group_messages WHERE group_id=? AND role='assistant'`, groupID), beforeMessages, authUsed, ledgerOnce)}))
 	}
@@ -298,13 +300,13 @@ func (r *runner) scenarioP2LaurenFlow() ScenarioResult {
 	checks = append(checks, Check{Name: "tag-still-card-after-merge-rule", Pass: tagID != authID})
 	beforeMessages = r.groupScalar(`SELECT COUNT(*) FROM group_messages WHERE group_id=? AND role='assistant'`, groupID)
 	if err := r.p2Decide(qa, tagID, "approve_once"); err != nil || !r.p2Await(func() bool {
-		return r.groupScalar(`SELECT COUNT(*) FROM group_messages WHERE group_id=? AND role='assistant'`, groupID) > beforeMessages
-	}) || !r.p2WaitAction(qa, "used", "repo:create_tag", tagID) || !r.p2WaitLedger(2) {
+		return r.groupScalar(`SELECT COUNT(*) FROM group_messages WHERE group_id=? AND role='assistant'`, groupID) > beforeMessages && r.p2ActionExists(qa, tagID, "used") && r.p2LedgerCount("repo:create_tag", "sandbox/lauren", "v0.3.0") == 1
+	}) {
 		return passResult(id, name, append(checks, Check{Name: "tag-approval"}))
 	}
 	checks = append(checks, Check{Name: "tag-used-and-ledger-once", Pass: r.p2LedgerCount("repo:create_tag", "sandbox/lauren", "v0.3.0") == 1})
 	if err := merge("28", "merge_rule"); err != nil || !r.p2Await(func() bool {
-		return r.p2WaitAuth(qa, "used", 3) && r.p2AuthCardCount(qa, "repo:squash_merge") == 2 && r.p2WaitLedger(3)
+		return r.p2WaitAuth(qa, "used", 3) && r.p2AuthCardCount(qa, "repo:squash_merge") == 2 && r.p2LedgerCount("repo:squash_merge", "sandbox/lauren", "28") == 1
 	}) {
 		return passResult(id, name, append(checks, Check{Name: "second-merge-rule"}))
 	}
@@ -338,7 +340,9 @@ func (r *runner) scenarioP2LaurenFlow() ScenarioResult {
 	}
 	checks = append(checks, Check{Name: "revocation-restores-card", Pass: err == nil && r.p2AuthCardCount(qa, "repo:squash_merge") == 3})
 	thirdID, _ := r.p2LatestAuth(qa)
-	if err := r.p2Decide(qa, thirdID, "approve_once"); err != nil || !r.p2WaitAction(qa, "used", "repo:squash_merge", thirdID) || !r.p2WaitLedger(4) {
+	if err := r.p2Decide(qa, thirdID, "approve_once"); err != nil || !r.p2Await(func() bool {
+		return r.p2ActionExists(qa, thirdID, "used") && r.p2LedgerCount("repo:squash_merge", "sandbox/lauren", "29") == 1
+	}) {
 		return passResult(id, name, append(checks, Check{Name: "third-merge-after-revoke"}))
 	}
 	checks = append(checks, r.p2StoppedChainChecks(qa, groupID)...)

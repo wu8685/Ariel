@@ -15,10 +15,14 @@ import (
 	"github.com/wu8685/Ariel/internal/modelsettings"
 )
 
-type AppServerBootstrapper struct{ Binary string }
+type AppServerBootstrapper struct {
+	Binary             string
+	ExecutionShellPath string
+	startInteractive   func(context.Context, string, string) (executionProcess, error)
+}
 
 type appServerBootstrapLive struct {
-	process                 *appserver.InteractiveProcess
+	process                 executionProcess
 	threadID, turnID, cwd   string
 	clientMessageID         string
 	mu                      sync.Mutex
@@ -29,6 +33,11 @@ type appServerBootstrapLive struct {
 	updates                 chan struct{}
 	terminal                chan struct{}
 	terminalOnce, closeOnce sync.Once
+}
+
+type executionProcess interface {
+	brainProcess
+	Err() error
 }
 
 func (b AppServerBootstrapper) Bootstrap(ctx context.Context, cwd, messageID, text string, images []string) (BootstrapResult, error) {
@@ -47,7 +56,13 @@ func (b AppServerBootstrapper) bootstrap(ctx context.Context, cwd, messageID, te
 	if b.Binary == "" {
 		return BootstrapResult{}, appserver.ErrMethodUnavailable
 	}
-	process, err := appserver.StartInteractive(ctx, b.Binary, cwd)
+	start := b.startInteractive
+	if start == nil {
+		start = func(ctx context.Context, binary, cwd string) (executionProcess, error) {
+			return appserver.StartInteractive(ctx, binary, cwd)
+		}
+	}
+	process, err := start(ctx, b.Binary, cwd)
 	if err != nil {
 		return BootstrapResult{}, err
 	}
@@ -80,6 +95,7 @@ func (b AppServerBootstrapper) bootstrap(ctx context.Context, cwd, messageID, te
 			startParams["config"] = map[string]any{"model_reasoning_effort": settings.Effort}
 		}
 	}
+	addExecutionShellEnvironment(startParams, b.ExecutionShellPath)
 	if err := process.Call(ctx, "thread/start", startParams, &started); err != nil {
 		return BootstrapResult{}, appserver.ErrOutcomeUnknown
 	}
@@ -112,6 +128,7 @@ func (b AppServerBootstrapper) bootstrap(ctx context.Context, cwd, messageID, te
 			turnParams[k] = v
 		}
 	}
+	addExecutionShellEnvironment(turnParams, b.ExecutionShellPath)
 	if err := process.Call(ctx, "turn/start", turnParams, &turnStarted); err != nil || turnStarted.Turn.ID == "" {
 		return BootstrapResult{}, appserver.ErrOutcomeUnknown
 	}
@@ -147,6 +164,31 @@ func (b AppServerBootstrapper) bootstrap(ctx context.Context, cwd, messageID, te
 	keep = true
 	go live.run()
 	return BootstrapResult{ThreadID: live.threadID, TurnID: live.turnID, Title: started.Thread.Name, CWD: cwd, Live: live}, nil
+}
+
+func addExecutionShellEnvironment(params map[string]any, path string) {
+	if path == "" {
+		return
+	}
+	config, _ := params["config"].(map[string]any)
+	if config == nil {
+		config = map[string]any{}
+		params["config"] = config
+	}
+	policy, _ := config["shell_environment_policy"].(map[string]any)
+	if policy == nil {
+		policy = map[string]any{}
+		config["shell_environment_policy"] = policy
+	}
+	policy["inherit"] = "all"
+	set, _ := policy["set"].(map[string]any)
+	if set == nil {
+		set = map[string]any{}
+		policy["set"] = set
+	}
+	set["PATH"] = path
+	set["GH_TOKEN"] = ""
+	set["GITHUB_TOKEN"] = ""
 }
 
 func (l *appServerBootstrapLive) refresh(ctx context.Context) error {
