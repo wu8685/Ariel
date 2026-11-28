@@ -70,6 +70,7 @@ type Module struct {
 	brainReadyOverrideForTest               *bool
 	holdAuthorizationWakeDeletionForTest    bool
 	expireBeforeAuthorizationRequeueForTest bool
+	advanceAuthorizationClockForTest        func()
 }
 
 type observedToolCall struct {
@@ -110,6 +111,7 @@ func NewModuleWithClock(dataDir string, bridge Orchestrator, clock WakeClock) (*
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &Module{store: store, bridge: bridge, supervisor: NewSupervisor(3, time.Minute), rootCtx: ctx, cancel: cancel, watchCancel: map[string]context.CancelFunc{}, pending: map[string]pendingBrainTurn{}, lostBrainTurns: map[string]time.Time{}, toolCalls: map[string][]observedToolCall{}, wakeSkips: map[string][]observedWakeSkip{}, ackDelay: 3 * time.Second, now: clock.Now, wakeClock: clock, wakeAlarm: make(chan wakeAlarm, 1), authorizationAlarm: make(chan uint64, 1)}
+	store.now = clock.Now
 	m.acknowledge = store.AcknowledgeMessage
 	m.acknowledgeGroup = store.AcknowledgeGroupMessage
 	m.tools = pucktools.New(toolOrchestrator{bridge}, toolBackend{module: m})

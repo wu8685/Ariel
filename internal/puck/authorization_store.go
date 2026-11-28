@@ -18,7 +18,7 @@ func (s *Store) ClaimAuthorization(ctx context.Context, assistantID, authorizati
 	var expires int64
 	err := s.db.QueryRowContext(ctx, `SELECT status,rule_id,used_at,expires_at_ms FROM authorizations WHERE id=? AND assistant_id=?`, authorizationID, assistantID).Scan(&status, &ruleID, &usedAt, &expires)
 	if errors.Is(err, sql.ErrNoRows) {
-		return ErrAuthorizationMismatch
+		return ErrAuthorizationConsumed
 	}
 	if err != nil {
 		return err

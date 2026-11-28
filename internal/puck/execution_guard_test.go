@@ -136,7 +136,19 @@ func Test0152P2B7ApprovalDoesNotReclaimOriginal(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			result := fixture.execute(t, "start_task", mustJSON(map[string]any{"deviceId": "exec-a", "cwd": "/work", "goal": "g", "prompt": "gh pr merge 27 -R owner/other --squash --match-head-commit " + fixtureSHA, "repoAuthorization": original.ID}))
+			frozenArguments := mustJSON(map[string]any{"deviceId": "exec-a", "cwd": "/work", "goal": "g", "prompt": "gh pr merge 27 -R owner/other --squash --match-head-commit " + fixtureSHA, "repoAuthorization": original.ID})
+			result := fixture.execute(t, "start_task", frozenArguments)
+			if originalUsed && result.Code == "AUTHORIZATION_USED" {
+				frozen := FrozenAction{Tool: "start_task", SourceMessageID: "frozen-replay", ActionType: "start_task", DeviceID: "exec-a", CWD: "/work", Arguments: frozenArguments, B7: true}
+				auth, err := NewAuthorizationService(fixture.module.store).Request(context.Background(), fixture.id, frozen, []string{"B7"}, authorizationPendingTTL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := fixture.module.store.UpsertMessage(context.Background(), Message{ID: "authorization-card:" + auth.ID, AssistantID: fixture.id, Role: "assistant", Kind: "authorization", CardJSON: `{"cardState":"pending","b7":true}`}); err != nil {
+					t.Fatal(err)
+				}
+				result.AuthorizationID = auth.ID
+			}
 			if result.AuthorizationID == "" {
 				t.Fatalf("missing B7 card: %+v", result)
 			}

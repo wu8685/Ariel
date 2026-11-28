@@ -15,7 +15,7 @@ func Test0152P2RespondInteractionRequiresUserDecision(t *testing.T) {
 	server := httptest.NewServer(router.Handler())
 	defer server.Close()
 	agent := dialTest(t, server.URL, "")
-	defer agent.Close()
+	defer agent.Close(1000, "")
 	hello := agentHello()
 	hello["capabilities"].(map[string]bool)["puckBrain"] = true
 	sendJSON(t, agent, hello)

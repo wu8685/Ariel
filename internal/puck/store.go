@@ -816,13 +816,18 @@ func (s *Store) Authorization(ctx context.Context, assistantID, authorizationID 
 	var expires, approved, used sql.NullString
 	var decided sql.NullString
 	var usedMS sql.NullInt64
+	var expiresAtMS int64
 	var b7 int
-	err := s.db.QueryRowContext(ctx, `SELECT id,assistant_id,source_message_id,action_json,action_hash,rules_hit,status,expires_at,decided_at,kind,issued_by,rule_id,decision,action_type,repo,tag,head_sha,target,pull_request,b7,group_id,chain_key,group_message_id,expires_at_ms,approved_at,used_at,used_at_ms,claim_token,claimed_tool FROM authorizations WHERE assistant_id=? AND id=?`, assistantID, authorizationID).Scan(&a.ID, &a.AssistantID, &a.SourceMessageID, &a.ActionJSON, &a.ActionHash, &a.RulesHit, &a.Status, &expires, &decided, &a.Kind, &a.IssuedBy, &a.RuleID, &a.Decision, &a.ActionType, &a.Repo, &a.Tag, &a.HeadSHA, &a.Target, &a.PullRequest, &b7, &a.GroupID, &a.ChainKey, &a.GroupMessageID, &a.ExpiresAtMS, &approved, &used, &usedMS, &a.ClaimToken, &a.ClaimedTool)
+	err := s.db.QueryRowContext(ctx, `SELECT id,assistant_id,source_message_id,action_json,action_hash,rules_hit,status,expires_at,decided_at,kind,issued_by,rule_id,decision,action_type,repo,tag,head_sha,target,pull_request,b7,group_id,chain_key,group_message_id,expires_at_ms,approved_at,used_at,used_at_ms,claim_token,claimed_tool FROM authorizations WHERE assistant_id=? AND id=?`, assistantID, authorizationID).Scan(&a.ID, &a.AssistantID, &a.SourceMessageID, &a.ActionJSON, &a.ActionHash, &a.RulesHit, &a.Status, &expires, &decided, &a.Kind, &a.IssuedBy, &a.RuleID, &a.Decision, &a.ActionType, &a.Repo, &a.Tag, &a.HeadSHA, &a.Target, &a.PullRequest, &b7, &a.GroupID, &a.ChainKey, &a.GroupMessageID, &expiresAtMS, &approved, &used, &usedMS, &a.ClaimToken, &a.ClaimedTool)
+	a.ExpiresAtMS = expiresAtMS
 	a.ExpiresAt, _ = time.Parse(time.RFC3339Nano, expires.String)
 	if decided.Valid {
 		a.DecidedAt, _ = time.Parse(time.RFC3339Nano, decided.String)
 	}
 	a.B7 = b7 != 0
+	var action FrozenAction
+	_ = json.Unmarshal([]byte(a.ActionJSON), &action)
+	a.RejectOnly = action.RejectOnly
 	a.ApprovedAt = parseNullTime(approved)
 	a.UsedAt = parseNullTime(used)
 	if usedMS.Valid {

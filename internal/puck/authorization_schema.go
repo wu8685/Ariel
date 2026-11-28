@@ -29,6 +29,43 @@ func migrateAuthorizations15(ctx context.Context, tx *sql.Tx, oldVersion int) er
 		return migrationFault(step)
 	}
 	if oldVersion < 15 {
+		var authorizationsTable int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='authorizations'`).Scan(&authorizationsTable); err != nil {
+			return err
+		}
+		if authorizationsTable == 0 {
+			if err := exec(`CREATE TABLE authorizations (
+            id TEXT PRIMARY KEY, assistant_id TEXT NOT NULL REFERENCES assistants(id), action_json TEXT NOT NULL, action_hash TEXT NOT NULL,
+			source_message_id TEXT NOT NULL DEFAULT '', rules_hit TEXT NOT NULL, status TEXT NOT NULL, expires_at TEXT NOT NULL, decided_at TEXT, created_at TEXT NOT NULL)`); err != nil {
+				return err
+			}
+			if err := exec(`CREATE INDEX IF NOT EXISTS authorizations_assistant ON authorizations(assistant_id, status)`); err != nil {
+				return err
+			}
+		}
+		var wakesTable int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='brain_wakes'`).Scan(&wakesTable); err != nil {
+			return err
+		}
+		if wakesTable == 0 {
+			if err := exec(`CREATE TABLE brain_wakes (
+            id TEXT PRIMARY KEY, assistant_id TEXT NOT NULL, task_key TEXT NOT NULL, dedupe_key TEXT NOT NULL,
+            status TEXT NOT NULL, summary TEXT NOT NULL, watch_only INTEGER NOT NULL DEFAULT 0,
+            not_before TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(assistant_id, task_key))`); err != nil {
+				return err
+			}
+		}
+		var rulesTable int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='authorization_rules'`).Scan(&rulesTable); err != nil {
+			return err
+		}
+		if rulesTable == 0 {
+			if err := exec(`CREATE TABLE authorization_rules (
+            id TEXT PRIMARY KEY, assistant_id TEXT NOT NULL REFERENCES assistants(id), action_type TEXT NOT NULL, device_id TEXT NOT NULL,
+            cwd_root TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(assistant_id,action_type,device_id,cwd_root))`); err != nil {
+				return err
+			}
+		}
 		for _, column := range []struct{ name, definition string }{
 			{"kind", "TEXT NOT NULL DEFAULT 'execution'"}, {"issued_by", "TEXT NOT NULL DEFAULT 'card'"},
 			{"rule_id", "TEXT NOT NULL DEFAULT ''"}, {"decision", "TEXT NOT NULL DEFAULT ''"},
@@ -128,13 +165,16 @@ func migrateAuthorizations15(ctx context.Context, tx *sql.Tx, oldVersion int) er
 		if err := exec(`DROP INDEX IF EXISTS authorizations_pending_source_message`); err != nil {
 			return err
 		}
-		if err := exec(`CREATE UNIQUE INDEX authorizations_pending_source_action ON authorizations(assistant_id,source_message_id,action_hash) WHERE source_message_id<>'' AND status='pending'`); err != nil {
+		if err := exec(`CREATE UNIQUE INDEX IF NOT EXISTS authorizations_pending_source_action ON authorizations(assistant_id,source_message_id,action_hash) WHERE source_message_id<>'' AND status='pending'`); err != nil {
 			return err
 		}
-		if err := exec(`CREATE INDEX authorizations_expiry ON authorizations(status,expires_at_ms)`); err != nil {
+		if err := exec(`CREATE INDEX IF NOT EXISTS authorizations_expiry ON authorizations(status,expires_at_ms)`); err != nil {
 			return err
 		}
-		if err := exec(`CREATE INDEX authorizations_rule ON authorizations(rule_id) WHERE rule_id<>''`); err != nil {
+		if err := exec(`CREATE INDEX IF NOT EXISTS authorizations_rule ON authorizations(rule_id) WHERE rule_id<>''`); err != nil {
+			return err
+		}
+		if err := exec(`DROP TABLE IF EXISTS authorization_rules_v15`); err != nil {
 			return err
 		}
 		if err := exec(`CREATE TABLE authorization_rules_v15 (
@@ -158,6 +198,9 @@ func migrateAuthorizations15(ctx context.Context, tx *sql.Tx, oldVersion int) er
 			return err
 		}
 		if err := exec(`ALTER TABLE authorization_rules_v15 RENAME TO authorization_rules`); err != nil {
+			return err
+		}
+		if err := exec(`DROP INDEX IF EXISTS authorization_rules_assistant`); err != nil {
 			return err
 		}
 		if err := exec(`CREATE INDEX authorization_rules_assistant ON authorization_rules(assistant_id, created_at)`); err != nil {

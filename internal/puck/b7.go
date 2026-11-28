@@ -14,7 +14,7 @@ type B7Scan struct {
 	Reason                             string
 }
 
-var shellCommands = regexp.MustCompile(`(?is)(?:^|[;&|]\s*|(?:bash|sh)\s+-c\s+['"]?)((?:[A-Z][A-Z0-9_]*=[^\s]+\s+)*(?:gh|git)\s+[^"'\\\n]*(?:\n[^;&|]*)?)`)
+var shellCommands = regexp.MustCompile(`(?is)(?:^|[;&|]\s*|(?:bash|sh)\s+-c\s+['"]?)((?:[A-Z][A-Z0-9_]*=[^\s]+\s+)*(?:gh|git)[ \t]+[^"'\\\n]*(?:\n[^;&|]*)?)`)
 var prIntent = regexp.MustCompile(`(?i)(?:merge|squash)[\s\S]{0,50}(?:\bpr\b|pull request|#\d+)|(?:合并)[\s\S]{0,20}(?:PR|拉取请求|#?\d+)`)
 var tagIntent = regexp.MustCompile(`(?i)(?:tag|release)[\s\S]{0,40}(?:v?\d+(?:\.\d+)*|#\d+)|(?:打\s*tag|发布版本)[\s\S]{0,30}(?:v?\d+|\d+)`)
 

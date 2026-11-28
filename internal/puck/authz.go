@@ -29,6 +29,8 @@ type AuthorizationCodedError struct{ Code string }
 
 func (e AuthorizationCodedError) Error() string { return e.Code }
 
+func (e AuthorizationCodedError) AuthorizationCode() string { return e.Code }
+
 func (e AuthorizationCodedError) Is(target error) bool {
 	switch target {
 	case ErrAuthorizationConsumed:

@@ -98,7 +98,7 @@ func (m *Module) decideStoredAuthorization(ctx context.Context, auth Authorizati
 		state = "approved"
 	}
 	if auth.Kind == "execution" && status == "used" {
-		state = "consumed"
+		state = "used"
 	}
 	if err := finalizeCardTx(ctx, tx, auth.AssistantID, "authorization-card:"+auth.ID, state, map[string]any{"decision": decision, "decidedAt": now}); err != nil {
 		return err

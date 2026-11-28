@@ -99,6 +99,7 @@ func Test0152P2CrashAfterDecideRedelivers(t *testing.T) {
 func Test0152P2BrainTurnRejectedKeepsWake(t *testing.T) {
 	fixture, id := pendingDecisionFixture(t, "approve_once")
 	fixture.bridge.turnFailures = 1
+	fixture.bridge.turnFailureCode = "PUCK_UNAVAILABLE"
 	if err := fixture.decideJSON(mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": id, "decision": "approve_once"})); err != nil {
 		t.Fatal(err)
 	}
@@ -180,6 +181,7 @@ func Test0152P2ExpiryTimerPersistsAcrossRestart(t *testing.T) {
 
 func Test0152P2ApproveVsExpireRace(t *testing.T) {
 	fixture, id := pendingDecisionFixture(t, "approve_once")
+	fixture.module.setBrainReadyForTest(false)
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
@@ -191,9 +193,16 @@ func Test0152P2ApproveVsExpireRace(t *testing.T) {
 		fixture.clock.advance(fixture.clock.Now().Add(31 * time.Minute))
 	}()
 	wg.Wait()
+	if err := fixture.module.expireDueAuthorizations(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	approved, expired := fixture.wakeCount(t, "approve_once"), fixture.wakeCount(t, "expired")
-	if approved+expired != 1 {
-		t.Fatalf("approved=%d expired=%d", approved, expired)
+	stored, err := fixture.module.store.Authorization(context.Background(), fixture.id, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status != "approved" && stored.Status != "expired" || approved+expired != 1 {
+		t.Fatalf("status=%s approved=%d expired=%d", stored.Status, approved, expired)
 	}
 }
 
@@ -220,18 +229,25 @@ func Test0152P2WakeKeyStateSuffixKeepsExpiry(t *testing.T) {
 		t.Fatal(err)
 	}
 	fixture.clock.advance(fixture.clock.Now().Add(31 * time.Minute))
+	if err := fixture.module.expireDueAuthorizations(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	if fixture.wakeCount(t, "expired") != 1 || fixture.wakeCount(t, "approve_once") != 0 {
 		t.Fatal("expiry did not supersede the undelivered approval")
 	}
 }
 
 func Test0152P2ExpiryAfterAcceptedTurnBeforeWakeDelete(t *testing.T) {
-	fixture, id := pendingDecisionFixture(t, "approve_once")
+	fixture := newPolicyFixture(t, "ask")
+	fixture.module.setBrainReadyForTest(true)
+	id, _ := fixture.authorize(t, `{"action":"squash_merge","reason":"fixture","repo":"owner/repo","pullRequest":27,"headSha":"`+fixtureSHA+`"}`)
 	fixture.module.holdAuthorizationWakeDeletionForTest = true
 	if err := fixture.decideJSON(mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": id, "decision": "approve_once"})); err != nil {
 		t.Fatal(err)
 	}
-	fixture.clock.advance(fixture.clock.Now().Add(31 * time.Minute))
+	if err := fixture.module.expireDueAuthorizations(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	if fixture.wakeCount(t, "approve_once") != 0 || fixture.wakeCount(t, "expired") != 1 {
 		t.Fatal("accepted wake was revived after expiry")
 	}
@@ -241,10 +257,17 @@ func Test0152P2ExpiryAfterAcceptedTurnBeforeWakeDelete(t *testing.T) {
 }
 
 func Test0152P2ExpiryDuringInFlightRejectedTurn(t *testing.T) {
-	fixture, id := pendingDecisionFixture(t, "approve_once")
+	fixture := newPolicyFixture(t, "ask")
+	fixture.module.setBrainReadyForTest(true)
+	id, _ := fixture.authorize(t, `{"action":"squash_merge","reason":"fixture","repo":"owner/repo","pullRequest":27,"headSha":"`+fixtureSHA+`"}`)
 	fixture.bridge.turnFailures = 1
+	fixture.bridge.turnFailureCode = "PUCK_UNAVAILABLE"
 	fixture.module.expireBeforeAuthorizationRequeueForTest = true
 	if err := fixture.decideJSON(mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": id, "decision": "approve_once"})); err != nil {
+		t.Fatal(err)
+	}
+	fixture.clock.advance(fixture.clock.Now().Add(31 * time.Minute))
+	if err := fixture.module.expireDueAuthorizations(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if fixture.wakeCount(t, "approve_once") != 0 || fixture.wakeCount(t, "expired") != 1 {

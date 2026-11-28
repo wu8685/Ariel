@@ -27,6 +27,8 @@ func newAuthorizationFixture(t *testing.T) (*Store, context.Context) {
 			t.Fatal(err)
 		}
 	}
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	store.now = func() time.Time { return now }
 	return store, ctx
 }
 
@@ -170,6 +172,7 @@ func Test0152P2ClaimConditions(t *testing.T) {
 		t.Fatalf("tag mismatch=%v", err)
 	}
 	now = b.ExpiresAt
+	store.now = func() time.Time { return now }
 	if err := store.ClaimAuthorization(ctx, "assistant-a", b.ID, RepoObject{ActionType: b.ActionType, Repo: b.Repo, PullRequest: b.PullRequest, HeadSHA: b.HeadSHA}, "claim-expiry", "start_task"); !errors.Is(err, ErrAuthorizationExpired) {
 		t.Fatalf("expiry=%v", err)
 	}
@@ -240,6 +243,7 @@ func Test0152P2ExpiryBoundaryFakeClock(t *testing.T) {
 		t.Fatal(err)
 	}
 	now = a.ExpiresAt.Add(30 * time.Minute)
+	store.now = func() time.Time { return now }
 	if err := store.ClaimAuthorization(ctx, "assistant-a", a.ID, RepoObject{}, "claim-expiry-boundary", "start_task"); !errors.Is(err, ErrAuthorizationExpired) {
 		t.Fatalf("equal expiry claim=%v", err)
 	}
@@ -248,6 +252,7 @@ func Test0152P2ExpiryBoundaryFakeClock(t *testing.T) {
 		t.Fatal(err)
 	}
 	now = b.ExpiresAt
+	store.now = func() time.Time { return now }
 	if err := service.Decide(ctx, "assistant-a", b.ID, "approve_once", b.ActionHash); !errors.Is(err, ErrAuthorizationExpired) {
 		t.Fatalf("equal expiry approval=%v", err)
 	}

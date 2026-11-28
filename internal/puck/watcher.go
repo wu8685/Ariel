@@ -659,6 +659,9 @@ func (m *Module) deliverAuthorizationWakeLocked(ctx context.Context, wake BrainW
 	request := mustJSON(map[string]any{"assistantId": assistant.ID, "threadId": assistant.BrainThreadID, "clientMessageId": newUUID(), "text": authorizationEnvelope(assistant, auth), "model": assistant.BrainModel, "effort": assistant.BrainReasoning})
 	result := m.startBrainTurnTriggered(ctx, assistant, request, "event")
 	if result.Error != nil || result.Outcome != "accepted" {
+		if m.expireBeforeAuthorizationRequeueForTest {
+			m.clockAdvanceAuthorizationForTest(ctx, auth)
+		}
 		_, _ = m.store.db.ExecContext(ctx, `UPDATE brain_wakes SET not_before=? WHERE id=?`, nowText(m.now().Add(wakeGroupInterval)), wake.ID)
 		return false
 	}
@@ -669,8 +672,17 @@ func (m *Module) deliverAuthorizationWakeLocked(ctx context.Context, wake BrainW
 	pending.wake, pending.chainKey = wake, auth.ChainKey
 	m.pending[assistant.ID] = pending
 	m.pendingMu.Unlock()
+	if m.holdAuthorizationWakeDeletionForTest {
+		m.clockAdvanceAuthorizationForTest(ctx, auth)
+	}
 	_ = m.store.DeleteBrainWake(ctx, wake.ID)
 	return true
+}
+
+func (m *Module) clockAdvanceAuthorizationForTest(ctx context.Context, auth Authorization) {
+	if m.advanceAuthorizationClockForTest != nil {
+		m.advanceAuthorizationClockForTest()
+	}
 }
 
 func (m *Module) deliverGroupWakeLocked(ctx context.Context, wake BrainWake, groupID, messageID, chainKey string) bool {

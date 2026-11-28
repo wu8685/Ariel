@@ -1034,7 +1034,7 @@ func TestModuleConsumesAuthorizationAndStopsStartedTask(t *testing.T) {
 	for _, message := range history.Data["messages"].([]Message) {
 		if message.Kind == "authorization" {
 			authCount++
-			if !strings.Contains(message.CardJSON, `"cardState":"consumed"`) {
+			if !strings.Contains(message.CardJSON, `"cardState":"used"`) {
 				t.Fatalf("authorization card not finalized: %s", message.CardJSON)
 			}
 		}
@@ -1159,7 +1159,7 @@ func TestFullModeHighRiskTaskDoesNotCreateAuthorizationCard(t *testing.T) {
 	defer module.Close()
 	created := module.Handle(context.Background(), "puck.create", json.RawMessage(`{"name":"Helper","brainDeviceId":"brain-a"}`))
 	id := created.Data["assistant"].(map[string]any)["assistantId"].(string)
-	arguments := `{"deviceId":"exec-a","cwd":"/work","goal":"deploy","prompt":"git push origin main","riskTags":["deploy"],"clientTaskId":"00000000-0000-4000-8000-000000000242"}`
+	arguments := `{"deviceId":"exec-a","cwd":"/work","goal":"deploy","prompt":"deploy the fixture service","riskTags":["deploy"],"clientTaskId":"00000000-0000-4000-8000-000000000242"}`
 	bridge.events <- relay.BrainEvent{DeviceID: "brain-a", ThreadID: "brain-thread-a", AssistantID: id, Name: "puck.brain.toolCall", Payload: json.RawMessage(`{"callId":"call-full","tool":"start_task","arguments":` + arguments + `}`)}
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {

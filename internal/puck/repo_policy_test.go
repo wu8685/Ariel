@@ -29,6 +29,7 @@ func newPolicyFixture(t *testing.T, permission string) policyFixture {
 		t.Fatal(err)
 	}
 	module.setBrainReadyForTest(false)
+	module.advanceAuthorizationClockForTest = func() { clock.advance(clock.Now().Add(authorizationUseTTL + time.Millisecond)) }
 	enforceable := true
 	bridge.executionPolicy = &enforceable
 	t.Cleanup(func() { _ = module.Close() })
@@ -243,6 +244,9 @@ func Test0152P2DecisionWakesBrainExactlyOnce(t *testing.T) {
 			id, _ := fixture.authorize(t, `{"action":"squash_merge","reason":"fixture","repo":"owner/repo","pullRequest":27,"headSha":"`+fixtureSHA+`"}`)
 			if decision == "expired" {
 				fixture.clock.advance(fixture.clock.Now().Add(31 * time.Minute))
+				if err := fixture.module.expireDueAuthorizations(context.Background()); err != nil {
+					t.Fatal(err)
+				}
 			} else if err := fixture.decideJSON(mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": id, "decision": decision})); err != nil {
 				t.Fatal(err)
 			}

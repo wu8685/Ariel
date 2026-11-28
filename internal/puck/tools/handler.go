@@ -468,10 +468,17 @@ func ReleaseAllowed(code string) bool {
 }
 
 func authorizationErrorCode(err error) string {
-	for _, code := range []string{"AUTHORIZATION_USED", "AUTHORIZATION_EXPIRED", "AUTHORIZATION_REVOKED"} {
-		if strings.Contains(err.Error(), code) {
-			return code
-		}
+	if coded, ok := err.(interface{ AuthorizationCode() string }); ok {
+		return coded.AuthorizationCode()
+	}
+	if strings.Contains(err.Error(), "AUTHORIZATION_USED") {
+		return "AUTHORIZATION_USED"
+	}
+	if strings.Contains(err.Error(), "AUTHORIZATION_EXPIRED") {
+		return "AUTHORIZATION_EXPIRED"
+	}
+	if strings.Contains(err.Error(), "AUTHORIZATION_REVOKED") {
+		return "AUTHORIZATION_REVOKED"
 	}
 	return "AUTHORIZATION_MISMATCH"
 }
