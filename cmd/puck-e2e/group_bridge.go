@@ -37,6 +37,7 @@ type groupBridge struct {
 	events       chan relay.BrainEvent
 	cancel       context.CancelFunc
 	turnObserver func(string, string, string)
+	wakeObserved bool
 }
 
 func observeGroupBridge(ctx context.Context, base *relay.PuckBridge) *groupBridge {
@@ -144,9 +145,13 @@ func (bridge *groupBridge) Forward(ctx context.Context, origin relay.Origin, dev
 			AssistantID string `json:"assistantId"`
 			WakeKey     string `json:"wakeKey"`
 		}
+		if json.Unmarshal(raw, &request) == nil {
+			fmt.Fprintf(os.Stderr, "P2 wake observation request: hasKey=%t assistantMatches=%t\n", request.WakeKey != "", request.AssistantID == origin.AssistantID)
+		}
 		if json.Unmarshal(raw, &request) == nil && request.WakeKey != "" {
 			bridge.mu.Lock()
 			bridge.wakeKeys[request.AssistantID] = request.WakeKey
+			bridge.wakeObserved = true
 			bridge.mu.Unlock()
 		}
 	}
@@ -161,6 +166,7 @@ func (bridge *groupBridge) Forward(ctx context.Context, origin relay.Origin, dev
 		_ = json.Unmarshal(raw, &params)
 		wakeKey := bridge.wakeKeys[origin.AssistantID]
 		delete(bridge.wakeKeys, origin.AssistantID)
+		fmt.Fprintf(os.Stderr, "P2 wake observation response: targetKey=%t hasPending=%t\n", wakeKey == "authorization:p2-restart-auth:reject", wakeKey != "")
 		if bridge.turnObserver != nil {
 			bridge.turnObserver(origin.AssistantID, params.ClientMessageID, wakeKey)
 		}

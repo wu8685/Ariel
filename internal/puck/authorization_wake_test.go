@@ -121,6 +121,63 @@ func Test0152P2AuthorizationDeliveryUsesFrozenPendingWake(t *testing.T) {
 	}
 }
 
+func Test0152P2StartupWakeAlarmSurvivesDeviceReconciliation(t *testing.T) {
+	clock := &fixtureWakeClock{at: time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)}
+	bridge := &fakeModuleBridge{}
+	module, err := NewModuleWithClock(t.TempDir(), bridge, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer module.Close()
+	if err := module.store.CreateAssistant(context.Background(), Assistant{ID: "assistant-a", Name: "Helper", BrainDeviceID: "brain-a", BrainCWD: "/brain", BrainThreadID: "brain-thread-a", ToolsetVersion: 15, Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	module.wakeMu.Lock()
+	module.wakeAlarm = make(chan wakeAlarm, 1)
+	module.enqueueLocked(context.Background(), BrainWake{ID: "wake-restart", AssistantID: "assistant-a", TaskKey: "authorization:auth-restart:reject", DedupeKey: "authorization:auth-restart:reject", Status: "reject", NotBefore: clock.Now(), CreatedAt: clock.Now()})
+	module.wakeMu.Unlock()
+	module.setBrainReadyForTest(false)
+	clock.advance(clock.Now())
+	module.setBrainReadyForTest(true)
+	module.pumpAssistant(context.Background(), "assistant-a")
+	if len(bridge.callsTo("puck.brain.turn.start")) != 0 {
+		t.Fatal("offline wake unexpectedly started a turn")
+	}
+	module.wakeMu.Lock()
+	generation, timerPresent := module.wakeGeneration, module.wakeTimer != nil
+	if module.wakeTimer == nil || module.wakeGeneration < 2 {
+		module.wakeMu.Unlock()
+		t.Fatalf("device reconciliation did not invalidate the startup alarm: generation=%d timer=%t", generation, timerPresent)
+	}
+	module.wakeMu.Unlock()
+	clock.advance(clock.Now())
+	module.wakeMu.Lock()
+	alarmCount := len(module.wakeAlarm)
+	module.wakeMu.Unlock()
+	if len(bridge.callsTo("puck.brain.turn.start")) != 0 {
+		t.Fatalf("offline alarm unexpectedly started a turn: queued=%d", alarmCount)
+	}
+	waitFor(t, func() bool {
+		module.wakeMu.Lock()
+		defer module.wakeMu.Unlock()
+		return module.wakeTimer != nil
+	})
+	clock.advance(clock.Now())
+	waitFor(t, func() bool { return len(bridge.callsTo("puck.brain.turn.start")) == 1 })
+	if len(bridge.callsTo("puck.brain.turn.start")) != 1 {
+		t.Fatal("startup wake was not delivered")
+	}
+}
+
+func fixtureWakeCount(t *testing.T, module *Module, suffix string) int {
+	t.Helper()
+	var count int
+	if err := module.store.db.QueryRow(`SELECT COUNT(*) FROM brain_wakes WHERE task_key LIKE ?`, "authorization:%:"+suffix).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	return count
+}
+
 func Test0152P2DecisionPumpDoesNotDeadlockOnRunningBrain(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

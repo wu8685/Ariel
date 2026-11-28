@@ -133,6 +133,9 @@ func NewModuleWithClock(dataDir string, bridge Orchestrator, clock WakeClock) (*
 	m.syncBrainThreads(context.Background())
 	m.wg.Add(2)
 	go m.runBrainEvents(ctx)
+	m.wakeMu.Lock()
+	m.armWakeTimerLocked(ctx)
+	m.wakeMu.Unlock()
 	go m.runTaskWatches(ctx)
 	return m, nil
 }

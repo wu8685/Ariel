@@ -32,9 +32,6 @@ func watchMapKey(deviceID, threadID, assistantID string) string {
 func (m *Module) runTaskWatches(ctx context.Context) {
 	defer m.wg.Done()
 	m.reconcileWatches(ctx)
-	m.wakeMu.Lock()
-	m.armWakeTimerLocked(ctx)
-	m.wakeMu.Unlock()
 	var device <-chan map[string]any
 	if source, ok := m.bridge.(deviceStatusSource); ok {
 		device = source.DeviceStatus()
@@ -538,6 +535,26 @@ func (m *Module) pumpAssistant(ctx context.Context, assistantID string) {
 	defer m.wakeMu.Unlock()
 	m.pumpLocked(ctx, assistantID)
 	m.armWakeTimerLocked(ctx)
+	m.redeliverWakeAlarmLocked(assistantID)
+}
+
+func (m *Module) redeliverWakeAlarmLocked(assistantID string) {
+	generation := m.wakeGeneration
+	for len(m.wakeAlarm) > 0 {
+		alarm := <-m.wakeAlarm
+		if alarm.assistantID == assistantID && alarm.generation != generation {
+			select {
+			case m.wakeAlarm <- wakeAlarm{assistantID: assistantID, generation: generation}:
+			default:
+			}
+			continue
+		}
+		select {
+		case m.wakeAlarm <- alarm:
+		default:
+		}
+		return
+	}
 }
 
 func (m *Module) pumpLocked(ctx context.Context, assistantID string) {

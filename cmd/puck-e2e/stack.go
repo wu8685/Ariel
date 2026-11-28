@@ -150,6 +150,7 @@ func (s *stack) drainBrainTurns() []string {
 }
 
 func (s *stack) recordBrainTurn(assistantID, clientMessageID string) {
+	fmt.Fprintf(os.Stderr, "P2 wake observation desktop: clientMessagePresent=%t\n", clientMessageID != "")
 	s.recordBrainTurnWithWake(assistantID, clientMessageID, "")
 }
 
