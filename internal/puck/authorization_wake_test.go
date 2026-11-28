@@ -1,0 +1,279 @@
+package puck
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	pucktools "github.com/wu8685/Ariel/internal/puck/tools"
+)
+
+func pendingDecisionFixture(t *testing.T, decision string) (policyFixture, string) {
+	t.Helper()
+	fixture := newPolicyFixture(t, "ask")
+	fixture.module.setBrainReadyForTest(true)
+	id, err := fixture.authorize(t, `{"action":"deploy","reason":"fixture","deviceId":"exec-a","cwd":"/work","riskTags":["deploy"]}`)
+	if !errors.Is(err, pucktools.ErrAuthorizationRequired) || id == "" {
+		t.Fatalf("authorization fixture: id=%q err=%v", id, err)
+	}
+	return fixture, id
+}
+
+func Test0152P2DecideFaultInjectionRollsBackAll(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for step := 1; step <= 4; step++ {
+		t.Run(fmt.Sprintf("step_%d", step), func(t *testing.T) {
+			fixture, id := pendingDecisionFixture(t, "approve_always")
+			decisionFaultAfterStep = step
+			auth, err := fixture.module.store.Authorization(ctx, fixture.id, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				done <- fixture.module.decideStoredAuthorization(ctx, auth, "approve_always", "brain-a")
+			}()
+			select {
+			case err := <-done:
+				decisionFaultAfterStep = 0
+				if err == nil {
+					t.Fatal("injected decision failure was not returned")
+				}
+			case <-ctx.Done():
+				decisionFaultAfterStep = 0
+				t.Fatal("decision transaction deadlocked")
+			}
+			stored, _ := fixture.module.store.Authorization(context.Background(), fixture.id, id)
+			if stored.Status != "pending" || mustRuleCount(t, fixture.module.store) != 0 || fixture.wakeCount(t, "approve_always") != 0 {
+				t.Fatalf("partial decision committed: %+v", stored)
+			}
+			if err := fixture.module.decideStoredAuthorization(ctx, auth, "approve_always", "brain-a"); err != nil {
+				t.Fatal(err)
+			}
+			if fixture.wakeCount(t, "approve_always") != 1 {
+				t.Fatal("retry did not enqueue exactly one wake")
+			}
+		})
+	}
+}
+
+func Test0152P2CrashAfterDecideRedelivers(t *testing.T) {
+	root := t.TempDir()
+	bridge := &fakeModuleBridge{}
+	clock := &fixtureWakeClock{at: time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)}
+	module, err := NewModuleWithClock(root, bridge, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := module.store.CreateAssistant(ctx, Assistant{ID: "assistant-a", Name: "Helper", BrainDeviceID: "brain-a", BrainCWD: "agent-managed", BrainThreadID: "brain-thread-a", ToolsetVersion: 15, Status: "ready", Policy: `{"permissionMode":"ask"}`}); err != nil {
+		t.Fatal(err)
+	}
+	id, err := (toolBackend{module: module}).Authorize(ctx, "assistant-a", pucktools.Action{Tool: "request_authorization", Arguments: json.RawMessage(`{"action":"deploy","reason":"fixture","deviceId":"exec-a","cwd":"/work","riskTags":["deploy"]}`)})
+	if !errors.Is(err, pucktools.ErrAuthorizationRequired) || id == "" {
+		t.Fatalf("authorization fixture: id=%q err=%v", id, err)
+	}
+	auth, err := module.store.Authorization(ctx, "assistant-a", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := module.decideStoredAuthorization(ctx, auth, "approve_once", "brain-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := module.Close(); err != nil {
+		t.Fatal(err)
+	}
+	module, err = NewModuleWithClock(root, bridge, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer module.Close()
+	module.pumpAssistant(ctx, "assistant-a")
+	if got := len(bridge.callsTo("puck.brain.turn.start")); got != 1 {
+		t.Fatalf("turn starts=%d", got)
+	}
+}
+
+func Test0152P2BrainTurnRejectedKeepsWake(t *testing.T) {
+	fixture, id := pendingDecisionFixture(t, "approve_once")
+	fixture.bridge.turnFailures = 1
+	if err := fixture.decideJSON(mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": id, "decision": "approve_once"})); err != nil {
+		t.Fatal(err)
+	}
+	wake, err := fixture.module.store.BrainWakeByTask(context.Background(), fixture.id, "authorization:"+id+":approve_once")
+	if err != nil || !wake.NotBefore.After(fixture.clock.Now()) {
+		t.Fatalf("wake=%+v err=%v", wake, err)
+	}
+	var messages int
+	if err := fixture.module.store.db.QueryRow(`SELECT COUNT(*) FROM conversation_messages WHERE kind='text' AND card_json LIKE '%task_event%'`).Scan(&messages); err != nil || messages != 0 {
+		t.Fatalf("fallback messages=%d err=%v", messages, err)
+	}
+}
+
+func Test0152P2WakeWhileBrainOffline(t *testing.T) {
+	fixture, id := pendingDecisionFixture(t, "approve_once")
+	fixture.module.setBrainReadyForTest(false)
+	if err := fixture.decideJSON(mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": id, "decision": "approve_once"})); err != nil {
+		t.Fatal(err)
+	}
+	if fixture.wakeCount(t, "approve_once") != 1 {
+		t.Fatal("offline wake was lost")
+	}
+	fixture.module.setBrainReadyForTest(true)
+	fixture.module.reconcileDevice(context.Background(), "brain-a")
+	if got := len(fixture.bridge.callsTo("puck.brain.turn.start")); got != 1 {
+		t.Fatalf("delivery count=%d", got)
+	}
+}
+
+func Test0152P2AuthorizationEnvelopeTemplate(t *testing.T) {
+	auth := Authorization{ID: "auth-envelope", Decision: "approve_once", ActionType: "repo:squash_merge", Repo: "owner/repo", PullRequest: 27, HeadSHA: fixtureSHA}
+	envelope := authorizationEnvelope(Assistant{ID: "assistant-a", ToolsetVersion: 15}, auth)
+	for _, required := range []string{auth.ID, "approve_once", auth.ActionType, auth.Repo, "27", "repoAuthorization"} {
+		if !strings.Contains(envelope, required) {
+			t.Errorf("envelope lacks %q", required)
+		}
+	}
+	if strings.Contains(envelope, "taskId") {
+		t.Fatal("authorization envelope contains taskId")
+	}
+}
+
+func Test0152P2ExpiryTimerPersistsAcrossRestart(t *testing.T) {
+	root := t.TempDir()
+	bridge := &fakeModuleBridge{}
+	clock := &fixtureWakeClock{at: time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)}
+	module, err := NewModuleWithClock(root, bridge, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := module.store.CreateAssistant(ctx, Assistant{ID: "assistant-a", Name: "Helper", BrainDeviceID: "brain-a", BrainCWD: "agent-managed", BrainThreadID: "brain-thread-a", ToolsetVersion: 15, Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	service := NewAuthorizationService(module.store)
+	service.now = clock.Now
+	id, err := service.Request(ctx, "assistant-a", FrozenAction{Tool: "request_authorization", ActionType: "request_authorization:deploy", Arguments: []byte(`{}`)}, []string{"B5"}, 30*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	module.rearmAuthorizationExpiryForTest()
+	if err := module.Close(); err != nil {
+		t.Fatal(err)
+	}
+	clock.advance(id.ExpiresAt)
+	module, err = NewModuleWithClock(root, bridge, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer module.Close()
+	waitFor(t, func() bool {
+		stored, _ := module.store.Authorization(ctx, "assistant-a", id.ID)
+		return stored.Status == "expired"
+	})
+	if _, err := module.store.BrainWakeByTask(ctx, "assistant-a", "authorization:"+id.ID+":expired"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func Test0152P2ApproveVsExpireRace(t *testing.T) {
+	fixture, id := pendingDecisionFixture(t, "approve_once")
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_ = fixture.decideJSON(mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": id, "decision": "approve_once"}))
+	}()
+	go func() {
+		defer wg.Done()
+		fixture.clock.advance(fixture.clock.Now().Add(31 * time.Minute))
+	}()
+	wg.Wait()
+	approved, expired := fixture.wakeCount(t, "approve_once"), fixture.wakeCount(t, "expired")
+	if approved+expired != 1 {
+		t.Fatalf("approved=%d expired=%d", approved, expired)
+	}
+}
+
+func Test0152P2AuthorizationWakeBypassesRateLimit(t *testing.T) {
+	fixture := newPolicyFixture(t, "ask")
+	ctx := context.Background()
+	for index := 0; index < 25; index++ {
+		if err := fixture.module.store.RecordWake(ctx, fixture.id, fmt.Sprintf("task-%d", index), fixture.clock.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if got := fixture.module.nextWakeTimeLocked(ctx, fixture.id, fmt.Sprintf("authorization:auth-%d:approve_once", index), fixture.clock.Now()); !got.Equal(fixture.clock.Now()) {
+			t.Fatalf("wake %d delayed to %s", index, got)
+		}
+	}
+	var logs int
+	if err := fixture.module.store.db.QueryRow(`SELECT COUNT(*) FROM wake_log WHERE task_key LIKE 'authorization:%'`).Scan(&logs); err != nil || logs != 0 {
+		t.Fatalf("authorization wake logs=%d err=%v", logs, err)
+	}
+}
+
+func Test0152P2WakeKeyStateSuffixKeepsExpiry(t *testing.T) {
+	fixture, id := pendingDecisionFixture(t, "approve_once")
+	if err := fixture.decideJSON(mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": id, "decision": "approve_once"})); err != nil {
+		t.Fatal(err)
+	}
+	fixture.clock.advance(fixture.clock.Now().Add(31 * time.Minute))
+	if fixture.wakeCount(t, "expired") != 1 || fixture.wakeCount(t, "approve_once") != 0 {
+		t.Fatal("expiry did not supersede the undelivered approval")
+	}
+}
+
+func Test0152P2ExpiryAfterAcceptedTurnBeforeWakeDelete(t *testing.T) {
+	fixture, id := pendingDecisionFixture(t, "approve_once")
+	fixture.module.holdAuthorizationWakeDeletionForTest = true
+	if err := fixture.decideJSON(mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": id, "decision": "approve_once"})); err != nil {
+		t.Fatal(err)
+	}
+	fixture.clock.advance(fixture.clock.Now().Add(31 * time.Minute))
+	if fixture.wakeCount(t, "approve_once") != 0 || fixture.wakeCount(t, "expired") != 1 {
+		t.Fatal("accepted wake was revived after expiry")
+	}
+	if code := fixture.claimFrozenRepoAuthorization(id); code != "AUTHORIZATION_EXPIRED" {
+		t.Fatalf("claim code=%s", code)
+	}
+}
+
+func Test0152P2ExpiryDuringInFlightRejectedTurn(t *testing.T) {
+	fixture, id := pendingDecisionFixture(t, "approve_once")
+	fixture.bridge.turnFailures = 1
+	fixture.module.expireBeforeAuthorizationRequeueForTest = true
+	if err := fixture.decideJSON(mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": id, "decision": "approve_once"})); err != nil {
+		t.Fatal(err)
+	}
+	if fixture.wakeCount(t, "approve_once") != 0 || fixture.wakeCount(t, "expired") != 1 {
+		t.Fatal("rejected in-flight approval was reinserted")
+	}
+}
+
+func Test0152P2ExpiryAfterDeliveryBeforeClaim(t *testing.T) {
+	fixture := newPolicyFixture(t, "ask")
+	id, _ := fixture.authorize(t, `{"action":"squash_merge","reason":"fixture","repo":"owner/repo","pullRequest":27,"headSha":"`+fixtureSHA+`"}`)
+	if err := fixture.decideJSON(mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": id, "decision": "approve_once"})); err != nil {
+		t.Fatal(err)
+	}
+	fixture.clock.advance(fixture.clock.Now().Add(31 * time.Minute))
+	if code := fixture.claimFrozenRepoAuthorization(id); code != "AUTHORIZATION_EXPIRED" {
+		t.Fatalf("claim code=%s", code)
+	}
+	if got := len(fixture.bridge.callsTo("thread.bootstrap")); got != 0 {
+		t.Fatalf("forward count=%d", got)
+	}
+}
+
+func (f policyFixture) claimFrozenRepoAuthorization(id string) string {
+	result := f.module.tools.Execute(context.Background(), pucktools.Call{AssistantID: f.id, Tool: "start_task", Arguments: json.RawMessage(`{"deviceId":"exec-a","cwd":"/work","goal":"g","prompt":"gh pr merge 27 -R owner/repo --squash --match-head-commit ` + fixtureSHA + `","repoAuthorization":"` + id + `"}`)})
+	return result.Code
+}
+
+var _ = errors.New

@@ -97,6 +97,19 @@ type Backend interface {
 	HandoffContext(context.Context, HandoffQuery) (Handoff, error)
 }
 
+type AuthorizationClaim struct {
+	ActionType, Repo, Tag, HeadSHA, Target string
+	PullRequest                            int
+	Satisfiable                            bool
+}
+
+type AuthorizationGuardBackend interface {
+	ReleaseAuthorization(context.Context, string, string, string) error
+	AuthorizationToolsetVersion(context.Context, string) int
+	ClaimExecutionAuthorization(context.Context, string, string, string) (string, string, error)
+	GuardExecutionAuthorization(context.Context, string, string, string) error
+}
+
 type TaskFinish struct {
 	Outcome, Note string
 }
@@ -160,8 +173,12 @@ func (h *Handler) execute(ctx context.Context, call Call, authorized bool) ToolR
 	case "watch_thread":
 		result = h.watchThread(ctx, call)
 	case "request_authorization":
-		if value, details := toolcontract.DecodeAuthorization(call.Arguments); len(details) != 0 {
-			result = invalidStructuredArguments(call.Tool, call.Arguments, details)
+		version := toolcontract.Version
+		if backend, ok := h.backend.(AuthorizationGuardBackend); ok {
+			version = backend.AuthorizationToolsetVersion(ctx, call.AssistantID)
+		}
+		if value, details := toolcontract.DecodeAuthorizationByToolsetVersion(version, call.Arguments); len(details) != 0 {
+			result = codedInvalidArguments(call.Tool, call.Arguments, details)
 		} else if payload, err := json.Marshal(value); err != nil {
 			result = toolError("PUCK_UNAVAILABLE", err.Error())
 		} else {
@@ -252,7 +269,11 @@ func (h *Handler) forward(ctx context.Context, call Call, method string) ToolRes
 	if (method == "thread.list" || method == "thread.read") && result.Outcome == "rejected" && result.Code == "RESYNC_REQUIRED" {
 		result = h.orchestrator.Forward(ctx, origin(call.AssistantID), target, method, params)
 	}
-	return fromResult(result)
+	converted := fromResult(result)
+	if !converted.Success && converted.Data == nil {
+		converted.Data = result.Data
+	}
+	return converted
 }
 
 func (h *Handler) startTask(ctx context.Context, call Call, authorized bool) ToolResult {
@@ -267,9 +288,13 @@ func (h *Handler) startTask(ctx context.Context, call Call, authorized bool) Too
 	if call.SourceMessageID != "" {
 		arguments = withTrustedStartTaskID(arguments, stableTaskID(call.AssistantID, sourceKey))
 	}
-	input, details := toolcontract.DecodeStartTask(arguments)
+	version := toolcontract.Version
+	if backend, ok := h.backend.(AuthorizationGuardBackend); ok {
+		version = backend.AuthorizationToolsetVersion(ctx, call.AssistantID)
+	}
+	input, details := toolcontract.DecodeStartTaskByToolsetVersion(version, arguments)
 	if len(details) != 0 {
-		return invalidArguments("invalid start_task arguments", details)
+		return codedInvalidArguments("start_task", call.Arguments, details)
 	}
 	if call.SourceMessageID != "" {
 		input.ClientTaskID = stableTaskID(call.AssistantID, sourceKey)
@@ -379,6 +404,11 @@ func (h *Handler) authorizationResult(ctx context.Context, call Call, input tool
 		if errors.Is(err, ErrAuthorizationRequired) {
 			return ToolResult{Code: "AUTHORIZATION_REQUIRED", AuthorizationID: authorizationID}, true
 		}
+		for _, code := range []string{"AUTHORIZATION_USED", "AUTHORIZATION_EXPIRED", "AUTHORIZATION_REVOKED"} {
+			if err.Error() == code {
+				return ToolResult{Code: code, Message: err.Error(), AuthorizationID: authorizationID}, true
+			}
+		}
 		return toolError("PUCK_UNAVAILABLE", err.Error()), true
 	}
 	if authorizationID != "" {
@@ -401,7 +431,49 @@ func (h *Handler) bootstrapStart(ctx context.Context, call Call, input toolcontr
 	if failed.Code != "" {
 		return Result{Outcome: "rejected", Code: failed.Code, Message: failed.Message}
 	}
-	return h.orchestrator.Forward(ctx, h.requestOrigin(ctx, call, authorized), input.DeviceID, "thread.bootstrap", mustJSON(map[string]any{"cwd": input.CWD, "clientMessageId": input.ClientTaskID, "text": text}))
+	return h.forwardExecution(ctx, call, authorized, input.RepoAuthorization, input.DeviceID, "thread.bootstrap", input.Prompt, mustJSON(map[string]any{"cwd": input.CWD, "clientMessageId": input.ClientTaskID, "text": text}))
+}
+
+func (h *Handler) forwardExecution(ctx context.Context, call Call, authorized bool, authorizationID, deviceID, method, prompt string, params json.RawMessage) Result {
+	claimToken := ""
+	claimID := ""
+	if !authorized && authorizationID != "" {
+		if backend, ok := h.backend.(AuthorizationGuardBackend); ok {
+			if err := backend.GuardExecutionAuthorization(ctx, call.AssistantID, authorizationID, prompt); err != nil {
+				return Result{Outcome: "rejected", Code: authorizationErrorCode(err), Message: err.Error(), Data: map[string]any{"authorizationId": authorizationID}}
+			}
+			id, token, err := backend.ClaimExecutionAuthorization(ctx, call.AssistantID, authorizationID, prompt)
+			if err != nil {
+				return Result{Outcome: "rejected", Code: authorizationErrorCode(err), Message: err.Error(), Data: map[string]any{"authorizationId": authorizationID}}
+			}
+			claimToken, claimID = token, id
+		}
+	}
+	result := h.orchestrator.Forward(ctx, h.requestOrigin(ctx, call, authorized), deviceID, method, params)
+	if claimToken != "" && result.Outcome != "accepted" && ReleaseAllowed(result.Code) {
+		if backend, ok := h.backend.(AuthorizationGuardBackend); ok {
+			_ = backend.ReleaseAuthorization(ctx, call.AssistantID, claimID, claimToken)
+		}
+	}
+	return result
+}
+
+func ReleaseAllowed(code string) bool {
+	switch code {
+	case "DEVICE_OFFLINE", "PROTOCOL_UNSUPPORTED", "EXECUTION_POLICY_UNENFORCEABLE", "UNAUTHORIZED", "RECURSION_DENIED", "OVERLOADED":
+		return true
+	default:
+		return false
+	}
+}
+
+func authorizationErrorCode(err error) string {
+	for _, code := range []string{"AUTHORIZATION_USED", "AUTHORIZATION_EXPIRED", "AUTHORIZATION_REVOKED"} {
+		if strings.Contains(err.Error(), code) {
+			return code
+		}
+	}
+	return "AUTHORIZATION_MISMATCH"
 }
 
 func (h *Handler) handoffText(ctx context.Context, call Call, instruction, deviceID, threadID string, includeMessages, referenceThreads []string) (string, ToolResult) {
@@ -523,6 +595,9 @@ func (h *Handler) continueReusableTask(ctx context.Context, call Call, task Task
 		"text":            input.Prompt,
 		"riskTags":        tags,
 		"clientMessageId": reuseClientMessageID(call.AssistantID, call.SourceMessageID, task.ID, input.Prompt),
+	}
+	if input.RepoAuthorization != "" {
+		payload["repoAuthorization"] = input.RepoAuthorization
 	}
 	if len(input.IncludeMessages) > 0 {
 		payload["includeMessages"] = input.IncludeMessages
@@ -683,9 +758,13 @@ func trimReuseFillers(prefix string) string {
 }
 
 func (h *Handler) sendTurn(ctx context.Context, call Call, authorized bool) ToolResult {
-	input, details := toolcontract.DecodeSendTurn(call.Arguments)
+	version := toolcontract.Version
+	if backend, ok := h.backend.(AuthorizationGuardBackend); ok {
+		version = backend.AuthorizationToolsetVersion(ctx, call.AssistantID)
+	}
+	input, details := toolcontract.DecodeSendTurnByToolsetVersion(version, call.Arguments)
 	if len(details) != 0 {
-		return invalidArguments("invalid send_turn arguments", details)
+		return codedInvalidArguments("send_turn", call.Arguments, details)
 	}
 	input.ClientMessageID = toolcontract.FillUUID(input.ClientMessageID)
 	deviceID, threadID := input.DeviceID, input.ThreadID
@@ -731,6 +810,11 @@ func (h *Handler) sendTurn(ctx context.Context, call Call, authorized bool) Tool
 			if errors.Is(err, ErrAuthorizationRequired) {
 				return ToolResult{Code: "AUTHORIZATION_REQUIRED", AuthorizationID: authorizationID}
 			}
+			for _, code := range []string{"AUTHORIZATION_USED", "AUTHORIZATION_EXPIRED", "AUTHORIZATION_REVOKED"} {
+				if err.Error() == code {
+					return ToolResult{Code: code, Message: err.Error(), AuthorizationID: authorizationID}
+				}
+			}
 			return toolError("PUCK_UNAVAILABLE", err.Error())
 		}
 		if authorizationID != "" {
@@ -747,7 +831,10 @@ func (h *Handler) sendTurn(ctx context.Context, call Call, authorized bool) Tool
 		return failed
 	}
 	params := mustJSON(map[string]any{"threadId": threadID, "clientMessageId": input.ClientMessageID, "text": text})
-	result := fromResult(h.orchestrator.Forward(ctx, requestOrigin, deviceID, "turn.start", params))
+	result := fromResult(h.forwardExecution(ctx, call, authorized, input.RepoAuthorization, deviceID, "turn.start", input.Text, params))
+	if !result.Success && result.Code != "" && result.Data == nil && input.RepoAuthorization != "" {
+		result.Data = map[string]any{"authorizationId": input.RepoAuthorization}
+	}
 	if result.Code == "NOT_FOUND" && deviceID != "" && threadID != "" {
 		_ = h.backend.NoteThreadGone(ctx, call.AssistantID, deviceID, threadID)
 	}
@@ -1002,10 +1089,25 @@ func (h *Handler) finishTask(ctx context.Context, call Call) ToolResult {
 func (h *Handler) requestAuthorization(ctx context.Context, call Call) ToolResult {
 	id, err := h.backend.Authorize(ctx, call.AssistantID, Action{Tool: call.Tool, Arguments: call.Arguments})
 	if err != nil && !errors.Is(err, ErrAuthorizationRequired) {
-		return toolError("PUCK_UNAVAILABLE", err.Error())
+		code := "PUCK_UNAVAILABLE"
+		var repoErr *toolcontract.RepoError
+		if errors.As(err, &repoErr) {
+			code = repoErr.Code
+		} else if err.Error() == "INVALID_ARGUMENT" {
+			code = "INVALID_ARGUMENT"
+		}
+		return toolError(code, err.Error())
 	}
 	if id == "" {
 		return ToolResult{Success: true, Data: map[string]any{"autoApproved": true}}
+	}
+	if provider, ok := h.backend.(interface {
+		AuthorizationResult(context.Context, string, string) (map[string]any, error)
+	}); ok {
+		data, err := provider.AuthorizationResult(ctx, call.AssistantID, id)
+		if err == nil && data != nil {
+			return ToolResult{Success: true, Data: data}
+		}
 	}
 	return ToolResult{Code: "AUTHORIZATION_REQUIRED", AuthorizationID: id}
 }
@@ -1026,7 +1128,7 @@ func fromResult(result Result) ToolResult {
 	if code == "" {
 		code = "PUCK_UNAVAILABLE"
 	}
-	return toolError(code, result.Message)
+	return ToolResult{Code: code, Message: result.Message, Data: result.Data}
 }
 
 func toolError(code, message string) ToolResult { return ToolResult{Code: code, Message: message} }
@@ -1063,6 +1165,17 @@ func invalidStructuredArguments(tool string, raw json.RawMessage, details []tool
 func mustJSON(value any) json.RawMessage {
 	encoded, _ := json.Marshal(value)
 	return encoded
+}
+
+func codedInvalidArguments(tool string, raw json.RawMessage, details []toolcontract.FieldError) ToolResult {
+	result := invalidStructuredArguments(tool, raw, details)
+	for _, detail := range details {
+		if detail.Code != "" {
+			result.Code = detail.Code
+			break
+		}
+	}
+	return result
 }
 
 func boundResult(result ToolResult) ToolResult {

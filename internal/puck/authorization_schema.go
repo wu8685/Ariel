@@ -1,0 +1,171 @@
+package puck
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+var migrationFaultAfterStep int
+
+func migrationFault(step int) error {
+	if migrationFaultAfterStep == step {
+		return errors.New("injected schema migration failure")
+	}
+	return nil
+}
+
+func migrateAuthorizations15(ctx context.Context, tx *sql.Tx, oldVersion int) error {
+	step := 0
+	exec := func(statement string, arguments ...any) error {
+		if _, err := tx.ExecContext(ctx, statement, arguments...); err != nil {
+			return err
+		}
+		step++
+		return migrationFault(step)
+	}
+	if oldVersion < 15 {
+		for _, column := range []struct{ name, definition string }{
+			{"kind", "TEXT NOT NULL DEFAULT 'execution'"}, {"issued_by", "TEXT NOT NULL DEFAULT 'card'"},
+			{"rule_id", "TEXT NOT NULL DEFAULT ''"}, {"decision", "TEXT NOT NULL DEFAULT ''"},
+			{"action_type", "TEXT NOT NULL DEFAULT ''"}, {"repo", "TEXT NOT NULL DEFAULT ''"},
+			{"tag", "TEXT NOT NULL DEFAULT ''"}, {"head_sha", "TEXT NOT NULL DEFAULT ''"},
+			{"target", "TEXT NOT NULL DEFAULT ''"}, {"pull_request", "INTEGER NOT NULL DEFAULT 0"},
+			{"b7", "INTEGER NOT NULL DEFAULT 0"}, {"group_id", "TEXT NOT NULL DEFAULT ''"},
+			{"chain_key", "TEXT NOT NULL DEFAULT ''"}, {"group_message_id", "TEXT NOT NULL DEFAULT ''"},
+			{"expires_at_ms", "INTEGER NOT NULL DEFAULT 0"}, {"approved_at", "TEXT"},
+			{"used_at", "TEXT"}, {"used_at_ms", "INTEGER"},
+			{"claim_token", "TEXT NOT NULL DEFAULT ''"}, {"claimed_tool", "TEXT NOT NULL DEFAULT ''"},
+		} {
+			var present int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('authorizations') WHERE name=?`, column.name).Scan(&present); err != nil {
+				return err
+			}
+			if present == 0 {
+				if err := exec(`ALTER TABLE authorizations ADD COLUMN ` + column.name + ` ` + column.definition); err != nil {
+					return err
+				}
+			}
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT id,action_json,status,expires_at FROM authorizations`)
+		if err != nil {
+			return err
+		}
+		type oldAuthorization struct{ id, action, status, expires string }
+		var old []oldAuthorization
+		for rows.Next() {
+			var row oldAuthorization
+			if err := rows.Scan(&row.id, &row.action, &row.status, &row.expires); err != nil {
+				rows.Close()
+				return err
+			}
+			old = append(old, row)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		for _, row := range old {
+			var action FrozenAction
+			_ = json.Unmarshal([]byte(row.action), &action)
+			kind := "execution"
+			if action.Tool == "request_authorization" {
+				kind = "decision"
+			}
+			expires := int64(0)
+			if parsed, err := time.Parse(time.RFC3339Nano, row.expires); err == nil {
+				expires = parsed.UnixMilli()
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE authorizations SET kind=?,action_type=?,expires_at_ms=? WHERE id=?`, kind, action.ActionType, expires, row.id); err != nil {
+				return err
+			}
+		}
+		step++
+		if err := migrationFault(step); err != nil {
+			return err
+		}
+		if err := exec(`UPDATE authorizations SET status='used',used_at=decided_at,used_at_ms=CAST(strftime('%s',decided_at) AS INTEGER)*1000 WHERE status='consumed'`); err != nil {
+			return err
+		}
+		if err := exec(`UPDATE authorizations SET status='expired',decision='expired',decided_at=? WHERE status IN ('pending','approved')`, nowText(time.Now())); err != nil {
+			return err
+		}
+		rows, err = tx.QueryContext(ctx, `SELECT id,assistant_id FROM authorizations WHERE kind='decision' AND status='expired' AND decision='expired'`)
+		if err != nil {
+			return err
+		}
+		var decisions []struct{ id, assistant string }
+		for rows.Next() {
+			var row struct{ id, assistant string }
+			if err := rows.Scan(&row.id, &row.assistant); err != nil {
+				rows.Close()
+				return err
+			}
+			decisions = append(decisions, row)
+		}
+		rows.Close()
+		for _, row := range decisions {
+			var active int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM assistants WHERE id=? AND deleted_at IS NULL`, row.assistant).Scan(&active); err != nil {
+				return err
+			}
+			if active == 0 {
+				continue
+			}
+			key := "authorization:" + row.id + ":expired"
+			if _, err := tx.ExecContext(ctx, `INSERT INTO brain_wakes(id,assistant_id,task_key,dedupe_key,status,summary,not_before,created_at) VALUES(?,?,?,?,?,'schema_upgrade',?,?) ON CONFLICT(assistant_id,task_key) DO NOTHING`, randomID("wake"), row.assistant, key, key, "expired", nowText(time.Now()), nowText(time.Now())); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE conversation_messages SET card_json=json_set(card_json,'$.cardState','expired','$.decision','expired') WHERE id=?`, "authorization-card:"+row.id); err != nil {
+				return err
+			}
+		}
+		if err := exec(`DROP INDEX IF EXISTS authorizations_pending_source_message`); err != nil {
+			return err
+		}
+		if err := exec(`CREATE UNIQUE INDEX authorizations_pending_source_action ON authorizations(assistant_id,source_message_id,action_hash) WHERE source_message_id<>'' AND status='pending'`); err != nil {
+			return err
+		}
+		if err := exec(`CREATE INDEX authorizations_expiry ON authorizations(status,expires_at_ms)`); err != nil {
+			return err
+		}
+		if err := exec(`CREATE INDEX authorizations_rule ON authorizations(rule_id) WHERE rule_id<>''`); err != nil {
+			return err
+		}
+		if err := exec(`CREATE TABLE authorization_rules_v15 (
+  id TEXT PRIMARY KEY,
+  assistant_id TEXT NOT NULL REFERENCES assistants(id),
+  action_type TEXT NOT NULL,
+  device_id TEXT NOT NULL,
+  cwd_root TEXT NOT NULL,
+  repo TEXT NOT NULL DEFAULT '',
+  host TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  CHECK ((action_type LIKE 'repo:%' AND repo <> '' AND device_id = '' AND cwd_root = '')
+      OR (action_type NOT LIKE 'repo:%' AND repo = '')),
+  UNIQUE(assistant_id, action_type, device_id, cwd_root, repo))`); err != nil {
+			return err
+		}
+		if err := exec(`INSERT INTO authorization_rules_v15(id,assistant_id,action_type,device_id,cwd_root,repo,host,created_at) SELECT id,assistant_id,action_type,device_id,cwd_root,'','',created_at FROM authorization_rules`); err != nil {
+			return err
+		}
+		if err := exec(`DROP TABLE authorization_rules`); err != nil {
+			return err
+		}
+		if err := exec(`ALTER TABLE authorization_rules_v15 RENAME TO authorization_rules`); err != nil {
+			return err
+		}
+		if err := exec(`CREATE INDEX authorization_rules_assistant ON authorization_rules(assistant_id, created_at)`); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+var _ = fmt.Sprintf
+var _ = strings.Contains

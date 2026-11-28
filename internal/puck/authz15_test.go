@@ -1,0 +1,309 @@
+package puck
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const fixtureSHA = "0123456789abcdef0123456789abcdef01234567"
+
+func newAuthorizationFixture(t *testing.T) (*Store, context.Context) {
+	t.Helper()
+	store, err := OpenStore(filepath.Join(t.TempDir(), "puck.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	ctx := context.Background()
+	for _, id := range []string{"assistant-a", "assistant-b"} {
+		if err := store.CreateAssistant(ctx, Assistant{ID: id, Name: id, BrainDeviceID: "brain-a", BrainCWD: "/brain", ToolsetVersion: 15, Status: "ready"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return store, ctx
+}
+
+func approvedRepoAuthorization(t *testing.T, store *Store, now *time.Time, id string) Authorization {
+	t.Helper()
+	action := FrozenAction{Tool: "request_authorization", ActionType: "repo:squash_merge", Repo: "owner/repo", PullRequest: 27, HeadSHA: fixtureSHA, Arguments: []byte(`{"action":"squash_merge","repo":"owner/repo","pullRequest":27,"headSha":"` + fixtureSHA + `"}`)}
+	a := Authorization{ID: id, AssistantID: "assistant-a", ActionJSON: string(mustJSON(action)), ActionHash: HashAction(action), RulesHit: "[]", Status: "approved", Kind: "decision", IssuedBy: "rule", RuleID: "rule-a", Decision: "rule", ActionType: action.ActionType, Repo: action.Repo, PullRequest: 27, HeadSHA: fixtureSHA, ExpiresAt: now.Add(30 * time.Minute), ExpiresAtMS: now.Add(30 * time.Minute).UnixMilli()}
+	if err := store.InsertAuthorization(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpsertAuthorizationRule(context.Background(), AuthorizationRule{ID: "rule-a", AssistantID: "assistant-a", ActionType: action.ActionType, Repo: action.Repo}); err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+func Test0152P2AuthorizationStateMachine(t *testing.T) {
+	store, ctx := newAuthorizationFixture(t)
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	service := NewAuthorizationService(store)
+	service.now = func() time.Time { return now }
+	action := FrozenAction{Tool: "request_authorization", ActionType: "repo:create_tag", Repo: "owner/repo", Tag: "v1", Target: fixtureSHA, Arguments: []byte(`{}`)}
+	for _, decision := range []string{"approve_once", "reject"} {
+		a, err := service.Request(ctx, "assistant-a", action, []string{"B7"}, 30*time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := service.Decide(ctx, "assistant-a", a.ID, decision, a.ActionHash); err != nil {
+			t.Fatal(err)
+		}
+		stored, _ := store.Authorization(ctx, "assistant-a", a.ID)
+		want := "approved"
+		if decision == "reject" {
+			want = "rejected"
+		}
+		if stored.Status != want {
+			t.Errorf("decision=%s status=%s", decision, stored.Status)
+		}
+		if err := service.Decide(ctx, "assistant-a", a.ID, "approve_once", a.ActionHash); !errors.Is(err, ErrAuthorizationConsumed) {
+			t.Errorf("terminal state transition err=%v", err)
+		}
+	}
+	a := approvedRepoAuthorization(t, store, &now, "auth-state-expire")
+	now = a.ExpiresAt
+	if err := store.ExpireAuthorization(ctx, "assistant-a", a.ID, now, "fake_clock"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ClaimAuthorization(ctx, "assistant-a", a.ID, RepoObject{ActionType: a.ActionType, Repo: a.Repo, PullRequest: a.PullRequest, HeadSHA: a.HeadSHA}, "claim", "start_task"); !errors.Is(err, ErrAuthorizationExpired) {
+		t.Fatalf("expired claim=%v", err)
+	}
+	now = now.Add(-time.Minute)
+	b := approvedRepoAuthorization(t, store, &now, "auth-state-release")
+	if err := store.ClaimAuthorization(ctx, "assistant-a", b.ID, RepoObject{ActionType: b.ActionType, Repo: b.Repo, PullRequest: b.PullRequest, HeadSHA: b.HeadSHA}, "claim-release", "start_task"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReleaseAuthorization(ctx, "assistant-a", b.ID, "claim-release", now); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func Test0152P2RuleIssuedAuthorizationPersisted(t *testing.T) {
+	store, ctx := newAuthorizationFixture(t)
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	if _, err := store.UpsertAuthorizationRule(ctx, AuthorizationRule{ID: "rule-a", AssistantID: "assistant-a", ActionType: "repo:squash_merge", Repo: "owner/repo"}); err != nil {
+		t.Fatal(err)
+	}
+	service := NewAuthorizationService(store)
+	service.now = func() time.Time { return now }
+	issued, err := service.IssueRuleAuthorization(ctx, "assistant-a", "rule-a", RepoObject{ActionType: "repo:squash_merge", Repo: "owner/repo", PullRequest: 27, HeadSHA: fixtureSHA}, FrozenAction{Tool: "request_authorization", Arguments: []byte(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := store.Authorization(ctx, "assistant-a", issued.ID)
+	if err != nil || stored.Status != "approved" || stored.IssuedBy != "rule" || stored.RuleID != "rule-a" || stored.Repo != "owner/repo" || stored.HeadSHA != fixtureSHA || stored.ExpiresAtMS != now.Add(30*time.Minute).UnixMilli() {
+		t.Fatalf("stored=%+v err=%v", stored, err)
+	}
+}
+
+func Test0152P2ConcurrentClaimForwardsOnce(t *testing.T) {
+	store, ctx := newAuthorizationFixture(t)
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	a := approvedRepoAuthorization(t, store, &now, "auth-concurrent")
+	var successes, used, forwards atomic.Int32
+	var wg sync.WaitGroup
+	for range 32 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			err := store.ClaimAuthorization(ctx, "assistant-a", a.ID, RepoObject{ActionType: a.ActionType, Repo: a.Repo, PullRequest: a.PullRequest, HeadSHA: a.HeadSHA}, randomID("claim"), "start_task")
+			switch {
+			case err == nil:
+				successes.Add(1)
+				forwards.Add(1)
+			case errors.Is(err, ErrAuthorizationConsumed):
+				used.Add(1)
+			default:
+				t.Errorf("claim err=%v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if successes.Load() != 1 || used.Load() != 31 || forwards.Load() != 1 {
+		t.Fatalf("success=%d used=%d forwards=%d", successes.Load(), used.Load(), forwards.Load())
+	}
+	var rows int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM authorizations WHERE id=? AND status='used'`, a.ID).Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("used rows=%d err=%v", rows, err)
+	}
+}
+
+func Test0152P2ClaimConditions(t *testing.T) {
+	store, ctx := newAuthorizationFixture(t)
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	a := approvedRepoAuthorization(t, store, &now, "auth-conditions")
+	tests := []struct {
+		name, assistant string
+		object          RepoObject
+		want            error
+	}{
+		{"other_bot", "assistant-b", RepoObject{ActionType: a.ActionType, Repo: a.Repo, PullRequest: 27, HeadSHA: fixtureSHA}, ErrAuthorizationConsumed},
+		{"action", "assistant-a", RepoObject{ActionType: "repo:create_tag", Repo: a.Repo, Tag: "v1", Target: fixtureSHA}, ErrAuthorizationMismatch},
+		{"repo", "assistant-a", RepoObject{ActionType: a.ActionType, Repo: "owner/other", PullRequest: 27, HeadSHA: fixtureSHA}, ErrAuthorizationMismatch},
+		{"pr", "assistant-a", RepoObject{ActionType: a.ActionType, Repo: a.Repo, PullRequest: 28, HeadSHA: fixtureSHA}, ErrAuthorizationMismatch},
+		{"sha", "assistant-a", RepoObject{ActionType: a.ActionType, Repo: a.Repo, PullRequest: 27, HeadSHA: "ffffffffffffffffffffffffffffffffffffffff"}, ErrAuthorizationMismatch},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if err := store.ClaimAuthorization(ctx, test.assistant, a.ID, test.object, randomID("claim"), "start_task"); !errors.Is(err, test.want) {
+				t.Fatalf("claim=%v want=%v", err, test.want)
+			}
+		})
+	}
+	if err := store.ClaimAuthorization(ctx, "assistant-a", a.ID, RepoObject{ActionType: a.ActionType, Repo: a.Repo, PullRequest: a.PullRequest, HeadSHA: a.HeadSHA}, "claim-a", "start_task"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ClaimAuthorization(ctx, "assistant-a", a.ID, RepoObject{ActionType: a.ActionType, Repo: a.Repo, PullRequest: a.PullRequest, HeadSHA: a.HeadSHA}, "claim-b", "start_task"); !errors.Is(err, ErrAuthorizationConsumed) {
+		t.Fatalf("second claim=%v", err)
+	}
+	b := approvedRepoAuthorization(t, store, &now, "auth-condition-tag")
+	if err := store.ClaimAuthorization(ctx, "assistant-a", b.ID, RepoObject{ActionType: b.ActionType, Repo: b.Repo, Tag: "v1", Target: fixtureSHA}, "claim-tag", "start_task"); !errors.Is(err, ErrAuthorizationMismatch) {
+		t.Fatalf("tag mismatch=%v", err)
+	}
+	now = b.ExpiresAt
+	if err := store.ClaimAuthorization(ctx, "assistant-a", b.ID, RepoObject{ActionType: b.ActionType, Repo: b.Repo, PullRequest: b.PullRequest, HeadSHA: b.HeadSHA}, "claim-expiry", "start_task"); !errors.Is(err, ErrAuthorizationExpired) {
+		t.Fatalf("expiry=%v", err)
+	}
+}
+
+func Test0152P2ClaimBeforeForward(t *testing.T) {
+	store, ctx := newAuthorizationFixture(t)
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	a := approvedRepoAuthorization(t, store, &now, "auth-before-forward")
+	var usedBeforeForward bool
+	if err := store.ClaimAuthorization(ctx, "assistant-a", a.ID, RepoObject{ActionType: a.ActionType, Repo: a.Repo, PullRequest: a.PullRequest, HeadSHA: a.HeadSHA}, "claim-forward", "start_task"); err != nil {
+		t.Fatal(err)
+	}
+	stored, _ := store.Authorization(ctx, "assistant-a", a.ID)
+	usedBeforeForward = stored.Status == "used" && stored.UsedAtMS != nil
+	if !usedBeforeForward {
+		t.Fatalf("claim was not durable before Forward: %+v", stored)
+	}
+	if err := store.ReleaseAuthorization(ctx, "assistant-a", a.ID, "claim-forward", now); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func Test0152P2ReleaseWhitelist(t *testing.T) {
+	store, ctx := newAuthorizationFixture(t)
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	for _, test := range []struct {
+		code    string
+		release bool
+	}{
+		{"DEVICE_OFFLINE", true}, {"PROTOCOL_UNSUPPORTED", true}, {"EXECUTION_POLICY_UNENFORCEABLE", true},
+		{"UNAUTHORIZED", true}, {"RECURSION_DENIED", true}, {"OVERLOADED", true},
+		{"", false}, {"PUCK_UNAVAILABLE", false}, {"OUTCOME_UNKNOWN", false}, {"AGENT_FOO", false}, {"FEATURE_DISABLED", false}, {"INVALID_ARGUMENT", false},
+	} {
+		t.Run(fmt.Sprintf("%s_%t", test.code, test.release), func(t *testing.T) {
+			a := approvedRepoAuthorization(t, store, &now, randomID("auth"))
+			if err := store.ClaimAuthorization(ctx, "assistant-a", a.ID, RepoObject{ActionType: a.ActionType, Repo: a.Repo, PullRequest: 27, HeadSHA: fixtureSHA}, "claim-release", "start_task"); err != nil {
+				t.Fatal(err)
+			}
+			if ReleaseAllowed(test.code) {
+				if err := store.ReleaseAuthorization(ctx, "assistant-a", a.ID, "claim-release", now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stored, _ := store.Authorization(ctx, "assistant-a", a.ID)
+			want := "used"
+			if test.release {
+				want = "approved"
+			}
+			if stored.Status != want || ReleaseAllowed(test.code) != test.release {
+				t.Fatalf("status=%s releaseAllowed=%t", stored.Status, ReleaseAllowed(test.code))
+			}
+		})
+	}
+}
+
+func Test0152P2ExpiryBoundaryFakeClock(t *testing.T) {
+	store, ctx := newAuthorizationFixture(t)
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	service := NewAuthorizationService(store)
+	service.now = func() time.Time { return now }
+	a, err := service.Request(ctx, "assistant-a", FrozenAction{Tool: "request_authorization", ActionType: "request_authorization:deploy", Arguments: []byte(`{}`)}, []string{"B5"}, 30*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = a.ExpiresAt.Add(-time.Millisecond)
+	if err := service.Decide(ctx, "assistant-a", a.ID, "approve_once", a.ActionHash); err != nil {
+		t.Fatal(err)
+	}
+	now = a.ExpiresAt.Add(30 * time.Minute)
+	if err := store.ClaimAuthorization(ctx, "assistant-a", a.ID, RepoObject{}, "claim-expiry-boundary", "start_task"); !errors.Is(err, ErrAuthorizationExpired) {
+		t.Fatalf("equal expiry claim=%v", err)
+	}
+	b, err := service.Request(ctx, "assistant-a", FrozenAction{Tool: "request_authorization", ActionType: "request_authorization:deploy", Arguments: []byte(`{}`)}, []string{"B5"}, 30*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = b.ExpiresAt
+	if err := service.Decide(ctx, "assistant-a", b.ID, "approve_once", b.ActionHash); !errors.Is(err, ErrAuthorizationExpired) {
+		t.Fatalf("equal expiry approval=%v", err)
+	}
+}
+
+func Test0152P2RevokeBetweenIssueAndUse(t *testing.T) {
+	store, ctx := newAuthorizationFixture(t)
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	a := approvedRepoAuthorization(t, store, &now, "auth-revoked")
+	if err := store.RevokeAuthorizationRule(ctx, "assistant-a", "rule-a"); err != nil {
+		t.Fatal(err)
+	}
+	stored, _ := store.Authorization(ctx, "assistant-a", a.ID)
+	if stored.Status != "expired" {
+		t.Fatalf("revoked authorization=%+v", stored)
+	}
+	if err := store.ClaimAuthorization(ctx, "assistant-a", a.ID, RepoObject{ActionType: a.ActionType, Repo: a.Repo, PullRequest: 27, HeadSHA: fixtureSHA}, "claim-revoked", "start_task"); !errors.Is(err, ErrAuthorizationRevoked) {
+		t.Fatalf("revoked claim=%v", err)
+	}
+	var claimed, revoked atomic.Bool
+	var wg sync.WaitGroup
+	for range 16 {
+		b := approvedRepoAuthorization(t, store, &now, randomID("auth"))
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if store.ClaimAuthorization(ctx, "assistant-a", b.ID, RepoObject{ActionType: b.ActionType, Repo: b.Repo, PullRequest: 27, HeadSHA: fixtureSHA}, randomID("claim"), "start_task") == nil {
+				claimed.Store(true)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if store.RevokeAuthorizationRule(ctx, "assistant-a", "rule-a") == nil {
+				revoked.Store(true)
+			}
+		}()
+		wg.Wait()
+	}
+	if !claimed.Load() && !revoked.Load() {
+		t.Fatal("concurrency fixture made no progress")
+	}
+}
+
+func Test0152P2ReleaseOwnTokenOnly(t *testing.T) {
+	store, ctx := newAuthorizationFixture(t)
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	a := approvedRepoAuthorization(t, store, &now, "auth-token")
+	if err := store.ClaimAuthorization(ctx, "assistant-a", a.ID, RepoObject{ActionType: a.ActionType, Repo: a.Repo, PullRequest: 27, HeadSHA: fixtureSHA}, "claim-owner", "start_task"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReleaseAuthorization(ctx, "assistant-a", a.ID, "claim-other", now); !errors.Is(err, ErrAuthorizationConsumed) {
+		t.Fatalf("foreign token release=%v", err)
+	}
+	if err := store.ReleaseAuthorization(ctx, "assistant-a", a.ID, "claim-owner", now); err != nil {
+		t.Fatal(err)
+	}
+}
+
+var _ = sql.ErrNoRows

@@ -1,0 +1,1 @@
+Tag the elements in this sample document with semantic HTML labels.
