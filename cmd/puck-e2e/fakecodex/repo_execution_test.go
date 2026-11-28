@@ -35,6 +35,7 @@ func TestRepositoryCommandsRunOnlyInExecutionThreads(t *testing.T) {
 
 func TestRepositoryAuthorizationResultShapes(t *testing.T) {
 	for _, result := range []map[string]any{
+		{"authorizationId": "auth-fixture", "code": "AUTHORIZATION_USED"},
 		{"authorizationId": "auth-fixture", "code": "AUTHORIZATION_REQUIRED"},
 		{"success": true, "data": map[string]any{"authorizationId": "auth-fixture", "approved": true, "decision": "rule"}},
 	} {

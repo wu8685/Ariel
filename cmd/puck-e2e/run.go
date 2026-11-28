@@ -95,6 +95,9 @@ func execute(ctx context.Context, opt options) (Report, error) {
 		if err := os.Setenv("PUCK_E2E_FAKE_STATE", filepath.Join(root, "fake-state.json")); err != nil {
 			return Report{}, err
 		}
+		if err := os.Setenv("PUCK_E2E_P2_OBSERVATIONS", filepath.Join(root, "p2-observations.jsonl")); err != nil {
+			return Report{}, err
+		}
 	}
 	iso := layout(root, opt.Binary, "not-used")
 	if err := validateIsolation(iso); err != nil {
