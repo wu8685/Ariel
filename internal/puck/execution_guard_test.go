@@ -196,26 +196,20 @@ func Test0152P2RepeatedStartTaskDoesNotForwardOrClaimNewAuthorization(t *testing
 	for _, provided := range []bool{false, true} {
 		fixture := newPolicyFixture(t, "full")
 		arguments := map[string]any{"clientTaskId": newUUID(), "deviceId": "exec-a", "cwd": "/work", "goal": "merge fixture", "prompt": "gh pr merge 27 -R owner/repo --squash --match-head-commit " + fixtureSHA}
-		var authorization Authorization
-		if provided {
-			now := fixture.clock.Now()
-			authorization = approvedRepoAuthorization(t, fixture.module.store, &now, randomID("auth"))
-			arguments["repoAuthorization"] = authorization.ID
-		}
 		first := fixture.execute(t, "start_task", mustJSON(arguments))
 		if first.Code != "AUTHORIZATION_REQUIRED" || len(fixture.bridge.callsTo("thread.bootstrap")) != 0 {
 			t.Fatalf("first call=%+v", first)
 		}
-		if provided {
-			delete(arguments, "repoAuthorization")
-		}
 		if err := fixture.decideJSON(mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": first.AuthorizationID, "decision": "approve_once"})); err != nil {
 			t.Fatal(err)
 		}
-		if created := fixture.execute(t, "start_task", mustJSON(arguments)); !created.Success || len(fixture.bridge.callsTo("thread.bootstrap")) != 1 {
-			t.Fatalf("approved call=%+v forwards=%d", created, len(fixture.bridge.callsTo("thread.bootstrap")))
+		if len(fixture.bridge.callsTo("thread.bootstrap")) != 1 {
+			t.Fatalf("approved call forwards=%d", len(fixture.bridge.callsTo("thread.bootstrap")))
 		}
+		var authorization Authorization
 		if provided {
+			now := fixture.clock.Now()
+			authorization = approvedRepoAuthorization(t, fixture.module.store, &now, randomID("auth"))
 			arguments["repoAuthorization"] = authorization.ID
 		}
 		forwardCount := len(fixture.bridge.callsTo("thread.bootstrap"))

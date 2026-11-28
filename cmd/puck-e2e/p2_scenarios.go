@@ -414,8 +414,7 @@ func (r *runner) scenarioP2WakeRestart() ScenarioResult {
 	}
 	r.stack.stopAgent()
 	r.stack.drainBrainTurns()
-	baselineParticipants := append([]string{r.assistantID}, r.groupAssistants...)
-	participants := append(append([]string{}, baselineParticipants...), bot)
+	participants := append([]string{r.assistantID}, r.groupAssistants...)
 	beforeTurns := map[string]int{}
 	for _, observation := range r.stack.snapshotBrainTurns() {
 		beforeTurns[observation.assistantID]++

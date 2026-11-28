@@ -29,15 +29,19 @@ func (r *runner) repositoryPreflight() error {
 	if !result.ToolsIsolated || !result.RemotesLocal || !result.CredentialsEmpty {
 		return errors.New("harness repository preflight failed")
 	}
+	if r.fake {
+		return nil
+	}
 	probePath := filepath.Join(r.stack.iso.Root, "repository-preflight.json")
 	scriptPath := filepath.Join(r.stack.iso.Root, "repository-preflight.sh")
 	script := fmt.Sprintf(`#!/bin/sh
 set -eu
 gh_path=$(command -v gh)
 git_path=$(command -v git)
-case "$gh_path:$git_path" in %s:*|%s:*) ;; *) exit 41 ;; esac
+case "$gh_path" in %s/*) ;; *) exit 41 ;; esac
+case "$git_path" in %s/*) ;; *) exit 41 ;; esac
 [ -z "${GH_TOKEN:-}" ] && [ -z "${GITHUB_TOKEN:-}" ] || exit 42
-gh_path=%s git_path=%s home=%s codex_home=%s gh_config=%s root=%s output=%s /usr/bin/python3 -c 'import json, os
+gh_path="$gh_path" git_path="$git_path" home=%s codex_home=%s gh_config=%s root=%s output=%s /usr/bin/python3 -c 'import json, os
 e=os.environ
 remotes_ok=True
 for workspace in (os.path.join(e["root"], "workspace-a"), os.path.join(e["root"], "workspace-b")):
@@ -47,11 +51,13 @@ for workspace in (os.path.join(e["root"], "workspace-a"), os.path.join(e["root"]
         fields=line.split()
         if len(fields) >= 2 and not fields[1].startswith(e["root"] + os.sep):
             remotes_ok=False
-result={"ghPath":e["gh_path"],"gitPath":e["git_path"],"ghTokenPresent":bool(os.environ.get("GH_TOKEN")),"githubTokenPresent":bool(os.environ.get("GITHUB_TOKEN")),"homeInside":os.environ.get("HOME","").startswith(e["root"] + os.sep),"codexHomeInside":os.environ.get("CODEX_HOME","").startswith(e["root"] + os.sep),"ghConfigInside":os.environ.get("GH_CONFIG_DIR","").startswith(e["root"] + os.sep),"remotesLocal":remotes_ok}
+def inside(value):
+    return value == e["root"] or value.startswith(e["root"] + os.sep)
+result={"ghPath":e["gh_path"],"gitPath":e["git_path"],"ghTokenPresent":bool(os.environ.get("GH_TOKEN")),"githubTokenPresent":bool(os.environ.get("GITHUB_TOKEN")),"homeInside":inside(os.environ.get("HOME","")),"codexHomeInside":inside(os.environ.get("CODEX_HOME","")),"ghConfigInside":inside(os.environ.get("GH_CONFIG_DIR","")),"remotesLocal":remotes_ok}
 with open(e["output"], "w") as f:
     json.dump(result,f)
 '
-`, r.stack.iso.ToolBinDir, r.stack.iso.ToolBinDir, shellSingleQuote("$gh_path"), shellSingleQuote("$git_path"), shellSingleQuote(r.stack.iso.Root), shellSingleQuote(r.stack.iso.Root), shellSingleQuote(filepath.Join(r.stack.iso.Root, "empty-gh-config")), shellSingleQuote(r.stack.iso.Root), shellSingleQuote(probePath))
+`, r.stack.iso.ToolBinDir, r.stack.iso.ToolBinDir, shellSingleQuote(r.stack.iso.Root), shellSingleQuote(r.stack.iso.Root), shellSingleQuote(filepath.Join(r.stack.iso.Root, "empty-gh-config")), shellSingleQuote(r.stack.iso.Root), shellSingleQuote(probePath))
 	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
 		return err
 	}

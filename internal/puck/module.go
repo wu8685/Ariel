@@ -142,6 +142,8 @@ func (m *Module) Close() error {
 		return nil
 	}
 	m.cancel()
+	m.lifecycle.Lock()
+	m.lifecycle.Unlock()
 	m.wakeMu.Lock()
 	if m.wakeTimer != nil {
 		m.wakeTimer.Stop()
@@ -2014,7 +2016,7 @@ func (m *Module) decideAuthorization(ctx context.Context, raw json.RawMessage) r
 		return moduleError(code, err.Error())
 	}
 	if auth.Kind == "decision" {
-		m.pumpAssistant(m.rootCtx, input.AssistantID)
+		m.pumpAuthorizationDecision(input.AssistantID)
 		state := input.Decision
 		if input.Decision != "reject" {
 			state = "approved"
@@ -2037,6 +2039,22 @@ func (m *Module) decideAuthorization(ctx context.Context, raw json.RawMessage) r
 		return moduleError("PUCK_UNAVAILABLE", "authorization execution receipt could not be recorded")
 	}
 	return accepted(map[string]any{"state": "used", "result": result.Data})
+}
+
+func (m *Module) pumpAuthorizationDecision(assistantID string) {
+	m.lifecycle.RLock()
+	if m.rootCtx.Err() != nil {
+		m.lifecycle.RUnlock()
+		return
+	}
+	m.wg.Add(1)
+	m.lifecycle.RUnlock()
+	go func() {
+		defer m.wg.Done()
+		m.lifecycle.RLock()
+		defer m.lifecycle.RUnlock()
+		m.pumpAssistant(m.rootCtx, assistantID)
+	}()
 }
 
 func aBrainHost(m *Module, ctx context.Context, assistantID string) string {

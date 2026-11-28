@@ -12,9 +12,11 @@ import (
 
 type ownerDecisionBlockingBridge struct {
 	*fakeModuleBridge
-	turnStarted chan struct{}
-	releaseTurn chan struct{}
-	once        sync.Once
+	turnStarted  chan struct{}
+	releaseTurn  chan struct{}
+	turnReturned chan struct{}
+	once         sync.Once
+	returnOnce   sync.Once
 }
 
 func (b *ownerDecisionBlockingBridge) Forward(ctx context.Context, origin relay.Origin, deviceID, method string, params json.RawMessage) relay.PuckResponse {
@@ -23,14 +25,16 @@ func (b *ownerDecisionBlockingBridge) Forward(ctx context.Context, origin relay.
 		select {
 		case <-b.releaseTurn:
 		case <-ctx.Done():
+			b.returnOnce.Do(func() { close(b.turnReturned) })
 			return relay.PuckResponse{Outcome: "rejected", Error: &relay.PuckError{Code: "OUTCOME_UNKNOWN", Message: "request context cancelled"}}
 		}
+		b.returnOnce.Do(func() { close(b.turnReturned) })
 	}
 	return b.fakeModuleBridge.Forward(ctx, origin, deviceID, method, params)
 }
 
 func Test0152P2OwnerDecisionTimeoutDoesNotCancelWake(t *testing.T) {
-	bridge := &ownerDecisionBlockingBridge{fakeModuleBridge: &fakeModuleBridge{}, turnStarted: make(chan struct{}), releaseTurn: make(chan struct{})}
+	bridge := &ownerDecisionBlockingBridge{fakeModuleBridge: &fakeModuleBridge{}, turnStarted: make(chan struct{}), releaseTurn: make(chan struct{}), turnReturned: make(chan struct{})}
 	clock := &fixtureWakeClock{at: time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)}
 	module, err := NewModuleWithClock(t.TempDir(), bridge, clock)
 	if err != nil {
@@ -79,11 +83,23 @@ func Test0152P2OwnerDecisionTimeoutDoesNotCancelWake(t *testing.T) {
 	}
 	close(bridge.releaseTurn)
 	var status, wakeCount string
-	if err := module.store.db.QueryRow(`SELECT status,(SELECT COUNT(*) FROM brain_wakes WHERE assistant_id=? AND task_key=?) FROM authorizations WHERE id=?`, "assistant-a", "authorization:"+auth.ID+":approve_once", auth.ID).Scan(&status, &wakeCount); err != nil {
-		t.Fatal(err)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if err := module.store.db.QueryRow(`SELECT status,(SELECT COUNT(*) FROM brain_wakes WHERE assistant_id=? AND task_key=?) FROM authorizations WHERE id=?`, "assistant-a", "authorization:"+auth.ID+":approve_once", auth.ID).Scan(&status, &wakeCount); err != nil {
+			t.Fatal(err)
+		}
+		if status == "approved" && wakeCount == "0" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("authorization wake lost after request timeout: status=%s wakeCount=%s", status, wakeCount)
+		}
+		time.Sleep(time.Millisecond)
 	}
-	if status != "approved" || wakeCount != "1" {
-		t.Fatalf("authorization wake lost after request timeout: status=%s wakeCount=%s", status, wakeCount)
+	select {
+	case <-bridge.turnReturned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("authorization wake delivery did not finish")
 	}
 	cancel()
 	if got := len(bridge.callsTo("puck.brain.turn.start")); got != 1 {
@@ -92,7 +108,7 @@ func Test0152P2OwnerDecisionTimeoutDoesNotCancelWake(t *testing.T) {
 }
 
 func Test0152P2CloseCancelsRootContextDelivery(t *testing.T) {
-	bridge := &ownerDecisionBlockingBridge{fakeModuleBridge: &fakeModuleBridge{}, turnStarted: make(chan struct{}), releaseTurn: make(chan struct{})}
+	bridge := &ownerDecisionBlockingBridge{fakeModuleBridge: &fakeModuleBridge{}, turnStarted: make(chan struct{}), releaseTurn: make(chan struct{}), turnReturned: make(chan struct{})}
 	clock := &fixtureWakeClock{at: time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)}
 	module, err := NewModuleWithClock(t.TempDir(), bridge, clock)
 	if err != nil {
@@ -138,5 +154,10 @@ func Test0152P2CloseCancelsRootContextDelivery(t *testing.T) {
 	}
 	if ctx := module.rootCtx; ctx.Err() == nil {
 		t.Fatal("root delivery context remained active after shutdown")
+	}
+	select {
+	case <-bridge.turnReturned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("root-context delivery goroutine remained active after shutdown")
 	}
 }

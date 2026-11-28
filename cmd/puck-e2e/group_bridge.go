@@ -105,16 +105,6 @@ func observeGroupBridge(ctx context.Context, base *relay.PuckBridge) *groupBridg
 func (bridge *groupBridge) BrainEvents() <-chan relay.BrainEvent { return bridge.events }
 
 func (bridge *groupBridge) Forward(ctx context.Context, origin relay.Origin, device, method string, raw json.RawMessage) relay.PuckResponse {
-	if method == "puck.brain.turn.start" && bridge.turnObserver != nil {
-		var request struct {
-			AssistantID     string `json:"assistantId"`
-			ClientMessageID string `json:"clientMessageId"`
-			Text            string `json:"text"`
-		}
-		if json.Unmarshal(raw, &request) == nil {
-			bridge.turnObserver(request.AssistantID, request.ClientMessageID, authorizationWakeKey(request.Text))
-		}
-	}
 	if method == "puck.brain.toolResult" {
 		var result struct {
 			ContentItems []struct {
@@ -157,6 +147,9 @@ func (bridge *groupBridge) Forward(ctx context.Context, origin relay.Origin, dev
 	if method == "puck.brain.turn.start" && result.Outcome == "accepted" && result.Error == nil {
 		var params struct{ Text, ClientMessageID string }
 		_ = json.Unmarshal(raw, &params)
+		if bridge.turnObserver != nil {
+			bridge.turnObserver(origin.AssistantID, params.ClientMessageID, authorizationWakeKey(params.Text))
+		}
 		trace := groupTrace{assistant: origin.AssistantID, group: strings.Contains(params.Text, "kind=group_mention")}
 		trace.queue = strings.Contains(params.Text, "kind=bot_queue")
 		trace.turn, _ = result.Data["turnId"].(string)
