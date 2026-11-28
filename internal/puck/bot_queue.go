@@ -140,6 +140,7 @@ func (m *Module) rearmUnassignedInbox(ctx context.Context, assistantID, queueKey
 	}
 	m.wakeMu.Lock()
 	defer m.wakeMu.Unlock()
+	defer m.armWakeTimerLocked(ctx)
 	if m.pendingTurn(assistantID).turnID != "" {
 		return
 	}

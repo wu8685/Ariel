@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -34,7 +35,7 @@ func (s *Store) UpdateTaskObservation(ctx context.Context, assistantID, taskID, 
 }
 
 func (s *Store) ActiveExecutionTasks(ctx context.Context) ([]Task, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT tasks.task_id,tasks.assistant_id,tasks.source_message_id,tasks.device_id,tasks.cwd,tasks.native_thread_id,tasks.goal,tasks.status,tasks.last_turn_id,tasks.last_seen_revision,tasks.last_summary
+	rows, err := s.db.QueryContext(ctx, `SELECT tasks.task_id,tasks.assistant_id,tasks.source_message_id,tasks.device_id,tasks.cwd,tasks.native_thread_id,tasks.goal,tasks.status,tasks.last_turn_id,tasks.last_seen_revision,tasks.last_summary,tasks.source
 		FROM tasks JOIN assistants ON assistants.id=tasks.assistant_id
 		WHERE assistants.deleted_at IS NULL AND tasks.native_thread_id<>'' AND tasks.status IN ('running','dispatching','review','waiting_user','attention','reconciling','stopping','awaiting_authorization')`)
 	if err != nil {
@@ -44,7 +45,7 @@ func (s *Store) ActiveExecutionTasks(ctx context.Context) ([]Task, error) {
 	var tasks []Task
 	for rows.Next() {
 		var task Task
-		if err := rows.Scan(&task.ID, &task.AssistantID, &task.SourceMessageID, &task.DeviceID, &task.CWD, &task.NativeThreadID, &task.Goal, &task.Status, &task.LastTurnID, &task.LastSeenRevision, &task.LastSummary); err != nil {
+		if err := rows.Scan(&task.ID, &task.AssistantID, &task.SourceMessageID, &task.DeviceID, &task.CWD, &task.NativeThreadID, &task.Goal, &task.Status, &task.LastTurnID, &task.LastSeenRevision, &task.LastSummary, &task.Source); err != nil {
 			return nil, err
 		}
 		tasks = append(tasks, task)
@@ -53,7 +54,7 @@ func (s *Store) ActiveExecutionTasks(ctx context.Context) ([]Task, error) {
 }
 
 func (s *Store) TasksForThread(ctx context.Context, deviceID, threadID string) ([]Task, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT task_id,assistant_id,source_message_id,device_id,cwd,native_thread_id,goal,status,last_turn_id,last_seen_revision,last_summary FROM tasks WHERE device_id=? AND native_thread_id=?`, deviceID, threadID)
+	rows, err := s.db.QueryContext(ctx, `SELECT task_id,assistant_id,source_message_id,device_id,cwd,native_thread_id,goal,status,last_turn_id,last_seen_revision,last_summary,source FROM tasks WHERE device_id=? AND native_thread_id=?`, deviceID, threadID)
 	if err != nil {
 		return nil, err
 	}
@@ -61,7 +62,7 @@ func (s *Store) TasksForThread(ctx context.Context, deviceID, threadID string) (
 	var tasks []Task
 	for rows.Next() {
 		var task Task
-		if err := rows.Scan(&task.ID, &task.AssistantID, &task.SourceMessageID, &task.DeviceID, &task.CWD, &task.NativeThreadID, &task.Goal, &task.Status, &task.LastTurnID, &task.LastSeenRevision, &task.LastSummary); err != nil {
+		if err := rows.Scan(&task.ID, &task.AssistantID, &task.SourceMessageID, &task.DeviceID, &task.CWD, &task.NativeThreadID, &task.Goal, &task.Status, &task.LastTurnID, &task.LastSeenRevision, &task.LastSummary, &task.Source); err != nil {
 			return nil, err
 		}
 		tasks = append(tasks, task)
@@ -71,14 +72,14 @@ func (s *Store) TasksForThread(ctx context.Context, deviceID, threadID string) (
 
 func (s *Store) OwnedTaskForThread(ctx context.Context, assistantID, deviceID, threadID string) (Task, error) {
 	var task Task
-	err := s.db.QueryRowContext(ctx, `SELECT task_id,assistant_id,source_message_id,device_id,cwd,native_thread_id,goal,status,last_turn_id,last_seen_revision,last_summary FROM tasks WHERE assistant_id=? AND device_id=? AND native_thread_id=?`, assistantID, deviceID, threadID).Scan(
-		&task.ID, &task.AssistantID, &task.SourceMessageID, &task.DeviceID, &task.CWD, &task.NativeThreadID, &task.Goal, &task.Status, &task.LastTurnID, &task.LastSeenRevision, &task.LastSummary)
+	err := s.db.QueryRowContext(ctx, `SELECT task_id,assistant_id,source_message_id,device_id,cwd,native_thread_id,goal,status,last_turn_id,last_seen_revision,last_summary,source FROM tasks WHERE assistant_id=? AND device_id=? AND native_thread_id=?`, assistantID, deviceID, threadID).Scan(
+		&task.ID, &task.AssistantID, &task.SourceMessageID, &task.DeviceID, &task.CWD, &task.NativeThreadID, &task.Goal, &task.Status, &task.LastTurnID, &task.LastSeenRevision, &task.LastSummary, &task.Source)
 	return task, err
 }
 
 func (s *Store) BrainThreadMatch(ctx context.Context, threadID string) (bool, error) {
 	var found int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM assistants WHERE brain_thread_id=? AND brain_thread_id<>''`, threadID).Scan(&found)
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM assistants WHERE (brain_thread_id=? AND brain_thread_id<>'') OR EXISTS(SELECT 1 FROM json_each(assistants.brain_thread_history) WHERE value=?)`, threadID, threadID).Scan(&found)
 	return found > 0, err
 }
 
@@ -320,7 +321,7 @@ func (s *Store) BrainWakeByTask(ctx context.Context, assistantID, taskKey string
 }
 
 func (s *Store) BrainWakes(ctx context.Context, assistantID string) ([]BrainWake, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,assistant_id,task_key,dedupe_key,status,summary,watch_only,not_before,created_at FROM brain_wakes WHERE assistant_id=? ORDER BY not_before, created_at`, assistantID)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,assistant_id,task_key,dedupe_key,status,summary,watch_only,not_before,created_at FROM brain_wakes WHERE assistant_id=? ORDER BY CASE WHEN task_key LIKE 'queue:inbox:%' THEN 0 WHEN task_key LIKE 'group:%' THEN 2 ELSE 1 END, not_before, created_at`, assistantID)
 	if err != nil {
 		return nil, err
 	}
@@ -400,10 +401,13 @@ func (s *Store) WakeStats(ctx context.Context, assistantID, taskKey string, sinc
 		if parseErr != nil {
 			continue
 		}
+		if strings.HasPrefix(taskKey, "group:") != strings.HasPrefix(key, "group:") {
+			continue
+		}
 		if key == taskKey && (lastTask.IsZero() || at.After(lastTask)) {
 			lastTask = at
 		}
-		if !at.Before(window) {
+		if at.After(window) {
 			count++
 			if oldest.IsZero() || at.Before(oldest) {
 				oldest = at

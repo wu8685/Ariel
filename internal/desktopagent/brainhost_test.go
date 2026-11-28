@@ -594,9 +594,9 @@ func TestBrainHostRelaysToolCallAndBoundsInFlight(t *testing.T) {
 	if _, err := host.Ensure(context.Background(), BrainEnsure{AssistantID: "assistant-a", Name: "A", DeveloperInstructions: "guard", ToolsetVersion: 1}); err != nil {
 		t.Fatal(err)
 	}
-	process.incoming <- brainFrame{ID: json.RawMessage(`1`), Method: "item/tool/call", Params: json.RawMessage(`{"threadId":"brain-thread","callId":"call-a","tool":"list_devices","arguments":{}}`)}
+	process.incoming <- brainFrame{ID: json.RawMessage(`1`), Method: "item/tool/call", Params: json.RawMessage(`{"threadId":"brain-thread","turnId":"brain-turn","callId":"call-a","tool":"list_devices","arguments":{}}`)}
 	event := <-events
-	if event.Kind != "puck.brain.toolCall" || event.CallID != "call-a" || event.AssistantID != "assistant-a" {
+	if event.Kind != "puck.brain.toolCall" || event.CallID != "call-a" || event.AssistantID != "assistant-a" || event.TurnID != "brain-turn" {
 		t.Fatalf("event=%+v", event)
 	}
 	process.incoming <- brainFrame{ID: json.RawMessage(`2`), Method: "item/tool/call", Params: json.RawMessage(`{"threadId":"brain-thread","callId":"call-b","tool":"list_devices","arguments":{}}`)}

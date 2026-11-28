@@ -487,8 +487,8 @@ func (h *BrainHost) handleFrame(process brainProcess, frame brainFrame) {
 	h.mu.Unlock()
 	if frame.Method == "item/tool/call" && frame.IsRequest() {
 		var call struct {
-			ThreadID, CallID, Tool string
-			Arguments              json.RawMessage
+			ThreadID, CallID, Tool, TurnID string
+			Arguments                      json.RawMessage
 		}
 		if json.Unmarshal(frame.Params, &call) != nil || len(call.Arguments) > 64<<10 {
 			_ = process.Reply(context.Background(), frame.ID, map[string]any{"contentItems": []any{}, "success": false}, nil)
@@ -506,7 +506,7 @@ func (h *BrainHost) handleFrame(process brainProcess, frame brainFrame) {
 		h.mu.Unlock()
 		logPhase("brain-tool-call", call.ThreadID, "ok", true, "tool", call.Tool, "argumentBytes", len(call.Arguments))
 		if h.cfg.Emit != nil {
-			h.cfg.Emit(BrainHostEvent{Kind: "puck.brain.toolCall", AssistantID: assistant, ThreadID: call.ThreadID, CallID: call.CallID, Tool: call.Tool, Arguments: call.Arguments})
+			h.cfg.Emit(BrainHostEvent{Kind: "puck.brain.toolCall", AssistantID: assistant, ThreadID: call.ThreadID, TurnID: call.TurnID, CallID: call.CallID, Tool: call.Tool, Arguments: call.Arguments})
 		}
 		return
 	}
@@ -779,7 +779,11 @@ func (a *agent) handleBrain(ctx context.Context, id, method string, raw json.Raw
 
 func (a *agent) emitBrainEvent(event BrainHostEvent) {
 	if event.Kind == "puck.brain.toolCall" {
-		_ = a.send(context.Background(), map[string]any{"type": "event", "v": 1, "event": event.Kind, "deviceId": a.deviceID, "threadId": event.ThreadID, "callId": event.CallID, "tool": event.Tool, "arguments": json.RawMessage(event.Arguments)})
+		payload := map[string]any{"type": "event", "v": 1, "event": event.Kind, "deviceId": a.deviceID, "threadId": event.ThreadID, "callId": event.CallID, "tool": event.Tool, "arguments": json.RawMessage(event.Arguments)}
+		if event.TurnID != "" {
+			payload["turnId"] = event.TurnID
+		}
+		_ = a.send(context.Background(), payload)
 		return
 	}
 	if event.ThreadID == "" {

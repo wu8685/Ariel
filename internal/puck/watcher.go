@@ -14,9 +14,11 @@ import (
 )
 
 const (
-	wakeTaskInterval = 5 * time.Minute
-	wakeGlobalLimit  = 6
-	wakeGlobalWindow = time.Minute
+	wakeTaskInterval  = 5 * time.Minute
+	wakeGlobalLimit   = 6
+	wakeGlobalWindow  = time.Minute
+	wakeGroupInterval = 2 * time.Second
+	wakeGroupLimit    = 20
 )
 
 type deviceStatusSource interface {
@@ -30,8 +32,9 @@ func watchMapKey(deviceID, threadID, assistantID string) string {
 func (m *Module) runTaskWatches(ctx context.Context) {
 	defer m.wg.Done()
 	m.reconcileWatches(ctx)
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
+	m.wakeMu.Lock()
+	m.armWakeTimerLocked(ctx)
+	m.wakeMu.Unlock()
 	var device <-chan map[string]any
 	if source, ok := m.bridge.(deviceStatusSource); ok {
 		device = source.DeviceStatus()
@@ -41,8 +44,13 @@ func (m *Module) runTaskWatches(ctx context.Context) {
 		case <-ctx.Done():
 			m.stopWatches()
 			return
-		case <-ticker.C:
-			m.pumpAll(ctx)
+		case alarm := <-m.wakeAlarm:
+			m.wakeMu.Lock()
+			if alarm.generation == m.wakeGeneration {
+				m.pumpLocked(ctx, alarm.assistantID)
+				m.armWakeTimerLocked(ctx)
+			}
+			m.wakeMu.Unlock()
 		case status, ok := <-device:
 			if !ok {
 				m.stopWatches()
@@ -79,6 +87,18 @@ func (m *Module) reconcileWatches(ctx context.Context) {
 }
 
 func (m *Module) reconcileDevice(ctx context.Context, deviceID string) {
+	defer func() {
+		assistants, err := m.store.Assistants(ctx)
+		if err != nil {
+			return
+		}
+		for _, assistant := range assistants {
+			if assistant.BrainDeviceID == deviceID {
+				m.scheduleBotQueue(ctx, assistant.ID, "", "")
+				m.pumpAssistant(ctx, assistant.ID)
+			}
+		}
+	}()
 	m.releaseDevice(deviceID)
 	tasks, err := m.store.ActiveExecutionTasks(ctx)
 	if err != nil {
@@ -418,6 +438,7 @@ func (m *Module) enqueueWake(ctx context.Context, wake BrainWake) {
 }
 
 func (m *Module) enqueueLocked(ctx context.Context, wake BrainWake) {
+	defer m.armWakeTimerLocked(ctx)
 	existing, err := m.store.BrainWakeByTask(ctx, wake.AssistantID, wake.TaskKey)
 	if err == nil {
 		if existing.DedupeKey == wake.DedupeKey {
@@ -461,6 +482,10 @@ func (m *Module) nextWakeTimeLocked(ctx context.Context, assistantID, taskKey st
 		return notBefore
 	}
 	interval := wakeTaskInterval
+	limit := wakeGlobalLimit
+	if strings.HasPrefix(taskKey, "group:") {
+		interval, limit = wakeGroupInterval, wakeGroupLimit
+	}
 	if messageID, ok := strings.CutPrefix(taskKey, "queue:inbox:"); ok {
 		inInbox, attached, assignErr := m.store.InboxAssignment(ctx, assistantID, messageID)
 		if assignErr == nil && inInbox && !attached {
@@ -473,7 +498,7 @@ func (m *Module) nextWakeTimeLocked(ctx context.Context, assistantID, taskKey st
 			notBefore = earliest
 		}
 	}
-	if count >= wakeGlobalLimit && !oldest.IsZero() {
+	if count >= limit && !oldest.IsZero() {
 		earliest := oldest.Add(wakeGlobalWindow)
 		if earliest.After(notBefore) {
 			notBefore = earliest
@@ -496,6 +521,7 @@ func (m *Module) pumpAssistant(ctx context.Context, assistantID string) {
 	m.wakeMu.Lock()
 	defer m.wakeMu.Unlock()
 	m.pumpLocked(ctx, assistantID)
+	m.armWakeTimerLocked(ctx)
 }
 
 func (m *Module) pumpLocked(ctx context.Context, assistantID string) {
@@ -528,21 +554,30 @@ func (m *Module) pumpLocked(ctx context.Context, assistantID string) {
 		if index < 0 {
 			return
 		}
-		m.deliverWakeLocked(ctx, wakes[index])
+		if !m.deliverWakeLocked(ctx, wakes[index]) {
+			return
+		}
 		if m.pendingTurn(assistantID).turnID != "" {
 			return
 		}
 	}
 }
 
-func (m *Module) deliverWakeLocked(ctx context.Context, wake BrainWake) {
+func (m *Module) deliverWakeLocked(ctx context.Context, wake BrainWake) bool {
+	groupID, messageID, chainKey, groupErr := m.store.groupWakeContext(ctx, wake)
+	if groupErr == nil && groupID != "" {
+		return m.deliverGroupWakeLocked(ctx, wake, groupID, messageID, chainKey)
+	}
+	if strings.HasPrefix(wake.TaskKey, "group:") {
+		return false
+	}
 	if wake.ID != "" {
 		_ = m.store.DeleteBrainWake(ctx, wake.ID)
 	}
 	_ = m.store.RecordWake(ctx, wake.AssistantID, wake.TaskKey, m.now())
 	assistant, err := m.store.Assistant(ctx, wake.AssistantID)
 	if err != nil || assistant.Status == "deleted" {
-		return
+		return true
 	}
 	if upgraded, upgradeErr := m.ensureCurrentToolset(ctx, assistant); upgradeErr == nil {
 		assistant = upgraded
@@ -551,7 +586,7 @@ func (m *Module) deliverWakeLocked(ctx context.Context, wake BrainWake) {
 	text := taskEventTemplate(wake.Status, wake.Summary)
 	if !m.brainReady(assistant.BrainDeviceID) || assistant.BrainThreadID == "" {
 		_ = m.store.AppendMessage(ctx, Message{ID: newUUID(), AssistantID: assistant.ID, Role: "assistant", Kind: "text", Text: text, CardJSON: string(card)})
-		return
+		return true
 	}
 	responseID := "task-event-" + wake.ID
 	if wake.ID == "" {
@@ -560,18 +595,80 @@ func (m *Module) deliverWakeLocked(ctx context.Context, wake BrainWake) {
 	started := m.now()
 	openTasks, _ := m.store.RecentOpenBotTasks(ctx, assistant.ID, 10)
 	request := mustJSON(map[string]any{
-		"assistantId": assistant.ID, "threadId": assistant.BrainThreadID, "clientMessageId": responseID,
+		"assistantId": assistant.ID, "threadId": assistant.BrainThreadID, "clientMessageId": newUUID(),
 		"text": taskEventEnvelope(assistant, wake, openTasks, m.taskSnippets(ctx, assistant.ID, openTasks), m.memoryBlock(ctx, assistant)), "model": assistant.BrainModel, "effort": assistant.BrainReasoning,
 	})
 	result := m.startBrainTurnTriggered(ctx, assistant, request, "event")
 	if result.Error != nil || result.Outcome != "accepted" {
 		_ = m.store.UpsertMessage(ctx, Message{ID: responseID, AssistantID: assistant.ID, Role: "assistant", Kind: "text", Text: text, CardJSON: string(card)})
-		return
+		return true
 	}
 	turnID, _ := result.Data["turnId"].(string)
-	m.setPending(assistant, turnID, responseID, responseID, started, false, "")
+	sourceID := responseID
+	if messageID, okay := strings.CutPrefix(wake.TaskKey, "queue:inbox:"); okay {
+		sourceID = messageID
+	}
+	m.setPending(assistant, turnID, sourceID, responseID, started, false, "")
+	m.pendingMu.Lock()
+	pending := m.pending[assistant.ID]
+	pending.wake = wake
+	m.pending[assistant.ID] = pending
+	m.pendingMu.Unlock()
 	m.noteQueueTarget(assistant.ID, wake.TaskKey)
 	m.markPendingTaskEvent(assistant.ID, string(card))
+	return true
+}
+
+func (m *Module) deliverGroupWakeLocked(ctx context.Context, wake BrainWake, groupID, messageID, chainKey string) bool {
+	if chainKey != "" {
+		var status string
+		err := m.store.db.QueryRowContext(ctx, `SELECT status FROM group_relay_chains WHERE group_id=? AND chain_key=?`, groupID, chainKey).Scan(&status)
+		if err != nil {
+			return false
+		}
+		if status == "stopped" {
+			_ = m.store.DeleteBrainWake(ctx, wake.ID)
+			_, _ = m.store.db.ExecContext(ctx, `DELETE FROM bot_inbox WHERE assistant_id=? AND source='group' AND message_id=?`, wake.AssistantID, messageID)
+			return true
+		}
+	}
+	assistant, err := m.store.Assistant(ctx, wake.AssistantID)
+	if err != nil || !m.brainReady(assistant.BrainDeviceID) || assistant.BrainThreadID == "" {
+		m.noteWakeSkip(wake.AssistantID, wake.TaskKey, "device_offline")
+		_ = m.store.UpsertBrainWake(ctx, wake)
+		return false
+	}
+	if m.store.groupWakePosted(ctx, wake.ID) {
+		_ = m.store.DeleteBrainWake(ctx, wake.ID)
+		return true
+	}
+	if upgraded, upgradeErr := m.ensureCurrentToolset(ctx, assistant); upgradeErr == nil {
+		assistant = upgraded
+	}
+	prompt, err := m.groupWakeEnvelope(ctx, assistant, wake, groupID, messageID, chainKey)
+	if err != nil {
+		_ = m.store.DeleteBrainWake(ctx, wake.ID)
+		return true
+	}
+	result := m.startBrainTurnTriggered(ctx, assistant, mustJSON(map[string]any{
+		"assistantId": assistant.ID, "threadId": assistant.BrainThreadID, "clientMessageId": newUUID(),
+		"text": prompt, "model": assistant.BrainModel, "effort": assistant.BrainReasoning,
+	}), "event")
+	if result.Error != nil || result.Outcome != "accepted" {
+		wake.NotBefore = m.now().Add(wakeGroupInterval)
+		_ = m.store.UpsertBrainWake(ctx, wake)
+		return false
+	}
+	turnID, _ := result.Data["turnId"].(string)
+	m.setPending(assistant, turnID, messageID, "group-response:"+wake.ID, m.now(), false, groupID)
+	m.pendingMu.Lock()
+	pending := m.pending[assistant.ID]
+	pending.wake, pending.queueKey, pending.chainKey = wake, wake.TaskKey, chainKey
+	m.pending[assistant.ID] = pending
+	m.pendingMu.Unlock()
+	_ = m.store.DeleteBrainWake(ctx, wake.ID)
+	_ = m.store.RecordWake(ctx, assistant.ID, wake.TaskKey, m.now())
+	return true
 }
 
 func (m *Module) noteQueueTarget(assistantID, taskKey string) {

@@ -16,7 +16,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const storeSchemaVersion = 13
+const storeSchemaVersion = 14
 
 type Store struct {
 	db       *sql.DB
@@ -54,6 +54,7 @@ type Message struct {
 
 type Task struct {
 	ID, AssistantID, SourceMessageID, DeviceID, CWD, NativeThreadID, Goal, Status, LastTurnID, LastSeenRevision, LastSummary string
+	Source                                                                                                                   string
 	UpdatedAt                                                                                                                time.Time `json:"-"`
 }
 
@@ -312,6 +313,11 @@ func (s *Store) migrate(ctx context.Context) error {
 	}
 	if version < 12 {
 		if err := probeMemoryCapabilities(ctx, tx); err != nil {
+			return err
+		}
+	}
+	if version < 14 {
+		if err := migrateGroupRelay(ctx, tx); err != nil {
 			return err
 		}
 	}
@@ -679,27 +685,40 @@ func (s *Store) Message(ctx context.Context, assistantID, messageID string) (Mes
 }
 
 func (s *Store) UpsertTask(ctx context.Context, task Task) error {
+	return s.changed(upsertTask(ctx, s.db, task))
+}
+
+func upsertTask(ctx context.Context, target interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, task Task) error {
 	now := nowText(time.Time{})
-	_, err := s.db.ExecContext(ctx, `INSERT INTO tasks(task_id,assistant_id,device_id,cwd,native_thread_id,goal,status,last_turn_id,source_message_id,last_seen_revision,last_summary,created_at,updated_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET device_id=excluded.device_id,cwd=excluded.cwd,native_thread_id=excluded.native_thread_id,goal=excluded.goal,status=excluded.status,last_turn_id=CASE WHEN excluded.last_turn_id='' THEN tasks.last_turn_id ELSE excluded.last_turn_id END,source_message_id=excluded.source_message_id,last_seen_revision=CASE WHEN excluded.last_seen_revision='' THEN tasks.last_seen_revision ELSE excluded.last_seen_revision END,last_summary=CASE WHEN excluded.last_summary='' THEN tasks.last_summary ELSE excluded.last_summary END,updated_at=excluded.updated_at
-        WHERE tasks.assistant_id=excluded.assistant_id`, task.ID, task.AssistantID, task.DeviceID, task.CWD, task.NativeThreadID, task.Goal, task.Status, task.LastTurnID, task.SourceMessageID, task.LastSeenRevision, task.LastSummary, now, now)
-	return s.changed(err)
+	if task.Source == "" {
+		task.Source = "conversation"
+	}
+	_, err := target.ExecContext(ctx, `INSERT INTO tasks(task_id,assistant_id,device_id,cwd,native_thread_id,goal,status,last_turn_id,source_message_id,last_seen_revision,last_summary,created_at,updated_at,source)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET device_id=excluded.device_id,cwd=excluded.cwd,native_thread_id=excluded.native_thread_id,goal=excluded.goal,status=excluded.status,last_turn_id=CASE WHEN excluded.last_turn_id='' THEN tasks.last_turn_id ELSE excluded.last_turn_id END,source_message_id=excluded.source_message_id,source=excluded.source,last_seen_revision=CASE WHEN excluded.last_seen_revision='' THEN tasks.last_seen_revision ELSE excluded.last_seen_revision END,last_summary=CASE WHEN excluded.last_summary='' THEN tasks.last_summary ELSE excluded.last_summary END,updated_at=excluded.updated_at
+        WHERE tasks.assistant_id=excluded.assistant_id`, task.ID, task.AssistantID, task.DeviceID, task.CWD, task.NativeThreadID, task.Goal, task.Status, task.LastTurnID, task.SourceMessageID, task.LastSeenRevision, task.LastSummary, now, now, task.Source)
+	return err
 }
 
 func (s *Store) Task(ctx context.Context, assistantID, taskID string) (Task, error) {
 	var task Task
-	err := s.db.QueryRowContext(ctx, `SELECT task_id,assistant_id,source_message_id,device_id,cwd,native_thread_id,goal,status,last_turn_id,last_seen_revision,last_summary FROM tasks WHERE assistant_id=? AND task_id=?`, assistantID, taskID).Scan(&task.ID, &task.AssistantID, &task.SourceMessageID, &task.DeviceID, &task.CWD, &task.NativeThreadID, &task.Goal, &task.Status, &task.LastTurnID, &task.LastSeenRevision, &task.LastSummary)
+	err := s.db.QueryRowContext(ctx, `SELECT task_id,assistant_id,source_message_id,device_id,cwd,native_thread_id,goal,status,last_turn_id,last_seen_revision,last_summary,source FROM tasks WHERE assistant_id=? AND task_id=?`, assistantID, taskID).Scan(&task.ID, &task.AssistantID, &task.SourceMessageID, &task.DeviceID, &task.CWD, &task.NativeThreadID, &task.Goal, &task.Status, &task.LastTurnID, &task.LastSeenRevision, &task.LastSummary, &task.Source)
 	return task, err
 }
 
 func (s *Store) TaskBySourceMessage(ctx context.Context, assistantID, sourceMessageID string) (Task, error) {
+	return s.taskBySource(ctx, assistantID, "conversation", sourceMessageID)
+}
+
+func (s *Store) taskBySource(ctx context.Context, assistantID, source, sourceMessageID string) (Task, error) {
 	var task Task
-	err := s.db.QueryRowContext(ctx, `SELECT task_id,assistant_id,source_message_id,device_id,cwd,native_thread_id,goal,status,last_turn_id,last_seen_revision,last_summary FROM tasks WHERE assistant_id=? AND source_message_id=?`, assistantID, sourceMessageID).Scan(&task.ID, &task.AssistantID, &task.SourceMessageID, &task.DeviceID, &task.CWD, &task.NativeThreadID, &task.Goal, &task.Status, &task.LastTurnID, &task.LastSeenRevision, &task.LastSummary)
+	err := s.db.QueryRowContext(ctx, `SELECT task_id,assistant_id,source_message_id,device_id,cwd,native_thread_id,goal,status,last_turn_id,last_seen_revision,last_summary,source FROM tasks WHERE assistant_id=? AND source=? AND source_message_id=?`, assistantID, source, sourceMessageID).Scan(&task.ID, &task.AssistantID, &task.SourceMessageID, &task.DeviceID, &task.CWD, &task.NativeThreadID, &task.Goal, &task.Status, &task.LastTurnID, &task.LastSeenRevision, &task.LastSummary, &task.Source)
 	return task, err
 }
 
 func (s *Store) TasksByActivity(ctx context.Context, assistantID string) ([]Task, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT task_id,assistant_id,source_message_id,device_id,cwd,native_thread_id,goal,status,last_turn_id,last_seen_revision,last_summary,updated_at FROM tasks WHERE assistant_id=? ORDER BY updated_at DESC, task_id DESC`, assistantID)
+	rows, err := s.db.QueryContext(ctx, `SELECT task_id,assistant_id,source_message_id,device_id,cwd,native_thread_id,goal,status,last_turn_id,last_seen_revision,last_summary,updated_at,source FROM tasks WHERE assistant_id=? ORDER BY updated_at DESC, task_id DESC`, assistantID)
 	if err != nil {
 		return nil, err
 	}
@@ -708,7 +727,7 @@ func (s *Store) TasksByActivity(ctx context.Context, assistantID string) ([]Task
 	for rows.Next() {
 		var task Task
 		var updated string
-		if err := rows.Scan(&task.ID, &task.AssistantID, &task.SourceMessageID, &task.DeviceID, &task.CWD, &task.NativeThreadID, &task.Goal, &task.Status, &task.LastTurnID, &task.LastSeenRevision, &task.LastSummary, &updated); err != nil {
+		if err := rows.Scan(&task.ID, &task.AssistantID, &task.SourceMessageID, &task.DeviceID, &task.CWD, &task.NativeThreadID, &task.Goal, &task.Status, &task.LastTurnID, &task.LastSeenRevision, &task.LastSummary, &updated, &task.Source); err != nil {
 			return nil, err
 		}
 		task.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updated)
@@ -718,7 +737,7 @@ func (s *Store) TasksByActivity(ctx context.Context, assistantID string) ([]Task
 }
 
 func (s *Store) Tasks(ctx context.Context, assistantID string) ([]Task, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT task_id,assistant_id,source_message_id,device_id,cwd,native_thread_id,goal,status,last_turn_id,last_seen_revision,last_summary FROM tasks WHERE assistant_id=? ORDER BY created_at,task_id`, assistantID)
+	rows, err := s.db.QueryContext(ctx, `SELECT task_id,assistant_id,source_message_id,device_id,cwd,native_thread_id,goal,status,last_turn_id,last_seen_revision,last_summary,source FROM tasks WHERE assistant_id=? ORDER BY created_at,task_id`, assistantID)
 	if err != nil {
 		return nil, err
 	}
@@ -726,7 +745,7 @@ func (s *Store) Tasks(ctx context.Context, assistantID string) ([]Task, error) {
 	var tasks []Task
 	for rows.Next() {
 		var task Task
-		if err := rows.Scan(&task.ID, &task.AssistantID, &task.SourceMessageID, &task.DeviceID, &task.CWD, &task.NativeThreadID, &task.Goal, &task.Status, &task.LastTurnID, &task.LastSeenRevision, &task.LastSummary); err != nil {
+		if err := rows.Scan(&task.ID, &task.AssistantID, &task.SourceMessageID, &task.DeviceID, &task.CWD, &task.NativeThreadID, &task.Goal, &task.Status, &task.LastTurnID, &task.LastSeenRevision, &task.LastSummary, &task.Source); err != nil {
 			return nil, err
 		}
 		tasks = append(tasks, task)
@@ -844,6 +863,10 @@ type Group struct {
 	Members            []GroupMember `json:"members"`
 	LastMessagePreview string        `json:"lastMessagePreview,omitempty"`
 	LastActivityAt     time.Time     `json:"lastActivityAt,omitempty"`
+	OwnerAssistantID   string        `json:"ownerAssistantId"`
+	UnmentionedPolicy  string        `json:"unmentionedPolicy"`
+	RelayEnabled       bool          `json:"relayEnabled"`
+	HopCap             int           `json:"hopCap"`
 }
 
 type GroupMember struct {
@@ -887,7 +910,7 @@ func (s *Store) CreateGroup(ctx context.Context, group Group) error {
 }
 
 func (s *Store) Groups(ctx context.Context) ([]Group, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,name FROM groups WHERE deleted_at IS NULL ORDER BY created_at,id`)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,name,owner_assistant_id,unmentioned_policy,relay_enabled,hop_cap FROM groups WHERE deleted_at IS NULL ORDER BY created_at,id`)
 	if err != nil {
 		return nil, err
 	}
@@ -895,7 +918,7 @@ func (s *Store) Groups(ctx context.Context) ([]Group, error) {
 	groups := []Group{}
 	for rows.Next() {
 		var group Group
-		if err := rows.Scan(&group.ID, &group.Name); err != nil {
+		if err := rows.Scan(&group.ID, &group.Name, &group.OwnerAssistantID, &group.UnmentionedPolicy, &group.RelayEnabled, &group.HopCap); err != nil {
 			return nil, err
 		}
 		groups = append(groups, group)
@@ -933,7 +956,7 @@ func previewText(value string) string {
 
 func (s *Store) Group(ctx context.Context, groupID string) (Group, error) {
 	var group Group
-	err := s.db.QueryRowContext(ctx, `SELECT id,name FROM groups WHERE id=? AND deleted_at IS NULL`, groupID).Scan(&group.ID, &group.Name)
+	err := s.db.QueryRowContext(ctx, `SELECT id,name,owner_assistant_id,unmentioned_policy,relay_enabled,hop_cap FROM groups WHERE id=? AND deleted_at IS NULL`, groupID).Scan(&group.ID, &group.Name, &group.OwnerAssistantID, &group.UnmentionedPolicy, &group.RelayEnabled, &group.HopCap)
 	if err != nil {
 		return Group{}, err
 	}
@@ -1013,7 +1036,7 @@ func (s *Store) GroupMessage(ctx context.Context, groupID, messageID string) (Gr
 }
 
 func (s *Store) GroupMessages(ctx context.Context, groupID string) ([]GroupMessage, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,group_id,role,author_assistant_id,kind,text,created_at FROM group_messages WHERE group_id=? ORDER BY created_at,rowid LIMIT 200`, groupID)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,group_id,role,author_assistant_id,kind,text,created_at FROM (SELECT rowid AS position,* FROM group_messages WHERE group_id=? ORDER BY created_at DESC,rowid DESC LIMIT 200) ORDER BY created_at,position`, groupID)
 	if err != nil {
 		return nil, err
 	}
