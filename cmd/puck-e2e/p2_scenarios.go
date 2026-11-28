@@ -280,10 +280,15 @@ func (r *runner) scenarioP2LaurenFlow() ScenarioResult {
 	}
 	authID, _ := r.p2LatestAuth(qa)
 	checks = append(checks, Check{Name: "full-merge-card", Pass: authID != ""})
-	if err := r.p2Decide(qa, authID, "approve_always"); err != nil || !r.p2Await(func() bool {
+	decisionErr := r.p2Decide(qa, authID, "approve_always")
+	messagesBefore := r.groupScalar(`SELECT COUNT(*) FROM group_messages WHERE group_id=? AND role='assistant'`, groupID)
+	messagesPosted := r.p2Await(func() bool {
 		return r.groupScalar(`SELECT COUNT(*) FROM group_messages WHERE group_id=? AND role='assistant'`, groupID) > beforeMessages
-	}) || !r.p2WaitAction(qa, "used", "repo:squash_merge", authID) || !r.p2WaitLedger(1) {
-		return passResult(id, name, append(checks, Check{Name: "approve-always-wake"}))
+	})
+	authUsed := r.p2WaitAction(qa, "used", "repo:squash_merge", authID)
+	ledgerOnce := r.p2WaitLedger(1)
+	if decisionErr != nil || !messagesPosted || !authUsed || !ledgerOnce {
+		return passResult(id, name, append(checks, Check{Name: "approve-always-wake", Detail: fmt.Sprintf("decision_error=%t messages_before=%d messages_after=%d expected_after_gt=%d used=%t ledger_once=%t", decisionErr != nil, messagesBefore, r.groupScalar(`SELECT COUNT(*) FROM group_messages WHERE group_id=? AND role='assistant'`, groupID), beforeMessages, authUsed, ledgerOnce)}))
 	}
 	checks = append(checks, Check{Name: "merge-used-and-ledger-once", Pass: r.p2LedgerCount("repo:squash_merge", "sandbox/lauren", "27") == 1})
 	if err := r.p2Send(qa, groupID, chain, p2Action{Stage: "tag_card", Repo: "sandbox/lauren", Tag: "v0.3.0", Target: p2FixtureSHA}); err != nil || !r.p2WaitAuth(qa, "pending", 1) {
