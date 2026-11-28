@@ -1,6 +1,6 @@
 # 0152：Puck 群聊多 Bot 接力
 
-- 状态：Draft（2026-11-28。与 Indy、Walk 在「Ariel 多 bot 协作」群对齐后的草稿，确认前不得实现。）
+- 状态：Approved（2026-11-28 10:58 Walk 在「Ariel 多 bot 协作」群批准，按 §12 从 P1 开始实现；P2／P3 开工前另行确认。）
 - 日期：2026-11-28
 - 基线：`main@1a8612adaedffa05317fccfcf20c48608648251d`（`storeSchemaVersion` 13，`toolcontract.Version` 13）
 - 关联：[0146 经典会话就绪与 Puck 小组](0146-classic-session-readiness-and-puck-group.md) §3、[0138 持久授权规则](0138-puck-persistent-authorization-rules.md)、[0130 Puck 个人助理](0130-puck-personal-assistant.md)、[0151 主 Bot 的记忆](0151-puck-bot-memory.md)、`internal/puck`、`internal/relay/puck_bridge.go`、`cmd/puck-e2e`。
