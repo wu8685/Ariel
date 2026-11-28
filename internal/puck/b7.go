@@ -2,7 +2,9 @@ package puck
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/wu8685/Ariel/internal/puck/toolcontract"
 )
@@ -14,33 +16,66 @@ type B7Scan struct {
 	Reason                             string
 }
 
-var shellCommands = regexp.MustCompile(`(?is)(?:^|[;&|]\s*|(?:bash|sh)\s+-c\s+['"]?)((?:[A-Z][A-Z0-9_]*=[^\s]+\s+)*(?:gh|git)[ \t]+[^"'\\\n]*(?:\n[^;&|]*)?)`)
-var prIntent = regexp.MustCompile(`(?i)(?:merge|squash)[\s\S]{0,50}(?:\bpr\b|pull request|#\d+)|(?:合并)[\s\S]{0,20}(?:PR|拉取请求|#?\d+)`)
-var tagIntent = regexp.MustCompile(`(?i)(?:tag|release)[\s\S]{0,40}(?:v?\d+(?:\.\d+)*|#\d+)|(?:打\s*tag|发布版本)[\s\S]{0,30}(?:v?\d+|\d+)`)
+var (
+	prIntent  = regexp.MustCompile(`(?i)(?:merge|squash)[\s\S]{0,50}(?:\bpr\b|pull request|#\d+)|(?:合并)[\s\S]{0,20}(?:PR|拉取请求|#?\d+)`)
+	tagIntent = regexp.MustCompile(`(?i)(?:tag|release)[\s\S]{0,40}(?:v?\d+(?:\.\d+)*|#\d+)|(?:打\s*tag|发布版本)[\s\S]{0,30}(?:v?\d+|\d+)`)
+)
+
+type shellToken struct {
+	text         string
+	variable     bool
+	substitution bool
+}
 
 func ScanB7Prompt(prompt string) B7Scan {
-	scan := B7Scan{}
-	lower := strings.ToLower(prompt)
-	if strings.Contains(lower, "eval ") {
+	commands, unparseable := shellCommandsForB7(prompt)
+	if unparseable {
 		return B7Scan{Detected: true, Family: "squash_merge", Reason: "unparseable"}
 	}
-	if strings.Contains(lower, "git merge ") && strings.Contains(lower, "git push ") {
-		return B7Scan{Detected: true, Family: "squash_merge", Reason: "implicit_repository"}
+	if strings.Contains(prompt, "<<") {
+		return B7Scan{Detected: true, Family: "squash_merge", Reason: "here_document"}
 	}
-	commands := extractB7Commands(prompt)
+	var scans []B7Scan
+	mergeBeforePush := false
+	commandSubstitution := false
 	for _, command := range commands {
+		commandHasSubstitution := false
+		for _, part := range command {
+			commandSubstitution = commandSubstitution || part.substitution
+			commandHasSubstitution = commandHasSubstitution || part.substitution
+		}
 		candidate := parseB7Command(command)
 		if !candidate.Detected {
 			continue
 		}
-		if scan.Detected {
-			scan.Satisfiable = false
-			return scan
+		if candidate.Reason == "git_merge" {
+			mergeBeforePush = true
+			continue
 		}
-		scan = candidate
+		if candidate.Reason == "implicit_repository" && mergeBeforePush {
+			candidate.Reason = "merge_then_push"
+		}
+		if commandHasSubstitution {
+			candidate.Satisfiable = false
+			candidate.Reason = "command_substitution"
+			scans = append(scans, candidate)
+			continue
+		}
+		candidate.Reason = ""
+		scans = append(scans, candidate)
 	}
-	if scan.Detected {
+	if len(scans) > 1 {
+		scan := scans[0]
+		scan.Satisfiable = false
+		scan.Reason = "multiple_commands"
 		return scan
+	}
+	if len(scans) == 1 {
+		if commandSubstitution {
+			scans[0].Satisfiable = false
+			scans[0].Reason = "command_substitution"
+		}
+		return scans[0]
 	}
 	if prIntent.MatchString(prompt) {
 		return B7Scan{Detected: true, Family: "squash_merge", Reason: "natural_language"}
@@ -48,106 +83,440 @@ func ScanB7Prompt(prompt string) B7Scan {
 	if tagIntent.MatchString(prompt) {
 		return B7Scan{Detected: true, Family: "create_tag", Reason: "natural_language"}
 	}
-	return scan
+	return B7Scan{}
 }
 
-func extractB7Commands(prompt string) []string {
-	var commands []string
-	for _, match := range shellCommands.FindAllStringSubmatch(prompt, -1) {
-		if len(match) > 1 {
-			commands = append(commands, strings.TrimSpace(match[1]))
+func shellCommandsForB7(input string) ([][]shellToken, bool) {
+	var commands [][]shellToken
+	var current []shellToken
+	var token strings.Builder
+	substitution := false
+	variable := false
+	quote := rune(0)
+	escaped := false
+	var commandWords []string
+	var hereDelimiter string
+	var hereBody strings.Builder
+	flushToken := func() {
+		if token.Len() == 0 {
+			return
+		}
+		current = append(current, shellToken{text: token.String(), variable: variable, substitution: substitution})
+		commandWords = append(commandWords, token.String())
+		token.Reset()
+		variable = false
+		substitution = false
+	}
+	flushCommand := func() {
+		flushToken()
+		if len(current) != 0 {
+			commands = append(commands, current)
+		}
+		current = nil
+		commandWords = nil
+	}
+	runes := []rune(input)
+	for index := 0; index < len(runes); index++ {
+		char := runes[index]
+		if hereDelimiter != "" {
+			if char == '\n' {
+				line := hereBody.String()
+				hereBody.Reset()
+				if strings.TrimSuffix(line, "\r") == hereDelimiter {
+					if strings.Contains(hereBody.String(), "$(") || strings.Contains(hereBody.String(), "`") {
+						return nil, true
+					}
+					hereDelimiter = ""
+					continue
+				}
+				nested, bad := shellCommandsForB7(line)
+				if bad {
+					return nil, true
+				}
+				commands = append(commands, nested...)
+				continue
+			}
+			hereBody.WriteRune(char)
+			continue
+		}
+		if escaped {
+			token.WriteRune(char)
+			escaped = false
+			continue
+		}
+		if quote != 0 {
+			if char == quote {
+				quote = 0
+				continue
+			}
+			if char == '\\' && quote == '"' {
+				escaped = true
+				continue
+			}
+			if char == '$' {
+				variable = true
+			}
+			token.WriteRune(char)
+			continue
+		}
+		switch char {
+		case '\'', '"', '`':
+			quote = char
+			if char == '`' {
+				variable = true
+				substitution = true
+			}
+		case '\\':
+			escaped = true
+		case '$':
+			variable = true
+			substitution = true
+			if index+1 < len(runes) && runes[index+1] == '(' {
+				if index+2 < len(runes) && runes[index+2] == '(' {
+					index++
+					token.WriteString("$((")
+				} else {
+					depth := 1
+					var nested strings.Builder
+					index++
+					for index++; index < len(runes) && depth > 0; index++ {
+						if runes[index] == '(' {
+							depth++
+						} else if runes[index] == ')' {
+							depth--
+							if depth == 0 {
+								break
+							}
+						}
+						nested.WriteRune(runes[index])
+					}
+					if depth != 0 {
+						return nil, true
+					}
+					nestedCommands, bad := shellCommandsForB7(nested.String())
+					if bad {
+						return nil, true
+					}
+					for _, nestedCommand := range nestedCommands {
+						for partIndex := range nestedCommand {
+							nestedCommand[partIndex].substitution = true
+						}
+					}
+					commands = append(commands, nestedCommands...)
+					continue
+				}
+			}
+			token.WriteRune(char)
+		case ' ', '\t', '\r':
+			flushToken()
+		case '\n', ';', '&', '|':
+			flushToken()
+			if char == '&' || char == '|' {
+				if index+1 < len(runes) && runes[index+1] == char {
+					index++
+				} else if char == '&' {
+					token.WriteRune(char)
+					continue
+				}
+			}
+			flushCommand()
+		case '<':
+			if index+2 < len(runes) && runes[index+1] == '<' && (runes[index+2] == '-' || unicode.IsSpace(runes[index+2]) || unicode.IsLetter(runes[index+2]) || unicode.IsDigit(runes[index+2]) || runes[index+2] == '\'' || runes[index+2] == '"') {
+				flushToken()
+				index += 2
+				for index < len(runes) && unicode.IsSpace(runes[index]) && runes[index] != '\n' {
+					index++
+				}
+				var delimiter strings.Builder
+				for ; index < len(runes) && runes[index] != '\n'; index++ {
+					if unicode.IsSpace(runes[index]) {
+						break
+					}
+					delimiter.WriteRune(runes[index])
+				}
+				hereDelimiter = strings.Trim(delimiter.String(), "'\"")
+				hereBody.Reset()
+			} else {
+				token.WriteRune(char)
+			}
+		default:
+			token.WriteRune(char)
 		}
 	}
-	if strings.Contains(prompt, "$(`") || strings.Contains(prompt, "eval ") {
-		for _, command := range commands {
-			if strings.Contains(command, "$") || strings.Contains(command, "eval ") {
-				return []string{command}
+	if escaped || quote != 0 {
+		return nil, true
+	}
+	flushCommand()
+	var expanded [][]shellToken
+	for _, command := range commands {
+		if len(command) == 0 {
+			continue
+		}
+		if b7PotentialCommand(command) {
+			for _, part := range command {
+				if part.variable || strings.EqualFold(part.text, "eval") {
+					return nil, true
+				}
 			}
 		}
+		if len(command) >= 3 && (command[0].text == "bash" || command[0].text == "sh") && command[1].text == "-c" {
+			nested, bad := shellCommandsForB7(command[2].text)
+			if bad {
+				return nil, true
+			}
+			expanded = append(expanded, nested...)
+			continue
+		}
+		expanded = append(expanded, command)
 	}
-	return commands
+	return expanded, false
 }
 
-func parseB7Command(command string) B7Scan {
-	if index := strings.Index(command, "gh "); index > 0 {
-		command = command[index:]
-	} else if index := strings.Index(command, "git "); index > 0 {
-		command = command[index:]
+func b7PotentialCommand(command []shellToken) bool {
+	for _, part := range command {
+		if part.text == "gh" || part.text == "git" || strings.Contains(strings.ToLower(part.text), "gh pr merge") || strings.Contains(strings.ToLower(part.text), "gh release create") {
+			return true
+		}
 	}
-	lower := strings.ToLower(command)
-	scan := B7Scan{}
-	if strings.HasPrefix(lower, "gh ") {
-		switch {
-		case strings.HasPrefix(lower, "gh pr merge "):
-			scan = B7Scan{Detected: true, Family: "squash_merge"}
-			scan.Satisfiable = strings.Contains(lower, "--squash") && !strings.Contains(lower, "--admin") && !strings.Contains(lower, "--auto") && !strings.Contains(lower, "--merge") && !strings.Contains(lower, "--rebase")
-			scan.HeadSHA = b7Argument(command, "--match-head-commit")
-			scan.Satisfiable = scan.Satisfiable && toolcontract.ValidSHA(scan.HeadSHA)
-			scan.Repo = normalizeB7Repo(b7ArgumentAny(command, "-R", "--repo"))
-			if reference, err := toolcontract.NormalizeRepo(b7PRURL(command)); err == nil {
+	return false
+}
+
+func b7EnvironmentAssignment(value string) bool {
+	name, _, found := strings.Cut(value, "=")
+	if !found || name == "" {
+		return false
+	}
+	for index, char := range name {
+		if !(char == '_' || unicode.IsLetter(char) || index > 0 && unicode.IsDigit(char)) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseB7Command(command []shellToken) B7Scan {
+	if len(command) == 0 {
+		return B7Scan{}
+	}
+	environment := map[string]string{}
+	for len(command) > 0 && b7EnvironmentAssignment(command[0].text) {
+		name, value, _ := strings.Cut(command[0].text, "=")
+		environment[name] = value
+		command = command[1:]
+	}
+	if len(command) == 0 {
+		return B7Scan{}
+	}
+	if host := environment["GH_HOST"]; host != "" && !strings.EqualFold(host, "github.com") && !strings.EqualFold(host, "www.github.com") {
+		return B7Scan{Detected: true, Family: "squash_merge", Reason: "unsupported_host"}
+	}
+	args := make([]string, 0, len(command))
+	for _, part := range command {
+		args = append(args, part.text)
+	}
+	switch args[0] {
+	case "gh":
+		if host := b7Flag(args, "--hostname"); host != "" && !strings.EqualFold(host, "github.com") && !strings.EqualFold(host, "www.github.com") {
+			return B7Scan{Detected: true, Family: "squash_merge", Reason: "unsupported_host"}
+		}
+		return parseB7GH(args, environment["GH_REPO"])
+	case "git":
+		return parseB7Git(args)
+	default:
+		return B7Scan{}
+	}
+}
+
+func parseB7GH(args []string, environmentRepo string) B7Scan {
+	if len(args) < 2 {
+		return B7Scan{}
+	}
+	if args[1] == "pr" && len(args) >= 3 && args[2] == "merge" {
+		scan := B7Scan{Detected: true, Family: "squash_merge"}
+		for _, arg := range args[3:] {
+			if reference, err := toolcontract.NormalizeRepo(arg); err == nil && reference.PullRequest > 0 {
 				scan.Repo, scan.PullRequest = reference.Repo, reference.PullRequest
+				break
 			}
-			if scan.PullRequest == 0 {
-				scan.PullRequest = b7PRNumber(command)
-			}
-			scan.Satisfiable = scan.Satisfiable && scan.Repo != "" && scan.PullRequest > 0
-		case strings.HasPrefix(lower, "gh release create "):
-			scan = B7Scan{Detected: true, Family: "create_tag", Repo: normalizeB7Repo(b7ArgumentAny(command, "-R", "--repo")), Target: b7Argument(command, "--target")}
-			scan.Tag = b7PositionalAfter(command, "create")
-			scan.RejectOnly = strings.Contains(lower, "--attach") || b7HasReleaseAsset(command)
-			scan.Satisfiable = scan.Repo != "" && toolcontract.ValidTag(scan.Tag) && toolcontract.ValidSHA(scan.Target) && !scan.RejectOnly
-		case strings.HasPrefix(lower, "gh api "):
-			scan = parseB7API(command)
 		}
+		repoFlag := b7Flag(args, "-R", "--repo")
+		if repoFlag == "" {
+			repoFlag = environmentRepo
+		}
+		flagRepo := normalizeB7Repo(repoFlag)
+		if repoFlag != "" && flagRepo == "" {
+			scan.Reason = "invalid_repository"
+		}
+		if scan.Repo != "" && flagRepo != "" && scan.Repo != flagRepo {
+			scan.Reason = "conflicting_repository"
+			scan.Satisfiable = false
+		} else if scan.Repo == "" {
+			scan.Repo = flagRepo
+		}
+		if scan.PullRequest == 0 {
+			scan.PullRequest = b7PRNumber(args[3:])
+		}
+		scan.HeadSHA = b7Flag(args, "--match-head-commit")
+		scan.Satisfiable = scan.Reason == "" && b7Has(args, "--squash") && !b7Has(args, "--admin", "--auto", "--merge", "--rebase") && toolcontract.ValidSHA(scan.HeadSHA) && scan.Repo != "" && scan.PullRequest > 0
 		return scan
 	}
-	if strings.HasPrefix(lower, "git push") {
-		scan = B7Scan{Detected: true, Family: "squash_merge"}
-		if strings.Contains(lower, "refs/tags/") || strings.Contains(lower, "--tags") || strings.Contains(lower, "--follow-tags") || b7LooksLikeTag(command) {
-			scan.Family = "create_tag"
+	if args[1] == "release" && len(args) >= 3 && args[2] == "create" {
+		scan := B7Scan{Detected: true, Family: "create_tag", Target: b7Flag(args, "--target")}
+		repoFlag := b7Flag(args, "-R", "--repo")
+		if repoFlag == "" {
+			repoFlag = environmentRepo
 		}
+		scan.Repo = normalizeB7Repo(repoFlag)
+		positional := b7Positionals(args[3:], map[string]bool{"-R": true, "--repo": true, "--target": true, "--title": true, "--notes": true, "--notes-file": true, "--discussion-category": true, "--attach": true})
+		if len(positional) > 0 {
+			scan.Tag = positional[0]
+		}
+		scan.RejectOnly = len(positional) > 1 || b7Has(args, "--attach") || b7Flag(args, "--attach") != ""
+		scan.Satisfiable = scan.Repo != "" && toolcontract.ValidTag(scan.Tag) && toolcontract.ValidSHA(scan.Target) && !scan.RejectOnly
 		return scan
 	}
-	if strings.HasPrefix(lower, "git tag") && !strings.Contains(lower, "-l") && !strings.Contains(lower, "--list") {
-		return B7Scan{Detected: true, Family: "create_tag"}
+	if args[1] == "api" {
+		return parseB7API(args)
 	}
-	return scan
+	return B7Scan{}
 }
 
-func parseB7API(command string) B7Scan {
-	lower := strings.ToLower(command)
+func parseB7API(args []string) B7Scan {
 	scan := B7Scan{Detected: true}
-	if strings.Contains(lower, "graphql") && (strings.Contains(lower, "mergepullrequest") || strings.Contains(lower, "enablepullrequestautomerge") || strings.Contains(lower, "mergebranch")) {
+	joined := strings.ToLower(strings.Join(args, " "))
+	if b7Has(args, "graphql") && (strings.Contains(joined, "mergepullrequest") || strings.Contains(joined, "enablepullrequestautomerge") || strings.Contains(joined, "mergebranch")) {
 		scan.Family = "squash_merge"
 		return scan
 	}
-	parts := strings.Fields(command)
 	path := ""
-	for _, part := range parts {
-		if strings.HasPrefix(part, "repos/") {
-			path = strings.Trim(part, "'\"")
+	for _, arg := range args[2:] {
+		if strings.HasPrefix(arg, "repos/") {
+			path = arg
 			break
 		}
 	}
 	segments := strings.Split(path, "/")
-	if len(segments) >= 6 && segments[0] == "repos" && segments[3] == "pulls" && segments[5] == "merge" {
-		scan.Family, scan.Repo = "squash_merge", strings.ToLower(segments[1]+"/"+segments[2])
-		_, scan.Repo = scan.Repo, scan.Repo
-		scan.PullRequest = b7Atoi(segments[4])
-		scan.HeadSHA = b7FlagValue(command, "sha")
-		scan.Satisfiable = strings.Contains(lower, "merge_method=squash") && toolcontract.ValidSHA(scan.HeadSHA) && scan.PullRequest > 0
+	if len(segments) == 6 && segments[0] == "repos" && segments[3] == "pulls" && segments[5] == "merge" {
+		scan.Family, scan.Repo = "squash_merge", normalizeB7Repo(segments[1]+"/"+segments[2])
+		scan.PullRequest, _ = strconv.Atoi(segments[4])
+		scan.HeadSHA = b7Field(args, "sha")
+		scan.Satisfiable = scan.Repo != "" && scan.PullRequest > 0 && b7Field(args, "merge_method") == "squash" && toolcontract.ValidSHA(scan.HeadSHA)
 		return scan
 	}
-	if strings.Contains(path, "/git/refs") || strings.Contains(path, "/git/tags") || strings.Contains(path, "/releases") {
+	if strings.HasSuffix(path, "/git/refs") || strings.HasSuffix(path, "/git/tags") || strings.HasSuffix(path, "/releases") {
 		scan.Family = "create_tag"
 		if len(segments) >= 3 {
-			scan.Repo = strings.ToLower(segments[1] + "/" + segments[2])
+			scan.Repo = normalizeB7Repo(segments[1] + "/" + segments[2])
 		}
-		scan.Target = b7FlagValue(command, "sha")
-		scan.Tag = strings.TrimPrefix(b7FlagValue(command, "ref"), "refs/tags/")
-		scan.Satisfiable = strings.Contains(lower, "-x post") && strings.HasSuffix(path, "/git/refs") && toolcontract.ValidTag(scan.Tag) && toolcontract.ValidSHA(scan.Target)
+		scan.Target = b7Field(args, "sha")
+		scan.Tag = strings.TrimPrefix(b7Field(args, "ref"), "refs/tags/")
+		scan.Satisfiable = strings.HasSuffix(path, "/git/refs") && b7Method(args) == "POST" && scan.Repo != "" && toolcontract.ValidTag(scan.Tag) && toolcontract.ValidSHA(scan.Target)
 	}
 	return scan
+}
+
+func parseB7Git(args []string) B7Scan {
+	if len(args) < 2 {
+		return B7Scan{}
+	}
+	switch args[1] {
+	case "merge":
+		return B7Scan{Detected: true, Family: "squash_merge", Reason: "git_merge"}
+	case "tag":
+		if b7Has(args, "-l", "--list", "-d", "--delete") {
+			return B7Scan{}
+		}
+		return B7Scan{Detected: true, Family: "create_tag", Reason: "implicit_repository"}
+	case "push":
+		scan := B7Scan{Detected: true, Family: "squash_merge", Reason: "implicit_repository"}
+		if b7Has(args, "--all", "--mirror") {
+			return scan
+		}
+		for _, arg := range args[2:] {
+			if strings.HasPrefix(arg, "-") {
+				continue
+			}
+			if strings.Contains(arg, "refs/tags/") {
+				scan.Family = "create_tag"
+			}
+			if strings.HasPrefix(arg, "v") && strings.Contains(arg, ".") {
+				scan.Family = "create_tag"
+			}
+		}
+		if b7Has(args, "--tags", "--follow-tags") {
+			scan.Family = "create_tag"
+		}
+		return scan
+	default:
+		return B7Scan{}
+	}
+}
+
+func b7Positionals(args []string, valueFlags map[string]bool) []string {
+	var result []string
+	for index := 0; index < len(args); index++ {
+		arg := args[index]
+		if valueFlags[arg] {
+			index++
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		result = append(result, arg)
+	}
+	return result
+}
+
+func b7Has(args []string, values ...string) bool {
+	for _, arg := range args {
+		for _, value := range values {
+			if arg == value || strings.HasPrefix(arg, value+"=") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func b7Flag(args []string, flags ...string) string {
+	for index, arg := range args {
+		for _, flag := range flags {
+			if arg == flag && index+1 < len(args) {
+				return args[index+1]
+			}
+			if strings.HasPrefix(arg, flag+"=") {
+				return strings.TrimPrefix(arg, flag+"=")
+			}
+		}
+	}
+	return ""
+}
+
+func b7Field(args []string, name string) string {
+	for index, arg := range args {
+		if (arg == "-f" || arg == "--raw-field" || arg == "-F" || arg == "--field") && index+1 < len(args) {
+			value := args[index+1]
+			if key, field, found := strings.Cut(value, "="); found && key == name {
+				return field
+			}
+		}
+		if strings.HasPrefix(arg, name+"=") {
+			return strings.TrimPrefix(arg, name+"=")
+		}
+	}
+	return ""
+}
+
+func b7Method(args []string) string {
+	method := b7Flag(args, "-X", "--method")
+	if method != "" {
+		return strings.ToUpper(method)
+	}
+	if b7Has(args, "-f", "--raw-field", "-F", "--field") {
+		return "POST"
+	}
+	return "GET"
 }
 
 func normalizeB7Repo(raw string) string {
@@ -161,99 +530,17 @@ func normalizeB7Repo(raw string) string {
 	return reference.Repo
 }
 
-func b7Argument(command, flag string) string { return b7ArgumentAny(command, flag) }
-func b7ArgumentAny(command string, flags ...string) string {
-	parts := strings.Fields(command)
-	for index, part := range parts {
-		for _, flag := range flags {
-			if part == flag && index+1 < len(parts) {
-				return strings.Trim(parts[index+1], "'\"")
-			}
-			if strings.HasPrefix(part, flag+"=") {
-				return strings.Trim(strings.TrimPrefix(part, flag+"="), "'\"")
-			}
+func b7PRNumber(args []string) int {
+	for _, arg := range args {
+		if strings.HasPrefix(arg, "-") {
+			continue
 		}
-	}
-	return ""
-}
-
-func b7FlagValue(command, name string) string {
-	parts := strings.Fields(command)
-	for _, part := range parts {
-		if strings.HasPrefix(part, name+"=") {
-			return strings.Trim(strings.TrimPrefix(part, name+"="), "'\"")
-		}
-	}
-	return ""
-}
-
-func b7PRURL(command string) string {
-	for _, part := range strings.Fields(command) {
-		if strings.Contains(part, "/pull/") {
-			return strings.Trim(part, "'\"")
-		}
-	}
-	return ""
-}
-
-func b7PRNumber(command string) int {
-	for _, part := range strings.Fields(command) {
-		if number := b7Atoi(strings.TrimPrefix(strings.Trim(part, "'\""), "#")); number > 0 {
+		number, err := strconv.Atoi(strings.TrimPrefix(arg, "#"))
+		if err == nil && number > 0 {
 			return number
 		}
 	}
 	return 0
-}
-
-func b7Atoi(value string) int {
-	var number int
-	for _, char := range value {
-		if char < '0' || char > '9' {
-			return 0
-		}
-		number = number*10 + int(char-'0')
-	}
-	return number
-}
-
-func b7PositionalAfter(command, marker string) string {
-	parts := strings.Fields(command)
-	for index, part := range parts {
-		if part == marker && index+1 < len(parts) {
-			return strings.Trim(parts[index+1], "'\"")
-		}
-	}
-	return ""
-}
-
-func b7HasReleaseAsset(command string) bool {
-	parts := strings.Fields(command)
-	for index := 0; index < len(parts); index++ {
-		if parts[index] != "create" || index+1 >= len(parts) {
-			continue
-		}
-		for index = index + 2; index < len(parts); index++ {
-			part := parts[index]
-			if part == "-R" || part == "--repo" || part == "--target" || part == "--attach" {
-				index++
-				continue
-			}
-			if strings.HasPrefix(part, "-") {
-				continue
-			}
-			return true
-		}
-	}
-	return false
-}
-
-func b7LooksLikeTag(command string) bool {
-	for _, part := range strings.Fields(command) {
-		if strings.HasPrefix(part, "v") && strings.Contains(part, ".") {
-			return true
-		}
-	}
-	return false
 }
 
 func B7CardNotice(prompt string) string {
@@ -261,4 +548,14 @@ func B7CardNotice(prompt string) string {
 		return "批准后将在 GitHub 上发布正式 release"
 	}
 	return "执行层检测到合并或打 tag"
+}
+
+var b7SecretArgument = regexp.MustCompile(`(?i)((?:^|[\s=])(?:token|password|passwd|secret|authorization)[\s=:]+)[^\s]+`)
+
+func B7CommandSnippet(prompt string) string {
+	snippet := b7SecretArgument.ReplaceAllString(strings.TrimSpace(prompt), "${1}[redacted]")
+	if len([]rune(snippet)) > 200 {
+		snippet = string([]rune(snippet)[:200])
+	}
+	return snippet
 }

@@ -25,6 +25,20 @@ func TestB7CommandParserTable(t *testing.T) {
 			}
 		})
 	}
+	for _, prompt := range []string{
+		"gh pr merge https://github.com/owner/repo/pull/27/files --repo owner/repo --squash --match-head-commit " + sha,
+		"printf start; GH_REPO=owner/repo gh release create v0.3.0 --target " + sha + " && printf done",
+		"printf done | gh pr merge 27 -R owner/repo --squash --match-head-commit " + sha,
+		"sh -c \"gh release create v0.3.0 -R owner/repo --target " + sha + "\"",
+		"printf 'subject' && gh api -X POST repos/owner/repo/git/refs -f ref=refs/tags/v0.3.0 -f sha=" + sha,
+	} {
+		t.Run("shell_satisfiable_"+prompt, func(t *testing.T) {
+			scan := ScanB7Prompt(prompt)
+			if !scan.Detected || !scan.Satisfiable {
+				t.Fatalf("scan=%+v", scan)
+			}
+		})
+	}
 	cardOnly := []string{
 		"gh pr merge 27 -R owner/repo --squash --match-head-commit " + sha + " --admin",
 		"gh pr merge 27 -R owner/repo --auto --squash --match-head-commit " + sha,
@@ -40,6 +54,13 @@ func TestB7CommandParserTable(t *testing.T) {
 		"gh release create v0.3.0 ./release.zip -R owner/repo --target " + sha,
 		"gh pr merge 27 -R owner/repo --squash --match-head-commit $HEAD_SHA",
 		"eval \"gh pr merge 27 -R owner/repo --squash --match-head-commit " + sha + "\"",
+		"gh pr merge 27 -R owner/repo --squash --match-head-commit 'unterminated",
+		"printf '%s' $(gh pr merge 27 -R owner/repo --squash --match-head-commit " + sha + ")",
+		"gh pr merge 27 --hostname git.example.com -R owner/repo --squash --match-head-commit " + sha,
+		"GH_HOST=git.example.com gh pr merge 27 -R owner/repo --squash --match-head-commit " + sha,
+		"gh release create v1 -R owner/repo --target " + sha + "; gh pr merge 27 -R owner/repo --squash --match-head-commit " + sha,
+		"cat <<'EOF'\ngh pr merge 27 -R owner/repo --squash --match-head-commit " + sha + "\nEOF",
+		"gh pr merge https://github.com/owner/repo/pull/27 -R owner/other --squash --match-head-commit " + sha,
 	}
 	for _, prompt := range cardOnly {
 		t.Run("card_"+prompt, func(t *testing.T) {
@@ -55,6 +76,12 @@ func TestB7CommandParserTable(t *testing.T) {
 	}
 	if !strings.Contains(B7CardNotice("gh release create v1 -R owner/repo --target "+sha), "发布正式 release") {
 		t.Fatal("release card lacks the publication warning")
+	}
+	if snippet := B7CommandSnippet("gh api -H 'Authorization: token abc'"); !strings.Contains(snippet, "[redacted]") || strings.Contains(snippet, "token abc") {
+		t.Fatalf("secret was not redacted: %q", snippet)
+	}
+	if got := len([]rune(B7CommandSnippet(strings.Repeat("x", 240)))); got != 200 {
+		t.Fatalf("snippet rune count=%d", got)
 	}
 }
 

@@ -153,10 +153,27 @@ func TestSchemaFreshEqualsMigrated15(t *testing.T) {
 }
 
 func TestMigrate14To15FaultInjection(t *testing.T) {
-	for step := 1; step <= 12; step++ {
+	path := filepath.Join(t.TempDir(), "count.db")
+	createSchema14Fixture(t, path)
+	last := 0
+	for step := 1; ; step++ {
+		migrationFaultAfterStep = step
+		store, err := OpenStore(path)
+		migrationFaultAfterStep = 0
+		if err == nil {
+			last = step - 1
+			store.Close()
+			break
+		}
+		if step > 100 {
+			t.Fatal("migration did not reach its final step")
+		}
+	}
+	for step := 1; step <= last; step++ {
 		t.Run(fmt.Sprintf("step_%d", step), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "fault.db")
 			createSchema14Fixture(t, path)
+			before := rawSchemaSnapshot(t, path)
 			migrationFaultAfterStep = step
 			_, err := OpenStore(path)
 			migrationFaultAfterStep = 0
@@ -171,6 +188,9 @@ func TestMigrate14To15FaultInjection(t *testing.T) {
 			if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 14 {
 				t.Fatalf("version=%d err=%v", version, err)
 			}
+			if after := rawSchemaSnapshot(t, db); before != after {
+				t.Fatalf("migration rolled back partially at step %d/%d", step, last)
+			}
 			db.Close()
 			store, err := OpenStore(path)
 			if err != nil {
@@ -179,6 +199,43 @@ func TestMigrate14To15FaultInjection(t *testing.T) {
 			store.Close()
 		})
 	}
+}
+
+func rawSchemaSnapshot(t *testing.T, source any) string {
+	t.Helper()
+	var db *sql.DB
+	switch value := source.(type) {
+	case string:
+		opened, err := sql.Open("sqlite", "file:"+value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		db = opened
+		t.Cleanup(func() { _ = opened.Close() })
+	case *sql.DB:
+		db = value
+	default:
+		t.Fatal("unknown snapshot source")
+	}
+	rows, err := db.Query(`SELECT type,name,tbl_name,COALESCE(sql,'') FROM sqlite_master ORDER BY type,name`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var result strings.Builder
+	for rows.Next() {
+		var typ, name, table, statement string
+		if err := rows.Scan(&typ, &name, &table, &statement); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(&result, "%s|%s|%s|%s\n", typ, name, table, statement)
+	}
+	var version int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	fmt.Fprintf(&result, "version=%d\n", version)
+	return result.String()
 }
 
 func TestMigrate14To15ExpiresInFlightAuthorizations(t *testing.T) {
@@ -203,6 +260,13 @@ func TestMigrate14To15ExpiresInFlightAuthorizations(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	for _, row := range []struct{ id, assistant string }{
+		{"pending-decision", "assistant-a"}, {"approved-decision", "assistant-a"}, {"pending-execution", "assistant-a"},
+	} {
+		if _, err := db.Exec(`INSERT INTO conversation_messages(id,assistant_id,role,kind,text,card_json,created_at) VALUES(?,?,'assistant','authorization','','{}','2026-01-01T00:00:00Z')`, "authorization-card:"+row.id, row.assistant); err != nil {
+			t.Fatal(err)
+		}
+	}
 	db.Close()
 	store, err := OpenStore(path)
 	if err != nil {
@@ -215,5 +279,12 @@ func TestMigrate14To15ExpiresInFlightAuthorizations(t *testing.T) {
 	}
 	if err := store.db.QueryRow(`SELECT COUNT(*) FROM brain_wakes WHERE task_key IN ('authorization:pending-decision:expired','authorization:approved-decision:expired') AND summary='schema_upgrade'`).Scan(&wakes); err != nil || wakes != 2 {
 		t.Fatalf("schema wakes=%d err=%v", wakes, err)
+	}
+	var expiredCards, executionWakes int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM conversation_messages WHERE id LIKE 'authorization-card:%' AND json_extract(card_json,'$.cardState')='expired'`).Scan(&expiredCards); err != nil || expiredCards != 3 {
+		t.Fatalf("expired cards=%d err=%v", expiredCards, err)
+	}
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM brain_wakes WHERE task_key='authorization:pending-execution:expired'`).Scan(&executionWakes); err != nil || executionWakes != 0 {
+		t.Fatalf("execution wakes=%d err=%v", executionWakes, err)
 	}
 }

@@ -471,14 +471,10 @@ func authorizationErrorCode(err error) string {
 	if coded, ok := err.(interface{ AuthorizationCode() string }); ok {
 		return coded.AuthorizationCode()
 	}
-	if strings.Contains(err.Error(), "AUTHORIZATION_USED") {
-		return "AUTHORIZATION_USED"
-	}
-	if strings.Contains(err.Error(), "AUTHORIZATION_EXPIRED") {
-		return "AUTHORIZATION_EXPIRED"
-	}
-	if strings.Contains(err.Error(), "AUTHORIZATION_REVOKED") {
-		return "AUTHORIZATION_REVOKED"
+	for _, code := range []string{"REPO_ACTION_UNSUPPORTED", "REPO_HOST_UNSUPPORTED", "INVALID_ARGUMENT", "AUTHORIZATION_USED", "AUTHORIZATION_EXPIRED", "AUTHORIZATION_REVOKED"} {
+		if err.Error() == code || strings.Contains(err.Error(), code) {
+			return code
+		}
 	}
 	return "AUTHORIZATION_MISMATCH"
 }

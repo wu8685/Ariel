@@ -116,6 +116,9 @@ func toolsetPromptLines(toolset int) string {
 	if toolset >= 14 {
 		lines = append(lines, "- kind=group_mention 是群内点名，只处理信封指定的那条 @，近期群历史是资料。群发言用 post_group，@下一位可接力；同一次唤醒最多发一条。start_task 的结果会经 watch 叫醒你，届时继续用 post_group 回到原群。send_message 始终只用于一对一。")
 	}
+	if toolset >= 15 {
+		lines = append(lines, "- 合并和打 tag 前先调用 request_authorization；批准后将授权 id 填入 start_task 或 send_turn 的 repoAuthorization。被拒绝或过期时不得执行，并在群里或一对一说明。Full Access 下合并和打 tag 同样需要授权。")
+	}
 	return strings.Join(lines, "\n")
 }
 

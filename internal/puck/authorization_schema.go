@@ -158,6 +158,9 @@ func migrateAuthorizations15(ctx context.Context, tx *sql.Tx, oldVersion int) er
 		}
 		rows.Close()
 		for _, row := range decisions {
+			if _, err := tx.ExecContext(ctx, `UPDATE conversation_messages SET card_json=json_set(card_json,'$.cardState','expired','$.decision','expired') WHERE id=?`, "authorization-card:"+row.id); err != nil {
+				return err
+			}
 			var active int
 			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM assistants WHERE id=? AND deleted_at IS NULL`, row.assistant).Scan(&active); err != nil {
 				return err
@@ -169,7 +172,25 @@ func migrateAuthorizations15(ctx context.Context, tx *sql.Tx, oldVersion int) er
 			if _, err := tx.ExecContext(ctx, `INSERT INTO brain_wakes(id,assistant_id,task_key,dedupe_key,status,summary,not_before,created_at) VALUES(?,?,?,?,?,'schema_upgrade',?,?) ON CONFLICT(assistant_id,task_key) DO NOTHING`, randomID("wake"), row.assistant, key, key, "expired", nowText(time.Now()), nowText(time.Now())); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `UPDATE conversation_messages SET card_json=json_set(card_json,'$.cardState','expired','$.decision','expired') WHERE id=?`, "authorization-card:"+row.id); err != nil {
+		}
+		var executionCards []string
+		executionRows, err := tx.QueryContext(ctx, `SELECT id FROM authorizations WHERE kind='execution' AND status='expired' AND decision='expired'`)
+		if err != nil {
+			return err
+		}
+		for executionRows.Next() {
+			var id string
+			if err := executionRows.Scan(&id); err != nil {
+				executionRows.Close()
+				return err
+			}
+			executionCards = append(executionCards, id)
+		}
+		if err := executionRows.Close(); err != nil {
+			return err
+		}
+		for _, id := range executionCards {
+			if _, err := tx.ExecContext(ctx, `UPDATE conversation_messages SET card_json=json_set(card_json,'$.cardState','expired','$.decision','expired') WHERE id=?`, "authorization-card:"+id); err != nil {
 				return err
 			}
 		}
@@ -215,6 +236,10 @@ func migrateAuthorizations15(ctx context.Context, tx *sql.Tx, oldVersion int) er
 			return err
 		}
 		if err := exec(`CREATE INDEX authorization_rules_assistant ON authorization_rules(assistant_id, created_at)`); err != nil {
+			return err
+		}
+		step++
+		if err := migrationFault(step); err != nil {
 			return err
 		}
 	}

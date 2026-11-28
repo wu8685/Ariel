@@ -337,6 +337,23 @@ func Test0152P2Toolset14EnvelopeOmitsRepoAuthorization(t *testing.T) {
 	if instructions := brainInstructions("assistant-a", "Helper", "", "", 14); strings.Contains(instructions, "repoAuthorization") {
 		t.Fatal("legacy instructions contain repoAuthorization")
 	}
+	if instructions := brainInstructions("assistant-a", "Helper", "", "", 15); !strings.Contains(instructions, "repoAuthorization") {
+		t.Fatal("toolset 15 instructions omit repoAuthorization")
+	}
+}
+
+func Test0152P2RepoActionErrorsPreserveContractCodes(t *testing.T) {
+	fixture := newPolicyFixture(t, "full")
+	for _, test := range []struct{ arguments, code string }{
+		{`{"action":"merge","reason":"fixture","repo":"owner/repo"}`, "REPO_ACTION_UNSUPPORTED"},
+		{`{"action":"squash_merge","reason":"fixture","repo":"https://git.example.com/owner/repo","pullRequest":27,"headSha":"` + fixtureSHA + `"}`, "REPO_HOST_UNSUPPORTED"},
+		{`{"action":"squash_merge","reason":"fixture","repo":"owner/repo","pullRequest":27,"headSha":"short"}`, "INVALID_ARGUMENT"},
+	} {
+		result := fixture.execute(t, "request_authorization", json.RawMessage(test.arguments))
+		if result.Code != test.code {
+			t.Fatalf("arguments=%s code=%s result=%+v", test.arguments, test.code, result)
+		}
+	}
 }
 
 var _ = sql.ErrNoRows
