@@ -98,13 +98,16 @@ func Test0152P2RuleIssuedAuthorizationPersisted(t *testing.T) {
 	}
 	service := NewAuthorizationService(store)
 	service.now = func() time.Time { return now }
-	issued, err := service.IssueRuleAuthorization(ctx, "assistant-a", "rule-a", RepoObject{ActionType: "repo:squash_merge", Repo: "owner/repo", PullRequest: 27, HeadSHA: fixtureSHA}, FrozenAction{Tool: "request_authorization", Arguments: []byte(`{}`)})
+	issued, err := service.IssueRuleAuthorization(ctx, "assistant-a", "rule-a", RepoObject{ActionType: "repo:squash_merge", Repo: "owner/repo", PullRequest: 27, HeadSHA: fixtureSHA}, FrozenAction{Tool: "request_authorization", Arguments: []byte(`{}`), GroupID: "group-fixture", ChainKey: "chain-fixture", GroupMessageID: "message-fixture"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	stored, err := store.Authorization(ctx, "assistant-a", issued.ID)
 	if err != nil || stored.Status != "approved" || stored.IssuedBy != "rule" || stored.RuleID != "rule-a" || stored.Repo != "owner/repo" || stored.HeadSHA != fixtureSHA || stored.ExpiresAtMS != now.Add(30*time.Minute).UnixMilli() {
 		t.Fatalf("stored=%+v err=%v", stored, err)
+	}
+	if stored.GroupID != "group-fixture" || stored.ChainKey != "chain-fixture" || stored.GroupMessageID != "message-fixture" {
+		t.Fatal("rule-issued authorization lost frozen group context")
 	}
 }
 
@@ -238,6 +241,7 @@ func Test0152P2ReleaseWhitelist(t *testing.T) {
 			now := fixture.clock.Now()
 			a := approvedRepoAuthorization(t, fixture.module.store, &now, randomID("auth"))
 			fixture.bridge.bootstrapCode = test.code
+			fixture.bridge.bootstrapReject = test.code == ""
 			result := fixture.startMerge(a.ID)
 			stored, _ := fixture.module.store.Authorization(context.Background(), fixture.id, a.ID)
 			want := "used"
@@ -247,7 +251,11 @@ func Test0152P2ReleaseWhitelist(t *testing.T) {
 			if stored.Status != want || result.Code != "" && fmt.Sprint(result.Data["authorizationId"]) != a.ID {
 				t.Fatalf("result=%+v status=%s", result, stored.Status)
 			}
-			if test.code != "" && result.Code != test.code || test.code == "" && !result.Success {
+			expectedCode := test.code
+			if expectedCode == "" {
+				expectedCode = "PUCK_UNAVAILABLE"
+			}
+			if result.Code != expectedCode || result.AuthorizationID != a.ID {
 				t.Fatalf("result code=%+v", result)
 			}
 			if test.code != "" {
@@ -326,27 +334,38 @@ func Test0152P2RevokeBetweenIssueAndUse(t *testing.T) {
 	if err := store.ClaimAuthorization(ctx, "assistant-a", a.ID, RepoObject{ActionType: a.ActionType, Repo: a.Repo, PullRequest: 27, HeadSHA: fixtureSHA}, "claim-revoked", "start_task"); !errors.Is(err, ErrAuthorizationRevoked) {
 		t.Fatalf("revoked claim=%v", err)
 	}
-	var claimed, revoked atomic.Bool
-	var wg sync.WaitGroup
 	for range 16 {
 		b := approvedRepoAuthorization(t, store, &now, randomID("auth"))
+		var wg sync.WaitGroup
+		var claimErr, revokeErr error
+		start := make(chan struct{})
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			if store.ClaimAuthorization(ctx, "assistant-a", b.ID, RepoObject{ActionType: b.ActionType, Repo: b.Repo, PullRequest: 27, HeadSHA: fixtureSHA}, randomID("claim"), "start_task") == nil {
-				claimed.Store(true)
-			}
+			<-start
+			claimErr = store.ClaimAuthorization(ctx, "assistant-a", b.ID, b.RepoObject(), randomID("claim"), "start_task")
 		}()
 		go func() {
 			defer wg.Done()
-			if store.RevokeAuthorizationRule(ctx, "assistant-a", "rule-a") == nil {
-				revoked.Store(true)
-			}
+			<-start
+			revokeErr = store.RevokeAuthorizationRule(ctx, "assistant-a", "rule-a")
 		}()
+		close(start)
 		wg.Wait()
-	}
-	if !claimed.Load() && !revoked.Load() {
-		t.Fatal("concurrency fixture made no progress")
+		if revokeErr != nil {
+			t.Fatalf("revoke failed: %v", revokeErr)
+		}
+		stored, err := store.Authorization(ctx, "assistant-a", b.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if claimErr == nil {
+			if stored.Status != "used" || stored.ClaimToken == "" {
+				t.Fatal("claim won but the authorization was not used")
+			}
+		} else if !errors.Is(claimErr, ErrAuthorizationRevoked) || stored.Status != "expired" || stored.ClaimToken != "" {
+			t.Fatalf("revoke won: status=%s err=%v", stored.Status, claimErr)
+		}
 	}
 }
 

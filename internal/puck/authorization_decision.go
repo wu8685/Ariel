@@ -93,6 +93,9 @@ func (m *Module) decideStoredAuthorization(ctx context.Context, auth Authorizati
 			return err
 		}
 	}
+	if err := decisionFault(4); err != nil {
+		return err
+	}
 	state := decision
 	if status == "approved" {
 		state = "approved"
@@ -103,7 +106,7 @@ func (m *Module) decideStoredAuthorization(ctx context.Context, auth Authorizati
 	if err := finalizeCardTx(ctx, tx, auth.AssistantID, "authorization-card:"+auth.ID, state, map[string]any{"decision": decision, "decidedAt": now}); err != nil {
 		return err
 	}
-	if err := decisionFault(4); err != nil {
+	if err := decisionFault(5); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
@@ -133,6 +136,12 @@ func finalizeCardTx(ctx context.Context, tx *sql.Tx, assistantID, messageID, sta
 }
 
 func expireAuthorizationTx(ctx context.Context, tx *sql.Tx, store *Store, auth Authorization, now time.Time, reason string) error {
+	if reason == "" {
+		reason = "pending_expired"
+		if auth.Status == "approved" {
+			reason = "approved_unused_expired"
+		}
+	}
 	result, err := tx.ExecContext(ctx, `UPDATE authorizations SET status='expired',decision='expired',decided_at=? WHERE id=? AND status IN ('pending','approved') AND expires_at_ms<=?`, nowText(now), auth.ID, now.UnixMilli())
 	if err != nil {
 		return err
@@ -229,7 +238,7 @@ func (m *Module) expireDueAuthorizations(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			err = expireAuthorizationTx(ctx, tx, m.store, auth, m.now(), "authorization_expired")
+			err = expireAuthorizationTx(ctx, tx, m.store, auth, m.now(), "")
 			if err == nil {
 				err = tx.Commit()
 			} else {

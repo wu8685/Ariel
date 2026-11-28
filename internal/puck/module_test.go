@@ -26,6 +26,7 @@ type fakeModuleBridge struct {
 	toolResultFailure bool
 	emptyTurn         bool
 	bootstrapCode     string
+	bootstrapReject   bool
 	bootstrapMessage  string
 	turnStartCode     string
 	executionPolicy   *bool
@@ -118,6 +119,9 @@ func (f *fakeModuleBridge) Forward(_ context.Context, origin relay.Origin, devic
 		return relay.PuckResponse{Outcome: "accepted", Data: map[string]any{"turnId": "brain-turn-a"}}
 	}
 	if method == "thread.bootstrap" {
+		if f.bootstrapReject {
+			return relay.PuckResponse{Outcome: "rejected"}
+		}
 		if f.bootstrapCode != "" {
 			return relay.PuckResponse{Outcome: "rejected", Error: &relay.PuckError{Code: f.bootstrapCode, Message: f.bootstrapMessage}}
 		}

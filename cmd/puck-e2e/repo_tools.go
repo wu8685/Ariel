@@ -31,39 +31,25 @@ type repoLedgerEntry struct {
 	Environment map[string]string `json:"environment"`
 }
 
-func prepareRepoTools(iso Isolation) (func(), error) {
+func prepareRepoTools(iso Isolation) (string, error) {
 	binary := filepath.Join(iso.Root, "fakegh")
 	command := exec.Command("go", "build", "-o", binary, "./cmd/puck-e2e/fakegh")
 	command.Dir = moduleRoot()
 	if output, err := command.CombinedOutput(); err != nil {
-		return func() {}, &fixtureError{message: "fake gh build failed", detail: string(output)}
+		return "", &fixtureError{message: "fake gh build failed", detail: string(output)}
 	}
 	for _, name := range []string{"gh", "git"} {
 		if err := os.Symlink(binary, filepath.Join(iso.ToolBinDir, name)); err != nil {
-			return func() {}, err
+			return "", err
 		}
 	}
-	previousPath, hadPath := os.LookupEnv("PATH")
-	previousLedger, hadLedger := os.LookupEnv("PUCK_E2E_REPO_LEDGER")
-	if err := os.Setenv("PATH", iso.ToolBinDir+string(os.PathListSeparator)+previousPath); err != nil {
-		return func() {}, err
+	quote := func(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'" }
+	launcher := filepath.Join(iso.Root, "isolated-codex")
+	body := "#!/bin/sh\nPATH=" + quote(iso.ToolBinDir) + ":\"$PATH\"\nexport PATH\nPUCK_E2E_REPO_LEDGER=" + quote(iso.RepoLedger) + "\nexport PUCK_E2E_REPO_LEDGER\nexec " + quote(iso.CodexBinary) + " \"$@\"\n"
+	if err := os.WriteFile(launcher, []byte(body), 0o700); err != nil {
+		return "", err
 	}
-	if err := os.Setenv("PUCK_E2E_REPO_LEDGER", iso.RepoLedger); err != nil {
-		return func() {}, err
-	}
-	restore := func() {
-		if hadPath {
-			_ = os.Setenv("PATH", previousPath)
-		} else {
-			_ = os.Unsetenv("PATH")
-		}
-		if hadLedger {
-			_ = os.Setenv("PUCK_E2E_REPO_LEDGER", previousLedger)
-		} else {
-			_ = os.Unsetenv("PUCK_E2E_REPO_LEDGER")
-		}
-	}
-	return restore, nil
+	return launcher, nil
 }
 
 type fixtureError struct{ message, detail string }

@@ -56,6 +56,7 @@ type Module struct {
 	authorizationTimer                   WakeTimer
 	authorizationAlarm                   chan uint64
 	authorizationGeneration              uint64
+	authorizationWakeRetries             map[string]uint8
 	pendingMu                            sync.Mutex
 	pending                              map[string]pendingBrainTurn
 	lostBrainTurns                       map[string]time.Time
@@ -802,6 +803,7 @@ func (b toolBackend) Authorize(ctx context.Context, assistantID string, action p
 	if err != nil {
 		return "", err
 	}
+	b.module.rearmAuthorizationExpiry()
 	card, _ := json.Marshal(map[string]any{"authorizationId": auth.ID, "rules": decision.Rules, "actionHash": auth.ActionHash, "action": authorizationActionLabel(action.Tool, arguments.Action), "reason": arguments.Reason, "summary": arguments.Summary, "deviceId": arguments.DeviceID, "cwd": arguments.CWD, "riskTags": arguments.RiskTags, "expiresAt": auth.ExpiresAt, "cardState": "pending", "b7": auth.B7, "actionType": auth.ActionType, "repo": auth.Repo, "pullRequest": auth.PullRequest, "headSha": auth.HeadSHA, "tag": auth.Tag, "target": auth.Target, "rejectOnly": auth.RejectOnly, "notice": B7CardNotice(arguments.Prompt), "commandSnippet": B7CommandSnippet(arguments.Prompt), "mismatch": providedRepoAuthorization != ""})
 	text := arguments.Summary
 	if text == "" {

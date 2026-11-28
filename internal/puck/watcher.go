@@ -663,12 +663,19 @@ func (m *Module) deliverAuthorizationWakeLocked(ctx context.Context, wake BrainW
 		if m.expireBeforeAuthorizationRequeue {
 			m.clockAdvanceAuthorizationForTest(ctx, auth)
 		}
-		result, updateErr := m.store.db.ExecContext(ctx, `UPDATE brain_wakes SET not_before=? WHERE id=?`, nowText(m.now().Add(wakeGroupInterval)), wake.ID)
+		if m.authorizationWakeRetries == nil {
+			m.authorizationWakeRetries = map[string]uint8{}
+		}
+		attempt := m.authorizationWakeRetries[wake.ID]
+		delay := min(2*time.Second<<min(attempt, 4), 30*time.Second)
+		result, updateErr := m.store.db.ExecContext(ctx, `UPDATE brain_wakes SET not_before=? WHERE id=?`, nowText(m.now().Add(delay)), wake.ID)
 		if updateErr == nil {
 			affected, _ := result.RowsAffected()
 			if affected == 0 {
-				m.pumpLocked(ctx, wake.AssistantID)
+				delete(m.authorizationWakeRetries, wake.ID)
+				return false
 			}
+			m.authorizationWakeRetries[wake.ID] = min(attempt+1, 4)
 		}
 		return false
 	}
@@ -683,6 +690,7 @@ func (m *Module) deliverAuthorizationWakeLocked(ctx context.Context, wake BrainW
 		m.clockAdvanceAuthorizationForTest(ctx, auth)
 	}
 	_ = m.store.DeleteBrainWake(ctx, wake.ID)
+	delete(m.authorizationWakeRetries, wake.ID)
 	return true
 }
 
