@@ -276,33 +276,74 @@ CREATE TABLE group_relay_chains (
 
 - 工具集低于 14 的 Brain 没有 `post_group`，不能在群里主动发言，但仍可被 @ 唤醒；唤醒后若尚未轮换，只能靠回合正文（会写入群记录，但不解析 @ 接力）。因此 P1 发布后应尽快让在线主机广告 14 并轮换。
 - 旧 Web 客户端仍调用 `puck.group.message.send`。服务端不再广播，不带 @ 的消息按 `unmentioned_policy` 处理。旧客户端没有 @ 补全也能在正文里手打 @名称。
-- 先备份 Puck SQLite，再启动带迁移的 Relay。旧二进制遇到 `user_version` 14 会拒绝打开。
 
-回滚：停掉新 Relay，用升级前的备份恢复数据库文件，再跑旧二进制。不要让旧二进制打开已经升到 14 的文件。不做就地降级迁移。升级之后写下的群消息、inbox 和链随备份点之后的文件一起回到升级前。
+Schema 14 的回滚必须按下列步骤执行，没有就地 14→13 降级迁移。P1 验收时由 Ariel QA **真实跑一遍**，不能只写在文档里。
+
+1. 启动带迁移的 Relay 之前，先对当前 Puck SQLite 做一份在线备份。备份文件必须仍是 `PRAGMA user_version = 13`（记为 DB13 备份），并记下路径与校验和。
+2. 新 Relay 打开该库后将其升到 14。`Store.open`（`internal/puck/store.go`）在 `version > storeSchemaVersion` 时拒绝打开：旧 Relay 的 `storeSchemaVersion` 是 13，因此**旧二进制只接受 schema 13**，遇到 14 会直接失败，不会自动降级。
+3. 回滚时按这个顺序，不得跳步：
+   1. 停掉已经在跑 schema 14 的 Relay，确认没有进程还握着该库文件。
+   2. **不要**用旧 Relay 打开已经升到 14 的库。这一步必须失败：用 14 的库文件启动旧二进制，应被拒绝，库文件保持 14、不被改写。
+   3. 用升级前的 DB13 备份恢复数据库文件（覆盖或替换到 Relay 使用的路径），并确认恢复后 `PRAGMA user_version = 13`。
+   4. 再启动旧 Relay。只有恢复 DB13 备份之后，旧二进制才能打开库。
+4. 备份点之后写下的群消息、群 inbox、链和规则随 14 的库一起丢掉，回到备份点。这是预期，不是缺陷。
 
 ## 14. 验收标准
 
-先按 TDD 写会失败的测试，再写实现。每一阶段的 PR 至少包括：
+先按 TDD 写会失败的测试，再写实现。下面每条都要能自动断言，不能只靠人工观察。
 
-- `go test ./...`、`go vet ./...`、Web 单测与 production build。
+### 14.1 每一阶段 PR 的门禁
+
+- `go test ./...` 全绿。
+- `go test -race ./...` 全绿。
+- `go vet ./...` 全绿。
+- Web 单测与 production build 全绿。
 - `cmd/puck-e2e`：headless Codex app-server（`-fake` 与真实 Codex 都要能跑）+ 可选 `-ui` 的 headless Playwright Chromium；场景串行；拒绝 Desktop IPC 与图形窗口（现有 `cmd/puck-e2e/main.go` / `run.go` 的约束不变）。新场景放在现有 UI 场景之前。
 
-硬性场景（P1 起，除非注明）：
+### 14.2 puck-e2e 无头打断用例（P1，`-fake` 与真实 Codex 都跑）
 
-| 场景 | 阶段 | 断言 |
-| --- | --- | --- |
-| 群消息不再打断 1:1 | P1 | 大脑正在回 1:1 时向群发一条（带或不带 @），1:1 回合不被 `puck.brain.turn.interrupt`，工具调用不丢；被 @ 的成员在 1:1 结束后才被唤醒 |
-| 1:1 打断群唤醒后回队 | P1 | 群唤醒进行中发 1:1，群回合被打断，该 @ 在 1:1 结束后重新投递，消息不丢 |
-| 不广播 | P1 | 不带 @ 且 `unmentioned_policy=none` 时没有任何大脑被唤醒；`owner` 时只唤醒负责人 |
-| 自己 @ 自己 | P1 | 不产生该成员的 wake |
-| 一条消息 @ 多人 | P1 | 每个被点名的成员恰好唤醒一次 |
-| 群唤醒可用工具 | P1 | 被 @ 后可以 `start_task`，成功后自动 watch，结论经 `brain_wakes` 回到大脑，再 `post_group` |
-| 跨 Bot 链接交接 | P1 | QA 的 `start_task` 用 `referenceThreads` 引用 Lauren 的执行会话，交接包只有链接；QA 对那条线程 `watch_thread` / `send_turn` 仍被拒 |
-| 连续无产出停下 | P2 | 连续两跳 `output=none` 后链停止并 @Walk；Walk 回复后预算清零，从当前跳继续 |
-| 跳数上限 | P2 | 第 6 跳之后再 `post_group` 不再唤醒成员，而是 @Walk |
-| 仓库动作授权 | P2 | 无规则时合并 / 打 tag 弹卡；命中 `repo:squash_merge` + 精确仓库则自动执行；改仓库或撤规则后恢复弹卡。Full Access 也不跳过 |
-| 总开关 | P1 | 全局或该群关闭后，新的 @ 只落库不唤醒 |
-| Claude 执行会话 | P3 | `harness=claude` 的执行会话能跑完并经 watch 唤醒大脑；大脑仍是 Codex |
+- **群 @ 到达时大脑正在跑 1:1 回合**：向该成员的 1:1 发出并确认回合已开始后，再在群里 @ 该成员。1:1 回合不被 `puck.brain.turn.interrupt`，该回合里的工具调用不丢、能正常结束；这条群 @ 进入 `brain_wakes` 排队，不当场投递；1:1 结束后这条唤醒被投递恰好一次。
+- **1:1 用户消息打断正在进行的群唤醒回合**：该 @ 被写回 `brain_wakes` 重新排队，消息不丢；1:1 结束后这条唤醒被投递恰好一次，不因回队而产生第二次投递或两条群回复。
+
+### 14.3 唤醒边界（P1）
+
+- 自己 @ 自己：不给该成员写 `bot_inbox`，也不 enqueue `brain_wakes`。
+- 同一条消息里同一个 Bot 被 @ 两次（例如 `@Lauren ... @Lauren`）：该成员只被唤醒一次。
+- 一条消息没有有效 @，且该群 `unmentioned_policy=none`：任何成员都不被唤醒。`unmentioned_policy=owner` 时只唤醒负责人，且恰好一次。
+- 一条消息 @ 了多名不同成员：每个被点名的成员恰好唤醒一次。
+- 总开关或该群 `relay_enabled=0`：新的 @ 只写入 `group_messages`，不写 inbox、不 enqueue wake。
+
+### 14.4 链预算（P2）
+
+- 跳数到达 6 后，再一次 `post_group` 不得唤醒任何成员；链变为 `stopped`，并在群里 @Walk **恰好一次**（不得连续发两条停下通知）。
+- 连续 2 跳 `output=none` 时同样停下，并在群里 @Walk **恰好一次**。跳数上限与连续无产出两条同时满足时，也只 @Walk 一次。
+- Walk 在该群回复（带或不带 @）之后：链重新 `active`，`hop_count` 与 `idle_hops` 都清零，从当前这一跳继续，而不是从头再跑一遍。
+
+### 14.5 跨 Bot 交接（P1）
+
+- 同一群的 QA 用 `start_task` 的 `referenceThreads` 引用 Lauren 的执行会话：交接包只有链接（`deviceId` / `threadId` / `cwd` / `codex://threads/...`），不含对方会话原文。
+- 对该线程调用 `watch_thread` 或 `send_turn` 仍返回 `UNAUTHORIZED`。
+- **否定用例**：不是该群成员的 Bot，或完全不相干的群外 Bot，读取另一 Bot 的执行线程（`thread.read`、`referenceThreads`、`watch_thread`、`send_turn`）一律返回 `UNAUTHORIZED`，不得因为「同一机主名下」就放行。
+
+### 14.6 Relay 在队列中途重启（P1 起；链字段在 P2 一并覆盖）
+
+- 一条尚未投递的 `group:` `brain_wakes` 留在库里时重启 Relay（进程退出再拉起，打开同一份 Puck SQLite）。重启后该行仍在，字段不变；大脑空闲后被投递恰好一次，不丢也不因重启多投一次。
+- P2：重启前后 `group_relay_chains` 的 `chain_key`、`hop_count`、`idle_hops`、`status`、`last_message_id` 与停机前一致；已 `stopped` 的链重启后不会自行恢复为 `active`。
+
+### 14.7 Schema 14 回滚（P1，QA 必须按 §13 真实演练）
+
+- 旧 Relay（`storeSchemaVersion=13`）只接受 schema 13：用已经升到 14 的库文件启动旧二进制必须被拒绝，库不被改写。
+- 回滚必须先恢复升级前的 DB13 备份，确认 `user_version=13`，再启动旧 Relay；跳过恢复、直接用 14 的库开旧 Relay 不能成功。
+- 恢复 DB13 并启动旧 Relay 之后，库可读写，群消息发送不因这次回滚而崩溃。
+
+### 14.8 其它行为
+
+- 被 @ 后可以 `start_task`，成功后自动 watch，结论经 `brain_wakes` 回到大脑，再 `post_group`（P1）。
+- P3：`harness=claude` 的执行会话能跑完并经 watch 唤醒大脑；大脑仍是 Codex。
+
+### 14.9 P2 单独标准：仓库动作不得默认放行
+
+没有命中的 0138 仓库动作规则时，`squash merge`（`repo:squash_merge`）和 `create tag`（`repo:create_tag`）**必须始终弹出授权卡**，任何情况下都不得默认放行。这包括 Bot 的 `permissionMode` 为 Full Access。命中精确仓库的规则后可以自动执行；改仓库、撤规则或规则动作不一致时，恢复弹卡。
 
 ## 15. 未决问题
 
