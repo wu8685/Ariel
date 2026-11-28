@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -323,6 +324,9 @@ func Test0152P2ReleaseWhitelist(t *testing.T) {
 			}
 			if result.Code != expectedCode || result.AuthorizationID != a.ID {
 				t.Fatalf("result code=%+v", result)
+			}
+			if !test.release && (!strings.Contains(result.Message, "GitHub") || !strings.Contains(result.Message, "核实")) {
+				t.Fatal("unknown execution outcome lacks the verification instruction")
 			}
 			if test.code != "" {
 				encoded, _ := json.Marshal(result.Data)

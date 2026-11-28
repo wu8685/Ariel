@@ -306,8 +306,9 @@ func (r *runner) scenarioP2LaurenFlow() ScenarioResult {
 	checks = append(checks, Check{Name: "merge-rule-auto-record", Pass: r.groupScalar(`SELECT COUNT(*) FROM conversation_messages WHERE assistant_id=? AND kind='notice'`, qa) >= 1 && r.p2LedgerCount("repo:squash_merge", "sandbox/lauren", "28") == 1})
 	secondTagID := ""
 	if err := r.p2Send(qa, groupID, chain, p2Action{Stage: "tag_card", Repo: "sandbox/lauren", Tag: "v0.4.0", Target: p2FixtureSHA}); err != nil || !r.p2Await(func() bool {
-		secondTagID, _ = r.p2LatestAuth(qa)
-		return r.p2WaitAuth(qa, "pending", 1) && secondTagID != tagID
+		var status string
+		secondTagID, status = r.p2LatestAuth(qa)
+		return status == "pending" && secondTagID != tagID
 	}) {
 		return passResult(id, name, append(checks, Check{Name: "second-tag-still-card"}))
 	}

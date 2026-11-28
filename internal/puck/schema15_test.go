@@ -12,13 +12,18 @@ import (
 
 func createSchema14Fixture(t *testing.T, path string) {
 	t.Helper()
+	createLegacySchemaFixture(t, path, 14)
+}
+
+func createLegacySchemaFixture(t *testing.T, path string, version int) {
+	t.Helper()
 	db, err := sql.Open("sqlite", "file:"+path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
 	store := &Store{db: db}
-	migrateToVersionForTest = 14
+	migrateToVersionForTest = version
 	defer func() { migrateToVersionForTest = 0 }()
 	if err := store.migrate(context.Background()); err != nil {
 		t.Fatal(err)
@@ -28,7 +33,23 @@ func createSchema14Fixture(t *testing.T, path string) {
 func schemaSnapshot(t *testing.T, db *sql.DB) string {
 	t.Helper()
 	var builder strings.Builder
-	for _, table := range []string{"authorizations", "authorization_rules"} {
+	tables, err := db.Query(`SELECT name FROM sqlite_master WHERE type='table' ORDER BY name`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tableNames []string
+	for tables.Next() {
+		var table string
+		if err := tables.Scan(&table); err != nil {
+			t.Fatal(err)
+		}
+		tableNames = append(tableNames, table)
+	}
+	if err := tables.Err(); err != nil {
+		t.Fatal(err)
+	}
+	tables.Close()
+	for _, table := range tableNames {
 		rows, err := db.Query(`SELECT type,name,tbl_name,sql FROM sqlite_master WHERE tbl_name=? ORDER BY type,name`, table)
 		if err != nil {
 			t.Fatal(err)
@@ -66,7 +87,7 @@ func schemaSnapshot(t *testing.T, db *sql.DB) string {
 }
 
 func TestMigrate14To15PreservesRulesAndEnforcesCheck(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "migrated.db")
+	path := filepath.Join(t.TempDir(), "puck.db")
 	createSchema14Fixture(t, path)
 	db, err := sql.Open("sqlite", "file:"+path)
 	if err != nil {
@@ -76,9 +97,6 @@ func TestMigrate14To15PreservesRulesAndEnforcesCheck(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`INSERT INTO authorization_rules VALUES('rule-a','assistant-a','request_authorization:deploy','exec-a','/work','2026-01-01T00:00:00Z')`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`PRAGMA user_version=14`); err != nil {
 		t.Fatal(err)
 	}
 	for index := 0; index < 107; index++ {
@@ -122,9 +140,16 @@ func TestMigrate14To15PreservesRulesAndEnforcesCheck(t *testing.T) {
 	if err := store.db.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil || integrity != "ok" {
 		t.Fatalf("integrity=%s err=%v", integrity, err)
 	}
-	var foreignIntegrity string
-	if err := store.db.QueryRow(`PRAGMA foreign_key_check`).Scan(&foreignIntegrity); err == nil {
-		t.Fatal("migrated legacy rule points at the temporary v15 table")
+	rows, err := store.db.Query(`PRAGMA foreign_key_check`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if rows.Next() {
+		t.Fatal("migration left a foreign key violation")
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -138,16 +163,20 @@ func TestSchemaFreshEqualsMigrated15(t *testing.T) {
 	for _, from := range []int{13, 14} {
 		t.Run(fmt.Sprintf("from_%d", from), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "old.db")
-			createSchema14Fixture(t, path)
+			createLegacySchemaFixture(t, path, from)
 			if from == 13 {
 				db, err := sql.Open("sqlite", "file:"+path)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := db.Exec(`PRAGMA user_version=13`); err != nil {
+				var groupRelayTables int
+				if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name='group_relay_chains'`).Scan(&groupRelayTables); err != nil {
 					t.Fatal(err)
 				}
 				db.Close()
+				if groupRelayTables != 0 {
+					t.Fatal("schema 13 fixture already contains schema 14 tables")
+				}
 			}
 			migrated, err := OpenStore(path)
 			if err != nil {

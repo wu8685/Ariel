@@ -26,6 +26,9 @@ func (m *Module) decideStoredAuthorization(ctx context.Context, auth Authorizati
 	if json.Unmarshal([]byte(auth.ActionJSON), &action) != nil {
 		return errors.New("invalid frozen authorization")
 	}
+	if HashAction(action) != auth.ActionHash {
+		return ErrActionChanged
+	}
 	if decision != "reject" && auth.RejectOnly {
 		return ErrAuthorizationScopeInvalid
 	}

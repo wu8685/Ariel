@@ -48,7 +48,7 @@ func Test0152P2ExecutionGuardRequiresRepoAuthorization(t *testing.T) {
 			if err := fixture.module.store.UpsertTask(context.Background(), Task{ID: taskID, AssistantID: fixture.id, DeviceID: "exec-a", CWD: "/work", NativeThreadID: "thread-old", Goal: "g", Status: "review"}); err != nil {
 				t.Fatal(err)
 			}
-			arguments := map[string]any{"deviceId": "exec-a", "cwd": "/work/retarget", "goal": "g", "prompt": "gh pr merge 27 -R owner/repo --squash --match-head-commit " + fixtureSHA}
+			arguments := map[string]any{"clientTaskId": taskID, "deviceId": "exec-a", "cwd": "/work/retarget", "goal": "g", "prompt": "gh pr merge 27 -R owner/repo --squash --match-head-commit " + fixtureSHA}
 			if provided {
 				arguments["repoAuthorization"] = auth.ID
 			}
@@ -58,8 +58,13 @@ func Test0152P2ExecutionGuardRequiresRepoAuthorization(t *testing.T) {
 					t.Fatal("retarget did not claim and forward once")
 				}
 				repeated := fixture.execute(t, "start_task", mustJSON(arguments))
-				if !repeated.Success || len(fixture.bridge.callsTo("thread.bootstrap")) != 1 {
-					t.Fatal("existing task path executed the same request twice")
+				if repeated.Code != "AUTHORIZATION_USED" || repeated.AuthorizationID != auth.ID || len(fixture.bridge.callsTo("thread.bootstrap")) != 1 {
+					t.Fatal("used authorization was accepted on the existing task path")
+				}
+				delete(arguments, "repoAuthorization")
+				existing := fixture.execute(t, "start_task", mustJSON(arguments))
+				if !existing.Success || len(fixture.bridge.callsTo("thread.bootstrap")) != 1 {
+					t.Fatal("existing task path did not return the task without forwarding")
 				}
 			} else if result.Code != "AUTHORIZATION_REQUIRED" || len(fixture.bridge.callsTo("thread.bootstrap")) != 0 {
 				t.Fatal("retarget bypassed B7")
@@ -355,6 +360,7 @@ func Test0152P2AuthorizationWakeOnStoppedChain(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := budgetScalar(t, module, `SELECT COUNT(*) FROM group_relay_chains`)
+	beforeMessages := budgetScalar(t, module, `SELECT COUNT(*) FROM group_messages`)
 	assistant, _ := module.store.Assistant(ctx, assistantID)
 	module.setPending(assistant, "authorization-turn", "group-message", "authorization-response", module.now(), false, group.ID)
 	module.pendingMu.Lock()
@@ -363,12 +369,15 @@ func Test0152P2AuthorizationWakeOnStoppedChain(t *testing.T) {
 	pending.wake = BrainWake{TaskKey: "authorization:auth:approve_once"}
 	module.pending[assistantID] = pending
 	module.pendingMu.Unlock()
-	result := module.tools.Execute(ctx, pucktools.Call{AssistantID: assistantID, Tool: "post_group", Arguments: json.RawMessage(`{"groupId":"group-fixture","text":"fixture","output":"verdict"}`)})
+	result := module.tools.Execute(ctx, pucktools.Call{AssistantID: assistantID, Tool: "post_group", Arguments: mustJSON(map[string]any{"groupId": group.ID, "text": "@" + group.Members[1].AssistantID + " fixture", "output": "verdict"})})
 	if !result.Success {
 		t.Fatal(result.Code)
 	}
 	if after := budgetScalar(t, module, `SELECT COUNT(*) FROM group_relay_chains`); after != before {
 		t.Fatalf("chains=%d want=%d", after, before)
+	}
+	if after := budgetScalar(t, module, `SELECT COUNT(*) FROM group_messages`); after != beforeMessages+1 {
+		t.Fatal("stopped chain did not retain the posted message")
 	}
 	var hops, idle, wakes int
 	if err := module.store.db.QueryRow(`SELECT hop_count,idle_hops FROM group_relay_chains WHERE id='chain'`).Scan(&hops, &idle); err != nil || hops != 2 || idle != 1 {
@@ -405,15 +414,33 @@ func Test0152P2AuthorizationWakeOnStoppedChain(t *testing.T) {
 
 func Test0152P2AuthorizationWakeDoesNotJoinUnrelatedChain(t *testing.T) {
 	module, _, group := groupFixture(t)
-	assistant, _ := module.store.Assistant(context.Background(), group.Members[0].AssistantID)
-	module.setPending(assistant, "authorization-turn", "source-message", "authorization-response", module.now(), false, group.ID)
-	module.pendingMu.Lock()
-	pending := module.pending[assistant.ID]
-	pending.chainKey = "group:frozen"
-	module.pending[assistant.ID] = pending
-	module.pendingMu.Unlock()
-	result := module.tools.Execute(context.Background(), pucktools.Call{AssistantID: assistant.ID, Tool: "post_group", Arguments: json.RawMessage(`{"groupId":"group-fixture","text":"fixture","output":"verdict"}`)})
+	ctx := context.Background()
+	assistant, _ := module.store.Assistant(ctx, group.Members[0].AssistantID)
+	module.clearPending(assistant.ID)
+	for _, chain := range []struct{ key, status string }{{"group:frozen", "stopped"}, {"group:unrelated", "active"}} {
+		if _, err := module.store.db.Exec(`INSERT INTO group_relay_chains(id,group_id,chain_key,hop_count,idle_hops,hop_cap,status,created_at,updated_at) VALUES(?,?,?,2,1,6,?,?,?)`, chain.key, group.ID, chain.key, chain.status, nowText(module.now()), nowText(module.now())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	auth := Authorization{ID: "auth-frozen-chain", AssistantID: assistant.ID, ActionJSON: `{"tool":"request_authorization"}`, ActionHash: "hash", RulesHit: "[]", Status: "rejected", Kind: "decision", IssuedBy: "card", Decision: "reject", GroupID: group.ID, ChainKey: "group:frozen", GroupMessageID: "source-message", ExpiresAt: module.now().Add(time.Hour)}
+	if err := module.store.InsertAuthorization(ctx, auth); err != nil {
+		t.Fatal(err)
+	}
+	key := "authorization:" + auth.ID + ":reject"
+	if err := module.store.UpsertBrainWake(ctx, BrainWake{ID: "wake-frozen-chain", AssistantID: assistant.ID, TaskKey: key, DedupeKey: key, Status: "reject", NotBefore: module.now(), CreatedAt: module.now()}); err != nil {
+		t.Fatal(err)
+	}
+	module.setBrainReadyForTest(true)
+	module.pumpAssistant(ctx, assistant.ID)
+	result := module.tools.Execute(ctx, pucktools.Call{AssistantID: assistant.ID, Tool: "post_group", Arguments: json.RawMessage(`{"groupId":"group-fixture","text":"fixture","output":"verdict"}`)})
 	if !result.Success || result.Data["chainKey"] != "group:frozen" {
 		t.Fatalf("post joined unrelated chain: %+v", result)
+	}
+	var hops, idle int
+	if err := module.store.db.QueryRow(`SELECT hop_count,idle_hops FROM group_relay_chains WHERE chain_key='group:unrelated'`).Scan(&hops, &idle); err != nil || hops != 2 || idle != 1 {
+		t.Fatal("authorization wake changed the unrelated chain budget")
+	}
+	if count := budgetScalar(t, module, `SELECT COUNT(*) FROM group_relay_chains`); count != 2 {
+		t.Fatal("authorization wake created another chain")
 	}
 }

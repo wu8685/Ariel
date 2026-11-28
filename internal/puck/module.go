@@ -146,11 +146,11 @@ func (m *Module) Close() error {
 	if m.wakeTimer != nil {
 		m.wakeTimer.Stop()
 	}
+	m.authorizationMu.Lock()
 	if m.authorizationTimer != nil {
-		m.authorizationMu.Lock()
 		m.authorizationTimer.Stop()
-		m.authorizationMu.Unlock()
 	}
+	m.authorizationMu.Unlock()
 	m.wakeMu.Unlock()
 	m.stopWatches()
 	m.pendingMu.Lock()

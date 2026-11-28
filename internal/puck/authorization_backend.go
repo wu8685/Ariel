@@ -109,19 +109,6 @@ func (b toolBackend) AuthorizationResult(ctx context.Context, assistantID, autho
 	return repoAuthorizationToolResult(auth), nil
 }
 
-func (b toolBackend) ClaimAuthorization(ctx context.Context, assistantID, authorizationID string, claim pucktools.AuthorizationClaim) (string, error) {
-	auth, err := b.module.store.Authorization(ctx, assistantID, authorizationID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", ErrAuthorizationMismatch
-	}
-	if err != nil {
-		return "", err
-	}
-	token := randomID("claim")
-	err = b.module.store.ClaimAuthorization(ctx, assistantID, authorizationID, RepoObject{ActionType: auth.ActionType, Repo: auth.Repo, PullRequest: auth.PullRequest, Tag: auth.Tag, HeadSHA: auth.HeadSHA, Target: auth.Target}, token, "execution")
-	return token, err
-}
-
 func (b toolBackend) ClaimExecutionAuthorization(ctx context.Context, assistantID, authorizationID, prompt string) (string, string, error) {
 	scan := ScanB7Prompt(prompt)
 	if !scan.Detected {

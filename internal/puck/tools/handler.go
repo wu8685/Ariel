@@ -97,12 +97,6 @@ type Backend interface {
 	HandoffContext(context.Context, HandoffQuery) (Handoff, error)
 }
 
-type AuthorizationClaim struct {
-	ActionType, Repo, Tag, HeadSHA, Target string
-	PullRequest                            int
-	Satisfiable                            bool
-}
-
 type AuthorizationGuardBackend interface {
 	ReleaseAuthorization(context.Context, string, string, string) error
 	AuthorizationToolsetVersion(context.Context, string) int
@@ -295,15 +289,17 @@ func (h *Handler) startTask(ctx context.Context, call Call, authorized bool) Too
 	}
 	input, details := toolcontract.DecodeStartTaskByToolsetVersion(version, arguments)
 	if len(details) != 0 {
-		return codedInvalidArguments("start_task", call.Arguments, details)
+		return invalidArguments("invalid start_task arguments", details)
 	}
 	if call.SourceMessageID != "" {
 		input.ClientTaskID = stableTaskID(call.AssistantID, sourceKey)
 	} else if input.ClientTaskID == "" {
 		input.ClientTaskID = toolcontract.FillUUID("")
 	}
-	if result, blocked := h.terminalExecutionAuthorization(ctx, call.AssistantID, input.RepoAuthorization); blocked {
-		return result
+	if !authorized {
+		if result, blocked := h.terminalExecutionAuthorization(ctx, call.AssistantID, input.RepoAuthorization); blocked {
+			return result
+		}
 	}
 	if call.SourceMessageID != "" {
 		if existing, err := h.backend.TaskBySourceMessage(ctx, call.AssistantID, call.SourceMessageID); err == nil {
@@ -454,9 +450,13 @@ func (h *Handler) forwardExecution(ctx context.Context, call Call, authorized bo
 		}
 	}
 	result := h.orchestrator.Forward(ctx, h.requestOrigin(ctx, call, authorized), deviceID, method, params)
-	if claimToken != "" && result.Outcome != "accepted" && ReleaseAllowed(result.Code) {
-		if backend, ok := h.backend.(AuthorizationGuardBackend); ok {
-			_ = backend.ReleaseAuthorization(ctx, call.AssistantID, claimID, claimToken)
+	if claimToken != "" && result.Outcome != "accepted" {
+		released := false
+		if backend, ok := h.backend.(AuthorizationGuardBackend); ok && ReleaseAllowed(result.Code) {
+			released = backend.ReleaseAuthorization(ctx, call.AssistantID, claimID, claimToken) == nil
+		}
+		if !released {
+			result.Message = strings.TrimSpace(result.Message + " 请先在 GitHub 核实操作状态，再决定是否重新申请授权。")
 		}
 	}
 	return result
@@ -782,11 +782,13 @@ func (h *Handler) sendTurn(ctx context.Context, call Call, authorized bool) Tool
 	}
 	input, details := toolcontract.DecodeSendTurnByToolsetVersion(version, call.Arguments)
 	if len(details) != 0 {
-		return codedInvalidArguments("send_turn", call.Arguments, details)
+		return invalidArguments("invalid send_turn arguments", details)
 	}
 	input.ClientMessageID = toolcontract.FillUUID(input.ClientMessageID)
-	if result, blocked := h.terminalExecutionAuthorization(ctx, call.AssistantID, input.RepoAuthorization); blocked {
-		return result
+	if !authorized {
+		if result, blocked := h.terminalExecutionAuthorization(ctx, call.AssistantID, input.RepoAuthorization); blocked {
+			return result
+		}
 	}
 	deviceID, threadID := input.DeviceID, input.ThreadID
 	if deviceID != "" && threadID != "" {
