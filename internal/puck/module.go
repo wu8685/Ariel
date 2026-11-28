@@ -2014,7 +2014,7 @@ func (m *Module) decideAuthorization(ctx context.Context, raw json.RawMessage) r
 		return moduleError(code, err.Error())
 	}
 	if auth.Kind == "decision" {
-		m.pumpAssistant(ctx, input.AssistantID)
+		m.pumpAssistant(m.rootCtx, input.AssistantID)
 		state := input.Decision
 		if input.Decision != "reject" {
 			state = "approved"
