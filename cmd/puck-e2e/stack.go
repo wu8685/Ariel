@@ -37,7 +37,11 @@ type stack struct {
 	agentCancel  context.CancelFunc
 	agentDone    chan error
 	brainTurnsMu sync.Mutex
-	brainTurns   []string
+	brainTurns   []brainTurnObservation
+}
+
+type brainTurnObservation struct {
+	assistantID, clientMessageID string
 }
 
 func newStack(iso Isolation) (*stack, error) {
@@ -126,11 +130,7 @@ func (s *stack) startAgent(ctx context.Context) error {
 			URL: "ws://" + s.listen + "/ws", Token: s.token, DeviceID: s.deviceID, DeviceName: "Puck E2E",
 			Binary: s.iso.CodexBinary, CWD: s.iso.AgentStateDir,
 			PuckBrain: true, PuckRoot: s.iso.BrainRoot, Headless: true,
-			BrainTurnStarted: func(clientMessageID string) {
-				s.brainTurnsMu.Lock()
-				s.brainTurns = append(s.brainTurns, clientMessageID)
-				s.brainTurnsMu.Unlock()
-			},
+			BrainTurnObserved: s.recordBrainTurn,
 		})
 	}()
 	s.agentCancel, s.agentDone = cancel, done
@@ -140,8 +140,33 @@ func (s *stack) startAgent(ctx context.Context) error {
 func (s *stack) drainBrainTurns() []string {
 	s.brainTurnsMu.Lock()
 	defer s.brainTurnsMu.Unlock()
-	ids := s.brainTurns
+	ids := make([]string, 0, len(s.brainTurns))
+	for _, observation := range s.brainTurns {
+		ids = append(ids, observation.clientMessageID)
+	}
 	s.brainTurns = nil
+	return ids
+}
+
+func (s *stack) recordBrainTurn(assistantID, clientMessageID string) {
+	s.brainTurnsMu.Lock()
+	defer s.brainTurnsMu.Unlock()
+	s.brainTurns = append(s.brainTurns, brainTurnObservation{assistantID, clientMessageID})
+}
+
+func (s *stack) drainBrainTurnsFor(assistantID string) []string {
+	s.brainTurnsMu.Lock()
+	defer s.brainTurnsMu.Unlock()
+	var ids []string
+	var remaining []brainTurnObservation
+	for _, observation := range s.brainTurns {
+		if observation.assistantID == assistantID {
+			ids = append(ids, observation.clientMessageID)
+		} else {
+			remaining = append(remaining, observation)
+		}
+	}
+	s.brainTurns = remaining
 	return ids
 }
 

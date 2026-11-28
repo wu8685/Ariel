@@ -461,12 +461,14 @@ func (r *runner) scenarioP2WakeRestart() ScenarioResult {
 	})
 	time.Sleep(500 * time.Millisecond)
 	brainDeliveries := 0
-	for _, clientMessageID := range r.stack.drainBrainTurns() {
+	for _, clientMessageID := range r.stack.drainBrainTurnsFor(bot) {
 		if clientMessageID != "" {
 			brainDeliveries++
 		}
 	}
-	return passResult(id, name, []Check{{Name: "wake-retained-across-process-exit", Pass: retained}, {Name: "restart-wake-exactly-once", Pass: delivered && brainDeliveries == 1 && r.p2ActionExists(bot, "p2-restart-auth", "rejected")}})
+	unrelated := len(r.stack.drainBrainTurns())
+	rejected := r.p2ActionExists(bot, "p2-restart-auth", "rejected")
+	return passResult(id, name, []Check{{Name: "wake-retained-across-process-exit", Pass: retained}, {Name: "restart-wake-exactly-once", Pass: delivered && brainDeliveries == 1 && rejected, Detail: fmt.Sprintf("delivered=%t accepted_turns=%d unrelated_turns=%d rejected_status=%t", delivered, brainDeliveries, unrelated, rejected)}})
 }
 
 func rowsForP2Restart(path string) string {
