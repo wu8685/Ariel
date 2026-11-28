@@ -1,6 +1,6 @@
 # 0152：Puck 群聊多 Bot 接力
 
-- 状态：Approved（2026-11-28 10:58 Walk 在「Ariel 多 bot 协作」群批准，按 §12 从 P1 开始实现；P2／P3 开工前另行确认。）
+- 状态：Approved（2026-11-28 10:58 Walk 在「Ariel 多 bot 协作」群批准，按 §12 从 P1 开始实现；P2／P3 开工前另行确认。2026-11-28 13:30 Walk 选方案 A：§8 链预算并入 P1，schema 14 含 `group_relay_chains`。）
 - 日期：2026-11-28
 - 基线：`main@1a8612adaedffa05317fccfcf20c48608648251d`（`storeSchemaVersion` 13，`toolcontract.Version` 13）
 - 关联：[0146 经典会话就绪与 Puck 小组](0146-classic-session-readiness-and-puck-group.md) §3、[0138 持久授权规则](0138-puck-persistent-authorization-rules.md)、[0130 Puck 个人助理](0130-puck-personal-assistant.md)、[0151 主 Bot 的记忆](0151-puck-bot-memory.md)、`internal/puck`、`internal/relay/puck_bridge.go`、`cmd/puck-e2e`。
@@ -280,8 +280,8 @@ CREATE TABLE group_relay_chains (
 
 ## 12. 分期（每个阶段一个 PR）
 
-1. **P1**：只用 Codex。改掉 `groupMessage` 的广播与打断；inbox 来源列；`post_group`；`group:` 唤醒与群历史注入；不带 @ 的默认行为；禁止自己 @ 自己；同一消息多次 @ 去重；1:1 打断群唤醒后回队；群唤醒间隔；总开关；§10 的投递改造。
-2. **P2**：链表、跳数上限、连续无产出、Walk 回复后续跑；0138 仓库动作规则。用 lauren 风格的流程做真实验收。
+1. **P1**：只用 Codex。改掉 `groupMessage` 的广播与打断；inbox 来源列；`post_group`；`group:` 唤醒与群历史注入；不带 @ 的默认行为；禁止自己 @ 自己；同一消息多次 @ 去重；1:1 打断群唤醒后回队；群唤醒间隔；总开关；§10 的投递改造。**§8 链预算也在 P1**（2026-11-28 Walk 选方案 A）：`group_relay_chains` 链表随 schema 14 建立，按 issue／PR 分链计跳，6 跳上限，连续 2 跳无产出停止，停下时只 @Walk 一次，Walk 回复后清零续跑，多条 stopped 链须点名，全局与单群开关。验收按 §14.4 与 §14.6 的链字段条目。
+2. **P2**：0138 仓库动作规则（§9、§14.9）。用 lauren 风格的流程做真实验收。
 3. **P3**：`start_task` 增加 `harness=codex|claude`，接上 Claude Code 执行会话。
 
 上线生产仍按 Ariel 现有的部署和回滚流程，由 Walk 点头再切。
@@ -329,7 +329,7 @@ Schema 14 的回滚必须按下列步骤执行，没有就地 14→13 降级迁�
 - 一条消息 @ 了多名不同成员：每个被点名的成员恰好唤醒一次。
 - 总开关或该群 `relay_enabled=0`：新的 @ 只写入 `group_messages`，不写 inbox、不 enqueue wake。
 
-### 14.4 链预算（P2）
+### 14.4 链预算（P1）
 
 - 跳数到达 6 后，再一次 `post_group` 不得唤醒任何成员；链变为 `stopped`，并在群里 @Walk **恰好一次**（不得连续发两条停下通知）。
 - 连续 2 跳 `output=none` 时同样停下，并在群里 @Walk **恰好一次**。跳数上限与连续无产出两条同时满足时，也只 @Walk 一次。
@@ -343,13 +343,13 @@ Schema 14 的回滚必须按下列步骤执行，没有就地 14→13 降级迁�
 - 对该线程调用 `watch_thread` 或 `send_turn` 仍返回 `UNAUTHORIZED`。
 - **否定用例**：不是该群成员的 Bot，或完全不相干的群外 Bot，读取另一 Bot 的执行线程（`thread.read`、`referenceThreads`、`watch_thread`、`send_turn`）一律返回 `UNAUTHORIZED`，不得因为「同一机主名下」就放行。
 
-### 14.6 Relay 在队列中途重启（P1 起；链字段在 P2 一并覆盖）
+### 14.6 Relay 在队列中途重启（P1，含链字段）
 
 - 一条尚未投递的 `group:` `brain_wakes` 留在库里时重启 Relay（进程退出再拉起，打开同一份 Puck SQLite）。重启后该行仍在，字段不变；大脑空闲后被投递恰好一次，不丢也不因重启多投一次。
 - **用 fake clock**：同一助理在一分钟窗口内第 21 条及之后的群唤醒必须推迟（`NotBefore` 落到窗口之后），队列里还在，不得被删除或静默丢弃；时间推进到 `NotBefore` 后再投递恰好一次。
 - Relay 重启时若库里有未来的 `NotBefore`：定时器必须按这些值重新设置（re-arm）。把时钟拨到该时刻后，唤醒被投递恰好一次，不必再等下一轮偶然的泵。
 - 目标成员的 Agent 离线时向群里 @ 该成员：唤醒入库；Agent 重新上线后经 `reconcileDevice`（或等价路径）投递恰好一次，不得在离线期间丢弃，也不得在重连后投两次。
-- P2：重启前后 `group_relay_chains` 的 `chain_key`、`hop_count`、`idle_hops`、`status`、`last_message_id` 与停机前一致；已 `stopped` 的链重启后不会自行恢复为 `active`。
+- 重启前后 `group_relay_chains` 的 `chain_key`、`hop_count`、`idle_hops`、`status`、`last_message_id` 与停机前一致；已 `stopped` 的链重启后不会自行恢复为 `active`。
 
 ### 14.7 Schema 14 回滚（P1，QA 必须按 §13 真实演练）
 
@@ -371,6 +371,6 @@ Schema 14 的回滚必须按下列步骤执行，没有就地 14→13 降级迁�
 ## 15. 未决问题
 
 1. 仓库动作规则要不要额外绑定设备，防止同一 Bot 在另一台机器上对同名克隆仓库执行。默认不绑定，如需收紧可在批准前改成「仓库 + 设备」。
-2. ~~`output` 是否要用 watch 摘要交叉校验。~~ **已接受**：继续采信 Bot 在 `post_group` 里自报的 `output`，P2 不做交叉校验。误报由 §14.4 的夹具约束——两个 Bot 每一跳都虚报有产出时，链仍在第 6 跳停下并只 @Walk 一次。
+2. ~~`output` 是否要用 watch 摘要交叉校验。~~ **已接受**：继续采信 Bot 在 `post_group` 里自报的 `output`，P1／P2 都不做交叉校验。误报由 §14.4 的夹具约束——两个 Bot 每一跳都虚报有产出时，链仍在第 6 跳停下并只 @Walk 一次。
 3. P3 的 Claude Code 适配用 CLI 还是 SDK，开工前用探针确认。
 4. 群唤醒注入 40 条是否够用。不够只改这个数字，不在代码里另设隐藏上限。
