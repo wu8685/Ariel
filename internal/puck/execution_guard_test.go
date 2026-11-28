@@ -297,6 +297,7 @@ func Test0152P2AuthorizationWakeOnStoppedChain(t *testing.T) {
 	if err := module.store.db.QueryRow(`SELECT COUNT(*) FROM brain_wakes WHERE task_key LIKE 'group:%'`).Scan(&wakes); err != nil || wakes != 0 {
 		t.Fatalf("mention wakes=%d err=%v", wakes, err)
 	}
+	module.clearPending(assistantID)
 	auth := Authorization{ID: "auth-stopped-delivery", AssistantID: assistantID, ActionJSON: `{"tool":"request_authorization"}`, ActionHash: "hash", RulesHit: "[]", Status: "approved", Kind: "decision", IssuedBy: "card", Decision: "approve_once", ActionType: "repo:squash_merge", Repo: "owner/repo", PullRequest: 27, HeadSHA: fixtureSHA, GroupID: group.ID, ChainKey: "group:source", GroupMessageID: "group-message", ExpiresAt: module.now().Add(time.Hour), ExpiresAtMS: module.now().Add(time.Hour).UnixMilli()}
 	if err := module.store.InsertAuthorization(ctx, auth); err != nil {
 		t.Fatal(err)

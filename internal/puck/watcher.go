@@ -53,12 +53,13 @@ func (m *Module) runTaskWatches(ctx context.Context) {
 			m.wakeMu.Unlock()
 		case generation := <-m.authorizationAlarm:
 			m.wakeMu.Lock()
-			if generation == m.authorizationGeneration {
+			current := generation == m.authorizationGeneration
+			if current {
 				_ = m.expireDueAuthorizations(ctx)
 				m.rearmAuthorizationExpiryLocked()
 			}
 			m.wakeMu.Unlock()
-			if generation == m.authorizationGeneration {
+			if current {
 				m.pumpAll(ctx)
 			}
 		case status, ok := <-device:
