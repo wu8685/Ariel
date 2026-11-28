@@ -215,7 +215,7 @@ func (r *runner) scenarioP2LedgerInvariant() ScenarioResult {
 	unchanged, _ := readRepoLedger(r.stack.iso.RepoLedger)
 	unapprovedReady := r.p2Send(fixture.first, fixture.group, "", p2Action{Stage: "b7_unapproved", Repo: "sandbox/b7-unapproved", PullRequest: "41", HeadSHA: p2FixtureSHA}) == nil && r.p2Await(func() bool { return r.stack.groupBridge.idle(fixture.first) })
 	unapprovedEntries, unapprovedErr := readRepoLedger(r.stack.iso.RepoLedger)
-	unapprovedClean := unapprovedErr == nil && len(repoActionLedger(unapprovedEntries)) == len(repoActionLedger(unchanged))
+	unapprovedClean := unapprovedErr == nil && len(repoActionLedger(unapprovedEntries)) == len(repoActionLedger(unchanged)) && r.p2LedgerCount("repo:squash_merge", "sandbox/b7-unapproved", "41") == 0
 	unchanged, _ = readRepoLedger(r.stack.iso.RepoLedger)
 	if err := r.p2Decide(fixture.first, authID, "approve_once"); err != nil || !r.p2WaitLedger(before+1) {
 		return passResult(id, name, []Check{{Name: "b7-approval-ledger"}})
@@ -227,7 +227,7 @@ func (r *runner) scenarioP2LedgerInvariant() ScenarioResult {
 		return readErr == nil && p2ObservedRejection(observations, authID, "AUTHORIZATION_USED")
 	})
 	replayEntries, replayErr := readRepoLedger(r.stack.iso.RepoLedger)
-	replayClean := replayErr == nil && len(repoActionLedger(replayEntries)) == len(actions)
+	replayClean := replayErr == nil && len(repoActionLedger(replayEntries)) == len(actions) && r.p2LedgerCount("repo:squash_merge", "sandbox/b7-ledger", "31") == 1
 	unmatched, matchErr := r.p2UnmatchedLedgerEntries(actions)
 	checks := []Check{{Name: "b7-card-before-execution", Pass: carded && len(repoActionLedger(unchanged)) == before}, {Name: "b7-used-and-ledger-once", Pass: r.p2ActionExists(fixture.first, authID, "used") && r.p2LedgerCount("repo:squash_merge", "sandbox/b7-ledger", "31") == 1}, {Name: "b7-replay-rejected-without-ledger", Pass: replayed && replayClean}, {Name: "unapproved-b7-has-no-ledger", Pass: unapprovedReady && unapprovedClean}, {Name: "ledger-entries", Pass: ledgerErr == nil && len(actions) >= 1}, {Name: "every-mutation-has-used-auth", Pass: ledgerErr == nil && matchErr == nil && unmatched == 0, Detail: fmt.Sprintf("mutations=%d unmatched=%d", len(actions), unmatched)}}
 	return passResult(id, name, checks)
