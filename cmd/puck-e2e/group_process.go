@@ -332,18 +332,29 @@ func (r *runner) scenario0152Restart() ScenarioResult {
 	if err != nil {
 		return passResult(id, name, append(checks, Check{Name: "build"}))
 	}
-	db, _ := openStateDB(r.stack.iso.DBPath)
+	db, err := openStateDB(r.stack.iso.DBPath)
+	if err != nil {
+		return passResult(id, name, append(checks, Check{Name: "restart-db"}))
+	}
 	deadline := time.Now().Add(20 * time.Second)
 	future := deadline.UTC().Format(time.RFC3339Nano)
 	_, err = db.Exec(`UPDATE brain_wakes SET not_before=? WHERE assistant_id=? AND task_key=?`, future, fixture.first, "group:"+message)
 	var before string
-	_ = db.QueryRow(`SELECT id||'|'||dedupe_key||'|'||not_before||'|'||created_at FROM brain_wakes WHERE assistant_id=? AND task_key=?`, fixture.first, "group:"+message).Scan(&before)
+	wakeReadErr := db.QueryRow(`SELECT id||'|'||dedupe_key||'|'||not_before||'|'||created_at FROM brain_wakes WHERE assistant_id=? AND task_key=?`, fixture.first, "group:"+message).Scan(&before)
+	_, activeErr := db.Exec(`UPDATE group_relay_chains SET hop_count=3,idle_hops=1,last_message_id=? WHERE group_id=? AND chain_key=?`, message, fixture.group, "group:"+message)
+	stoppedMessage := newID()
 	_, chainErr := db.Exec(`INSERT INTO group_relay_chains(id,group_id,chain_key,hop_count,idle_hops,hop_cap,status,last_message_id,last_assistant_id,last_output,created_at,updated_at)
-		VALUES(?,?,'restart-stopped',6,2,6,'stopped',?,?,'none',?,?)`, newID(), fixture.group, message, fixture.first, future, future)
-	var chainBefore string
-	_ = db.QueryRow(`SELECT chain_key||'|'||hop_count||'|'||idle_hops||'|'||status||'|'||last_message_id FROM group_relay_chains WHERE group_id=? AND chain_key='restart-stopped'`, fixture.group).Scan(&chainBefore)
+		VALUES(?,?,'restart-stopped',6,2,6,'stopped',?,?,'none',?,?)`, newID(), fixture.group, stoppedMessage, fixture.second, future, future)
+	_, messageErr := db.Exec(`INSERT INTO group_messages(id,group_id,role,kind,text,created_at) VALUES(?,?,'user','text',?,?)`,
+		stoppedMessage, fixture.group, "@"+fixture.second+"\n"+groupAction(map[string]any{"mode": "silent"}), future)
+	_, contextErr := db.Exec(`INSERT INTO group_message_context(message_id,group_id,chain_key) VALUES(?,?,'restart-stopped')`, stoppedMessage, fixture.group)
+	_, inboxErr := db.Exec(`INSERT INTO bot_inbox(assistant_id,source,message_id,group_id,created_at) VALUES(?,'group',?,?,?)`, fixture.second, stoppedMessage, fixture.group, future)
+	_, stoppedWakeErr := db.Exec(`INSERT INTO brain_wakes(id,assistant_id,task_key,dedupe_key,status,summary,not_before,created_at)
+		VALUES(?,?,?,?,'group_mention','',?,?)`, newID(), fixture.second, "group:"+stoppedMessage, "group:"+stoppedMessage+":"+fixture.second, future, future)
+	chainsBefore, chainsReadErr := read0152RestartChains(r.ctx, db, fixture.group)
 	db.Close()
-	if err != nil || chainErr != nil {
+	if err != nil || wakeReadErr != nil || activeErr != nil || chainErr != nil || messageErr != nil ||
+		contextErr != nil || inboxErr != nil || stoppedWakeErr != nil || chainsReadErr != nil || len(chainsBefore) != 2 {
 		return passResult(id, name, append(checks, Check{Name: "defer"}))
 	}
 	r.client.Close()
@@ -369,14 +380,17 @@ func (r *runner) scenario0152Restart() ScenarioResult {
 			process.stop()
 		}
 	}
-	db, _ = openStateDB(r.stack.iso.DBPath)
+	db, err = openStateDB(r.stack.iso.DBPath)
+	if err != nil {
+		return passResult(id, name, append(checks, Check{Name: "restarted-db"}))
+	}
 	var after string
-	_ = db.QueryRow(`SELECT id||'|'||dedupe_key||'|'||not_before||'|'||created_at FROM brain_wakes WHERE assistant_id=? AND task_key=?`, fixture.first, "group:"+message).Scan(&after)
-	var chainAfter string
-	_ = db.QueryRow(`SELECT chain_key||'|'||hop_count||'|'||idle_hops||'|'||status||'|'||last_message_id FROM group_relay_chains WHERE group_id=? AND chain_key='restart-stopped'`, fixture.group).Scan(&chainAfter)
+	wakeReadErr = db.QueryRow(`SELECT id||'|'||dedupe_key||'|'||not_before||'|'||created_at FROM brain_wakes WHERE assistant_id=? AND task_key=?`, fixture.first, "group:"+message).Scan(&after)
+	chainsAfter, chainsReadErr := read0152RestartChains(r.ctx, db, fixture.group)
 	db.Close()
-	checks = append(checks, Check{Name: "process-exit-preserves-wake", Pass: before != "" && before == after})
-	checks = append(checks, Check{Name: "stopped-chain-survives", Pass: chainBefore != "" && chainBefore == chainAfter})
+	checks = append(checks, Check{Name: "process-exit-preserves-wake", Pass: wakeReadErr == nil && before != "" && before == after})
+	checks = append(checks, Check{Name: "stopped-chain-survives", Pass: chainsReadErr == nil && chainsBefore["restart-stopped"] == chainsAfter["restart-stopped"]})
+	checks = append(checks, check0152RestartChains("restart", chainsBefore, chainsAfter, chainsReadErr)...)
 	r.stack.listen = process.address
 	r.client, err = process.owner(r.ctx)
 	if err != nil {
@@ -390,9 +404,26 @@ func (r *runner) scenario0152Restart() ScenarioResult {
 		r.groupScalar(`SELECT count(*) FROM wake_log WHERE assistant_id=? AND task_key=?`, fixture.first, "group:"+message) == 0})
 	delivered := r.awaitGroup(func() bool {
 		return r.groupScalar(`SELECT count(*) FROM wake_log WHERE assistant_id=? AND task_key=?`, fixture.first, "group:"+message) == 1 &&
-			r.groupScalar(`SELECT count(*) FROM group_messages WHERE group_id=? AND author_assistant_id=?`, fixture.group, fixture.first) == 1
+			r.groupScalar(`SELECT count(*) FROM group_messages WHERE group_id=? AND author_assistant_id=?`, fixture.group, fixture.first) == 1 &&
+			r.groupQueued(fixture.second, stoppedMessage) == 0
 	})
 	checks = append(checks, Check{Name: "reconnected-exactly-once", Pass: delivered})
+	time.Sleep(500 * time.Millisecond)
+	checks = append(checks, Check{Name: "stopped-wake-not-delivered", Pass: r.groupQueued(fixture.second, stoppedMessage) == 0 &&
+		r.groupScalar(`SELECT count(*) FROM wake_log WHERE assistant_id=? AND task_key=?`, fixture.second, "group:"+stoppedMessage) == 0 &&
+		r.groupScalar(`SELECT count(*) FROM bot_inbox WHERE assistant_id=? AND source='group' AND message_id=?`, fixture.second, stoppedMessage) == 0})
+	db, err = openStateDB(r.stack.iso.DBPath)
+	if err != nil {
+		return passResult(id, name, append(checks, Check{Name: "after-delivery-db"}))
+	}
+	chainsAfter, chainsReadErr = read0152RestartChains(r.ctx, db, fixture.group)
+	db.Close()
+	stoppedAfter := map[string]restartChainState{}
+	if chain, exists := chainsAfter["restart-stopped"]; exists {
+		stoppedAfter[chain.ChainKey] = chain
+	}
+	checks = append(checks, check0152RestartChains("stopped-after-delivery",
+		map[string]restartChainState{"restart-stopped": chainsBefore["restart-stopped"]}, stoppedAfter, chainsReadErr)...)
 	r.client.Close()
 	return passResult(id, name, checks)
 }

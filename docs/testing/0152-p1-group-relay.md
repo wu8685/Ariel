@@ -1,6 +1,6 @@
 # 0152 P1：本地验收入口
 
-本轮范围为 Codex 群内接力，包含 2026-11-28 批准后明确纳入 P1 的链预算。不包含仓库动作授权和 Claude 执行层。规范由独立的 spec PR #99 管理，本文件只记录实现与验收入口。
+本轮范围为 Codex 群内接力。2026-11-28 Walk 选择方案 A，§8 链预算并入 P1，schema 14 包含 `group_relay_chains`，§14.4 与 §14.6 的链字段属于 P1 验收。P2 只剩 0138 仓库动作授权规则（§9、§14.9）；Claude 执行层属于 P3。规范依据为 `spec/0152-puck-group-relay@c9beb29`，由独立的 spec PR #99 管理，本文件只记录实现与验收入口。
 
 ## 行为与测试映射
 
@@ -24,13 +24,31 @@
 | §14.8 的持久化边界 | 执行任务与群来源证明同事务保存；来源写入失败不留下半成品 | `Test0152TaskOriginCommitsWithTask` |
 | §5.4 的并发边界 | 被打断回合的延迟 tool call 不得借用新回合身份发帖 | `Test0152StaleGroupToolCallCannotPostFromNewConversation` |
 
+## §14.4／§14.6 链预算逐条验收（P1 补验 a–g）
+
+下表中 Go 测试均有自动断言；e2e 列使用实际场景 ID 和 JSON `checks[].name`。主验收允许由 Go 单测与 e2e 共同覆盖，不把真实模型未运行的产出类型写成已实测。
+
+| 条目 | 自动断言与 Go 测试名 | e2e 场景 ID／check 名 |
+| --- | --- | --- |
+| a．§14.4 第 1 条：6 跳后禁止接棒 | `Test0152ChainBudgetSuppressesFurtherPosts/commit`：逐跳核对状态、跳数、来源与接棒次数；第 6 跳 stopped；使用新的回合身份再次 `post_group`，receipt 的 mentions 为空，所有成员均未唤醒、无 inbox／wake 残留、链字段不变；停链通知恰好 1 条且正文恰好含 1 次 `@Walk`。重复工具调用复用第一次 receipt | `0152-E`：`verdict-hop-6-delivery`、`verdict-stops`、`verdict-one-owner-notice`；停链后新的工具调用由左侧单测覆盖 |
+| b．§14.4 第 2 条：连续无产出／双限同时满足 | `Test0152ChainBudgetSuppressesFurtherPosts/none`、`/both_limits_at_six`：2 次 none 停止；默认 cap=6 时第 5、6 跳 none，同时命中两个限制，仍只有 1 条含 `@Walk` 的通知。保留 `Test0152ChainStopsOnceAndOwnerReplyResets/both_limits` 的 cap=2 边界 | `0152-E`：`none-hop-2-delivery`、`none-stops`、`none-one-owner-notice` |
+| c．§14.4 第 3 条：自报产出夹具 | `Test0152ChainBudgetSuppressesFurtherPosts/commit`、`/pr_state`、`/verdict`、`/alternating`：两位 Bot 交替接棒，每一跳实际存入指定 output；前 5 跳 active，第 6 跳 stopped，idle 始终为 0，只通知 Walk 一次。`/productive_resets_idle` 另证实有产出会清零 idle | `0152-E`：`verdict-hop-1-delivery` 至 `verdict-hop-6-delivery`、`verdict-stops`、`verdict-one-owner-notice`；真实 Codex 覆盖 verdict，commit／pr_state／混合自报由确定性 Go 测试覆盖 |
+| d．§14.4 第 4 条：唯一指认后从当前一跳续跑 | `Test0152OwnerResumeContinuesCurrentHop/named_with_mention`、`/named_without_mention`、`/issue_without_mention`：只复位选中链，两个计数清零；有 @ 只投目标，无 @ 只投 last assistant；pending 的 source message 与 wake task key 必须属于当前 Walk 回复；下一次 post 在原链计为 hop=1、idle=1，其它 stopped 链逐字段不变。`Test0152ResumeNeverReplaysStoppedQueuedMentions` 证明旧 fanout wake 不重放；精确匹配边界仍由 `Test0152OwnerReplySelectsExactChainBeforeIssueShorthand` 覆盖 | `0152-E`：`verdict-unique-chain-reset`、`none-unique-chain-reset`；当前来源与续跑后的第 1 跳由左侧单测覆盖 |
+| e．§14.4 第 5 条：不带 @ 的模糊回复 | `Test0152OwnerResumeContinuesCurrentHop/single_unmentioned`：唯一 stopped 链复位，只唤醒 last assistant。`Test0152AmbiguousOwnerReplyPromptsOnceWithoutResuming`：两条 stopped 链逐字段不变，无任何 inbox／wake／成员唤醒；恰好 1 条 `relay_clarify`，含 `@Walk` 和点名 chainKey 的提示；重复提交同一消息仍只有 1 条 | `0152-E`：`verdict-owner-reset`、`none-owner-reset`、`verdict-ambiguous-stays-stopped`、`none-ambiguous-stays-stopped` |
+| f．§7.2／§8 开关（补充 §14.3） | `Test0152RelaySwitchesAllowInflightCompletionWithoutEnqueue/global`、`/group`、`/both`：先启动群回合，再关闭开关；新的用户 @ 与在途 `post_group` 都只落消息，不增加唤醒、inbox 或队列；原回合完成并持久化 receipt，无 interrupt | `0152-D`：`group-disabled`；全局开关及在途回合完成由左侧单测覆盖 |
+| g．§14.6 最后一条：链字段与 stopped 状态跨进程保持 | `Test0152RestartChainChecksDetectEveryFieldChange`：分别改坏 key／hop／idle／status／last message、增删链或模拟读取失败，逐字段 check 必须失败。实际持久化由右侧独立 Relay 进程重启验收 | `0152-G`：`restart-chain-count`、`restart-chain-key`、`restart-hop-count`、`restart-idle-hops`、`restart-status`、`restart-last-message-id` 比较 active 与 stopped 两条链；保留 `stopped-chain-survives`。重连、到期推动投递并额外等待后，`stopped-after-delivery-chain-count`、`stopped-after-delivery-chain-key`、`stopped-after-delivery-hop-count`、`stopped-after-delivery-idle-hops`、`stopped-after-delivery-status`、`stopped-after-delivery-last-message-id` 再次比较 stopped 链，`stopped-wake-not-delivered` 断言该链排队 wake 被清理且 wake_log 为 0 |
+
+§8 的“不再 @ 别人也计跳”另由 `Test0152UnmentionedPostConsumesChainBudget` 覆盖。§14.6 的队列持久化、离线重连与限频验收保持原断言：`Test0152GroupWindowIndependentOfTaskWindow`、`Test0152FutureWakeRearmsAfterRestartWithFakeClock`，以及 `0152-G` 的 `offline-durable`、`process-exit-preserves-wake`、`not-before-blocks-early`、`reconnected-exactly-once`。
+
+本轮补验的群链实现已存在，新增断言首次直接通过；随后临时取消预算、制造重复通知、破坏恢复复位／多链判定／提示／开关，实际运行并确认对应测试失败，再还原实现。停链再次发帖同时检查持久 receipt，避免“先错误入队再被投递层清除”掩盖问题。重启 check 先有红测再实现，并在隔离 e2e 中注入错误 reactivation 验证投递后的状态断言。故障注入不进入提交，生产实现保持原样；原始失败、还原后的绿测与最终 HEAD 门禁分别留证。
+
 ## 全量门禁
 
 在仓库根目录执行：
 
 ```sh
-go test ./...
-go test -race ./...
+go test -count=1 ./...
+go test -race -count=1 ./...
 go vet ./...
 ```
 
@@ -58,20 +76,27 @@ sh scripts/e2e/puck-e2e.sh -llm-retries 2 -json /tmp/0152-real.json
 sh scripts/e2e/puck-e2e.sh -fake \
   -only 0152-A,0152-B,0152-C,0152-P,0152-D,0152-E,0152-F,0152-G,0152-R \
   -json /tmp/0152-only-fake.json
-sh scripts/e2e/puck-e2e.sh \
+sh scripts/e2e/puck-e2e.sh -llm-retries 2 \
   -only 0152-A,0152-B,0152-C,0152-P,0152-D,0152-E,0152-F,0152-G,0152-R \
   -json /tmp/0152-only-real.json
 ```
 
-`-only` 支持单个 ID。单场景运行不能替代全量门禁。每个场景结束后即写一次 JSON 进度，进程结束后写最终结果。结果中的 `checks` 是自动断言，不需要从消息正文猜测是否成功。
+`-only` 支持单个 ID。fake 门禁必须全量运行。P1 补验经 Walk 授权：本轮只修改群／链代码、测试和 0152 场景时，真实 Codex 可运行上述 9 个场景及新增的全部 `0152-*`；若改到 module 通用路径、watcher、store 通用部分、bridge、fakecodex 公共部分或 desktopagent，真实 Codex 必须全量。提交后的 HEAD 重跑门禁，逐项保存命令、开始时间、耗时、退出码与 HEAD；没有 Web 改动时，明确沿用上一轮 Web 单测和构建结果。
+
+每个场景结束后即写一次 JSON 进度，进程结束后写最终结果。结果中的 `checks` 是自动断言，不需要从消息正文猜测是否成功。补验的 focused 单测入口：
+
+```sh
+go test -count=1 ./internal/puck -run Test0152 -v
+go test -count=1 ./cmd/puck-e2e -run Test0152RestartChainChecksDetectEveryFieldChange -v
+```
 
 ## 夹具设计
 
 - `0152-A/B/C/P` 通过包装实际 PuckBridge，单次暂停指定工具回执，确定性地制造忙碌或打断窗口。Brain 和工具调用仍经真实 Agent 协议。fake 与真实 Codex 使用同一个场景及断言。
 - `0152-P` 在隔离库中同时准备 conversation inbox 与群 wake，释放正在执行的回合后核对实际投递顺序、wake_log 和 inbox 归属。
-- `0152-E` 逐跳给两位 Bot 提供明确的发帖参数，核对每跳的自动接棒唤醒，直到预算阻止下一位。`verdict` 分支由 Bot 自报新结论，仍受 6 跳上限限制；`none` 分支在第二跳停止。单测另以连续自报 `commit` 覆盖虚报产出。多 stopped 链用隔离库 fixture 准备，恢复动作经 Web 请求和实际 Brain 回合完成。
+- `0152-E` 逐跳给两位 Bot 提供明确的发帖参数，核对每跳的自动接棒唤醒，直到预算阻止下一位。`verdict` 分支由 Bot 自报新结论，仍受 6 跳上限限制；`none` 分支在第二跳停止。单测以 `commit`、`pr_state`、`verdict` 三种连续自报及混合自报覆盖虚报产出。多 stopped 链用隔离库 fixture 准备，恢复动作经 Web 请求和实际 Brain 回合完成。
 - `0152-F` 的执行线程和目标目录均在临时 fixture。退出群成员和无关 Bot 都要对 `read_thread`、`watch_thread`、`send_turn`、`start_task(referenceThreads)` 获得 `UNAUTHORIZED`。
-- `0152-G` 启动真正的 `cmd/relay` 子进程，两次打开同一临时 SQLite。构建完成后才设置未来 NotBefore；Agent 重连时必须仍在截止时间前，队列仍存在且尚未投递，然后由 timer 到期投递。限频窗口的时间推进另由 Go fake clock 单测证明，不用等待真实一分钟。
+- `0152-G` 启动真正的 `cmd/relay` 子进程，两次打开同一临时 SQLite。构建完成后才设置未来 NotBefore；Agent 重连时必须仍在截止时间前，队列仍存在且尚未投递，然后由 timer 到期投递。停机前准备非零 hop／idle 的 active 链和 stopped 链，逐字段比较重启前后值；另给 stopped 链准备过期后可被泵处理的旧 wake，证明重连、投递和额外等待不会使其自动恢复。限频窗口的时间推进另由 Go fake clock 单测证明，不用等待真实一分钟。
 - 临时认证材料由 harness 自行生成，仅用于 loopback fixture。不读取生产部署凭据。默认结束后清理临时目录；需要保留备份核验时加 `-keep`。
 
 ## Schema 与回滚
