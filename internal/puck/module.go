@@ -2055,6 +2055,9 @@ func (m *Module) pumpAuthorizationDecision(assistantID string) {
 	m.lifecycle.RUnlock()
 	go func() {
 		defer m.wg.Done()
+		if m.authorizationDecisionPumpFinishedForTest != nil {
+			defer m.authorizationDecisionPumpFinishedForTest()
+		}
 		m.lifecycle.RLock()
 		defer m.lifecycle.RUnlock()
 		m.pumpAssistant(m.rootCtx, assistantID)

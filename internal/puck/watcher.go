@@ -535,9 +535,6 @@ func (m *Module) pumpAssistant(ctx context.Context, assistantID string) {
 	defer m.wakeMu.Unlock()
 	m.pumpLocked(ctx, assistantID)
 	m.armWakeTimerLocked(ctx)
-	if m.authorizationDecisionPumpFinishedForTest != nil {
-		m.authorizationDecisionPumpFinishedForTest()
-	}
 }
 
 func (m *Module) pumpLocked(ctx context.Context, assistantID string) {

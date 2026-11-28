@@ -113,6 +113,9 @@ func Test0152P2AuthorizationDeliveryUsesFrozenPendingWake(t *testing.T) {
 	if len(calls) != 1 {
 		t.Fatalf("turn starts=%d", len(calls))
 	}
+	if fixture.wakeCount(t, "approve_once") != 0 {
+		t.Fatal("delivered authorization wake was reinserted")
+	}
 	var request struct {
 		Text string `json:"text"`
 	}
