@@ -1,0 +1,26 @@
+gh api /fixture --jq .
+git diff
+git diff --cached --check
+git diff --cached --name-only
+git diff --cached --stat
+git diff --check
+git diff --check --no-index
+git diff --name-only
+git diff --name-status
+git diff --numstat
+git diff --stat
+git fetch /fixture/repository.git
+git log --oneline --decorate -12
+git log -1 '--format=%h %s'
+git log -10 --date=iso-strict '--format=%H %ad %s'
+git log -4 --oneline --decorate
+git log -5 --oneline --decorate
+git ls-remote --heads
+git ls-remote --heads --tags
+git ls-remote --symref
+git ls-remote /fixture/repository.git
+git rev-parse
+git rev-parse --short
+git status --short
+git status --short --branch
+git status --short --untracked-files=all

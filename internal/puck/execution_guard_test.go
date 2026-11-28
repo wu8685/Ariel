@@ -192,6 +192,40 @@ func Test0152P2UsedAuthReturnsErrorNotB7Card(t *testing.T) {
 	}
 }
 
+func Test0152P2RepeatedStartTaskDoesNotForwardOrClaimNewAuthorization(t *testing.T) {
+	for _, provided := range []bool{false, true} {
+		fixture := newPolicyFixture(t, "full")
+		arguments := map[string]any{"clientTaskId": newUUID(), "deviceId": "exec-a", "cwd": "/work", "goal": "merge fixture", "prompt": "gh pr merge 27 -R owner/repo --squash --match-head-commit " + fixtureSHA}
+		first := fixture.execute(t, "start_task", mustJSON(arguments))
+		if first.Code != "AUTHORIZATION_REQUIRED" || len(fixture.bridge.callsTo("thread.bootstrap")) != 0 {
+			t.Fatalf("first call=%+v", first)
+		}
+		if err := fixture.decideJSON(mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": first.AuthorizationID, "decision": "approve_once"})); err != nil {
+			t.Fatal(err)
+		}
+		if len(fixture.bridge.callsTo("thread.bootstrap")) != 1 {
+			t.Fatalf("approved call forwards=%d", len(fixture.bridge.callsTo("thread.bootstrap")))
+		}
+		var authorization Authorization
+		if provided {
+			now := fixture.clock.Now()
+			authorization = approvedRepoAuthorization(t, fixture.module.store, &now, randomID("auth"))
+			arguments["repoAuthorization"] = authorization.ID
+		}
+		forwardCount := len(fixture.bridge.callsTo("thread.bootstrap"))
+		repeated := fixture.execute(t, "start_task", mustJSON(arguments))
+		if !repeated.Success || len(fixture.bridge.callsTo("thread.bootstrap")) != forwardCount {
+			t.Fatalf("repeated call=%+v forwards=%d", repeated, len(fixture.bridge.callsTo("thread.bootstrap")))
+		}
+		if provided {
+			stored, err := fixture.module.store.Authorization(context.Background(), fixture.id, authorization.ID)
+			if err != nil || stored.Status != "approved" {
+				t.Fatalf("deduplicated call claimed a new authorization: %+v err=%v", stored, err)
+			}
+		}
+	}
+}
+
 func Test0152P2B7ApprovalDoesNotReclaimOriginal(t *testing.T) {
 	for _, originalUsed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("original_used_%t", originalUsed), func(t *testing.T) {

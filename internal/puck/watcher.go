@@ -32,9 +32,6 @@ func watchMapKey(deviceID, threadID, assistantID string) string {
 func (m *Module) runTaskWatches(ctx context.Context) {
 	defer m.wg.Done()
 	m.reconcileWatches(ctx)
-	m.wakeMu.Lock()
-	m.armWakeTimerLocked(ctx)
-	m.wakeMu.Unlock()
 	var device <-chan map[string]any
 	if source, ok := m.bridge.(deviceStatusSource); ok {
 		device = source.DeviceStatus()
