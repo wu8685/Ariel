@@ -14,11 +14,12 @@ type ownerDecisionBlockingBridge struct {
 	*fakeModuleBridge
 	turnStarted chan struct{}
 	releaseTurn chan struct{}
+	eventOnly   bool
 	once        sync.Once
 }
 
 func (b *ownerDecisionBlockingBridge) Forward(ctx context.Context, origin relay.Origin, deviceID, method string, params json.RawMessage) relay.PuckResponse {
-	if method == "puck.brain.turn.start" {
+	if method == "puck.brain.turn.start" && (!b.eventOnly || origin.Trigger == "event") {
 		b.once.Do(func() { close(b.turnStarted) })
 		select {
 		case <-b.releaseTurn:
