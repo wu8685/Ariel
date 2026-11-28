@@ -39,6 +39,33 @@ func (f *fakeModuleBridge) callsTo(method string) []string {
 }
 
 func Test0152P2ExecutionGuardRequiresRepoAuthorization(t *testing.T) {
+	t.Run("retarget_and_existing_task_paths", func(t *testing.T) {
+		for _, provided := range []bool{false, true} {
+			fixture := newPolicyFixture(t, "full")
+			now := fixture.clock.Now()
+			auth := approvedRepoAuthorization(t, fixture.module.store, &now, randomID("auth"))
+			taskID := newUUID()
+			if err := fixture.module.store.UpsertTask(context.Background(), Task{ID: taskID, AssistantID: fixture.id, DeviceID: "exec-a", CWD: "/work", NativeThreadID: "thread-old", Goal: "g", Status: "review"}); err != nil {
+				t.Fatal(err)
+			}
+			arguments := map[string]any{"clientTaskId": taskID, "deviceId": "exec-a", "cwd": "/work/retarget", "goal": "g", "prompt": "gh pr merge 27 -R owner/repo --squash --match-head-commit " + fixtureSHA}
+			if provided {
+				arguments["repoAuthorization"] = auth.ID
+			}
+			result := fixture.execute(t, "start_task", mustJSON(arguments))
+			if provided {
+				if !result.Success || len(fixture.bridge.callsTo("thread.bootstrap")) != 1 {
+					t.Fatal("retarget did not claim and forward once")
+				}
+				repeated := fixture.execute(t, "start_task", mustJSON(arguments))
+				if !repeated.Success || len(fixture.bridge.callsTo("thread.bootstrap")) != 1 {
+					t.Fatal("existing task path executed the same request twice")
+				}
+			} else if result.Code != "AUTHORIZATION_REQUIRED" || len(fixture.bridge.callsTo("thread.bootstrap")) != 0 {
+				t.Fatal("retarget bypassed B7")
+			}
+		}
+	})
 	for _, test := range []struct{ name, permission string }{{"start_task", "full"}, {"send_turn", "full"}, {"regression", "ask"}} {
 		t.Run(test.name, func(t *testing.T) {
 			fixture := newPolicyFixture(t, test.permission)
