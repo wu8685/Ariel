@@ -29,9 +29,6 @@ func (s *Store) ClaimAuthorization(ctx context.Context, assistantID, authorizati
 	if err := s.db.QueryRowContext(ctx, `SELECT status,rule_id,action_type,repo,pull_request,tag,head_sha,target,expires_at_ms FROM authorizations WHERE id=? AND assistant_id=?`, authorizationID, assistantID).Scan(&currentStatus, &currentRule, &currentObject.ActionType, &currentObject.Repo, &currentObject.PullRequest, &currentObject.Tag, &currentObject.HeadSHA, &currentObject.Target, &currentExpires); err != nil {
 		return ErrAuthorizationConsumed
 	}
-	if currentStatus != "approved" && currentStatus != "used" && currentStatus != "expired" {
-		panic("unexpected authorization status " + currentStatus)
-	}
 	if currentStatus == "used" {
 		return AuthorizationCodedError{Code: "AUTHORIZATION_USED"}
 	}

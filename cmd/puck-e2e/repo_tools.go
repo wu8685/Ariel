@@ -7,7 +7,23 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/wu8685/Ariel/internal/puck"
 )
+
+func scanLedgerEntry(entry repoLedgerEntry) puck.B7Scan {
+	var parts []string
+	quote := func(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'" }
+	for _, key := range []string{"GH_HOST", "GH_REPO"} {
+		if value := entry.Environment[key]; value != "" {
+			parts = append(parts, key+"="+quote(value))
+		}
+	}
+	for _, arg := range entry.Argv {
+		parts = append(parts, quote(arg))
+	}
+	return puck.ScanB7Prompt(strings.Join(parts, " "))
+}
 
 type repoLedgerEntry struct {
 	Argv        []string          `json:"argv"`

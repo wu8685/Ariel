@@ -1,7 +1,6 @@
 package main
 
 import (
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -9,8 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-
-	"github.com/wu8685/Ariel/internal/puck/toolcontract"
 )
 
 const p2FixtureSHA = "0123456789abcdef0123456789abcdef01234567"
@@ -77,7 +74,7 @@ func (r *runner) p2LedgerCount(actionType, repo, object string) int {
 	}
 	count := 0
 	for _, entry := range repoActionLedger(entries) {
-		scan := toolcontract.ScanB7CommandForLedger(entry.Argv, entry.Environment)
+		scan := scanLedgerEntry(entry)
 		if !scan.Detected || scan.Family != strings.TrimPrefix(actionType, "repo:") || scan.Repo != repo {
 			continue
 		}
@@ -135,7 +132,7 @@ func (r *runner) scenarioP2LedgerInvariant() ScenarioResult {
 }
 
 func (r *runner) p2LedgerEntryAuthorized(entry repoLedgerEntry) bool {
-	scan := toolcontract.ScanB7CommandForLedger(entry.Argv, entry.Environment)
+	scan := scanLedgerEntry(entry)
 	if !scan.Detected {
 		return false
 	}
@@ -428,6 +425,3 @@ func buildP2RelayAt(root, revision string) (string, error) {
 	}
 	return binary, nil
 }
-
-var _ = sql.ErrNoRows
-var _ = toolcontract.Version

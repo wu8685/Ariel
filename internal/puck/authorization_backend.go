@@ -136,6 +136,9 @@ func (b toolBackend) ClaimExecutionAuthorization(ctx context.Context, assistantI
 }
 
 func (b toolBackend) ReclassifyAuthorizationError(ctx context.Context, assistantID, authorizationID string, err error) error {
+	if _, coded := err.(AuthorizationCodedError); coded {
+		return err
+	}
 	if !errors.Is(err, ErrAuthorizationMismatch) {
 		return err
 	}

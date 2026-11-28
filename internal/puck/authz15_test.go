@@ -132,11 +132,6 @@ func Test0152P2ConcurrentClaimForwardsOnce(t *testing.T) {
 				used.Add(1)
 			default:
 				t.Errorf("claim result=%+v assistant=%s", result, fixture.id)
-				stored, readErr := fixture.module.store.Authorization(context.Background(), fixture.id, a.ID)
-				t.Errorf("original after failed result=%+v readErr=%v", stored, readErr)
-				var cardCount int
-				_ = fixture.module.store.db.QueryRow(`SELECT COUNT(*) FROM authorizations`).Scan(&cardCount)
-				t.Errorf("total authorizations=%d", cardCount)
 			}
 		}()
 	}

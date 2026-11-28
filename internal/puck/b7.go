@@ -16,13 +16,6 @@ type B7Scan struct {
 	Reason                             string
 }
 
-func init() {
-	toolcontract.RegisterRepoCommandScanner(func(prompt string) toolcontract.RepoCommandScan {
-		scan := ScanB7Prompt(prompt)
-		return toolcontract.RepoCommandScan{Detected: scan.Detected, Satisfiable: scan.Satisfiable, RejectOnly: scan.RejectOnly, Family: scan.Family, Repo: scan.Repo, Tag: scan.Tag, HeadSHA: scan.HeadSHA, Target: scan.Target, PullRequest: scan.PullRequest, Reason: scan.Reason}
-	})
-}
-
 var (
 	prIntent  = regexp.MustCompile(`(?i)(?:merge|squash)[\s\S]{0,50}(?:\bpr\b|pull request|#\d+)|(?:合并)[\s\S]{0,20}(?:PR|拉取请求|#?\d+)`)
 	tagIntent = regexp.MustCompile(`(?i)(?:tag|release)[\s\S]{0,40}(?:v?\d+(?:\.\d+)*|#\d+)|(?:打\s*tag|发布版本)[\s\S]{0,30}(?:v?\d+|\d+)`)
