@@ -439,9 +439,6 @@ func (h *Handler) forwardExecution(ctx context.Context, call Call, authorized bo
 	claimID := ""
 	if !authorized && authorizationID != "" {
 		if backend, ok := h.backend.(AuthorizationGuardBackend); ok {
-			if err := backend.GuardExecutionAuthorization(ctx, call.AssistantID, authorizationID, prompt); err != nil {
-				return Result{Outcome: "rejected", Code: authorizationErrorCode(err), Message: err.Error(), Data: map[string]any{"authorizationId": authorizationID}}
-			}
 			id, token, err := backend.ClaimExecutionAuthorization(ctx, call.AssistantID, authorizationID, prompt)
 			if err != nil {
 				return Result{Outcome: "rejected", Code: authorizationErrorCode(err), Message: err.Error(), Data: map[string]any{"authorizationId": authorizationID}}

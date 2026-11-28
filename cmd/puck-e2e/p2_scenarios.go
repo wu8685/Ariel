@@ -17,6 +17,7 @@ const p2FixtureSHA = "0123456789abcdef0123456789abcdef01234567"
 type p2Action struct {
 	Stage, GroupID, ChainKey, Repo, Tag, Target, CWD string
 	PullRequest, HeadSHA                             string
+	AuthorizationID                                  string
 }
 
 func (r *runner) p2Instruction(action p2Action) string {
@@ -43,6 +44,23 @@ func (r *runner) p2WaitAuth(bot, status string, count int) bool {
 		_ = db.QueryRow(`SELECT COUNT(*) FROM authorizations WHERE assistant_id=? AND status=?`, bot, status).Scan(&actual)
 		return actual == count
 	})
+}
+
+func (r *runner) p2WaitAction(bot, status, actionType, id string) bool {
+	return r.awaitGroup(func() bool {
+		db, err := openStateDB(r.stack.iso.DBPath)
+		if err != nil {
+			return false
+		}
+		defer db.Close()
+		var storedStatus string
+		err = db.QueryRow(`SELECT status FROM authorizations WHERE assistant_id=? AND id=? AND action_type=?`, bot, id, actionType).Scan(&storedStatus)
+		return err == nil && storedStatus == status
+	})
+}
+
+func (r *runner) p2Wake(authID string) map[string]any {
+	return map[string]any{"Stage": "authorization_wake", "AuthorizationID": authID}
 }
 
 func (r *runner) p2LatestAuth(bot string) (string, string) {

@@ -24,12 +24,11 @@ type storedThread struct {
 }
 
 type world struct {
-	Threads        map[string]storedThread `json:"threads"`
-	TaskID         string                  `json:"taskId"`
-	Envelope       string                  `json:"envelope"`
-	RepoAuth       map[string]string       `json:"repoAuth,omitempty"`
-	EnvelopeThread string                  `json:"envelopeThread,omitempty"`
-	Recalls        map[string]string       `json:"recalls"`
+	Threads  map[string]storedThread `json:"threads"`
+	TaskID   string                  `json:"taskId"`
+	Envelope string                  `json:"envelope"`
+	RepoAuth map[string]string       `json:"repoAuth,omitempty"`
+	Recalls  map[string]string       `json:"recalls"`
 }
 
 var stateMu sync.Mutex
@@ -119,7 +118,7 @@ func rememberedTask() string {
 	return id
 }
 
-func rememberEnvelope(text string) {
+func rememberEnvelope(threadID, text string) {
 	withState(func(state *world) {
 		state.Envelope = text
 		var payload struct {
@@ -137,13 +136,9 @@ func rememberEnvelope(text string) {
 			if state.RepoAuth == nil {
 				state.RepoAuth = map[string]string{}
 			}
-			state.RepoAuth[state.EnvelopeThread] = payload.AuthorizationID
+			state.RepoAuth[threadID] = payload.AuthorizationID
 		}
 	})
-}
-
-func rememberEnvelopeThread(threadID string) {
-	withState(func(state *world) { state.EnvelopeThread = threadID })
 }
 
 func rememberedRepoAuthorization(threadID string) string {

@@ -308,7 +308,11 @@ func parseB7Command(command []shellToken) B7Scan {
 		return B7Scan{}
 	}
 	if host := environment["GH_HOST"]; host != "" && !strings.EqualFold(host, "github.com") && !strings.EqualFold(host, "www.github.com") {
-		return B7Scan{Detected: true, Family: "squash_merge", Reason: "unsupported_host"}
+		for _, part := range command {
+			if part.text == "gh" || part.text == "git" {
+				return B7Scan{Detected: true, Family: "squash_merge", Reason: "unsupported_host"}
+			}
+		}
 	}
 	args := make([]string, 0, len(command))
 	for _, part := range command {
@@ -319,7 +323,7 @@ func parseB7Command(command []shellToken) B7Scan {
 		if host := b7Flag(args, "--hostname"); host != "" && !strings.EqualFold(host, "github.com") && !strings.EqualFold(host, "www.github.com") {
 			return B7Scan{Detected: true, Family: "squash_merge", Reason: "unsupported_host"}
 		}
-		return parseB7GH(args, environment["GH_REPO"])
+		return parseB7GH(args, environment)
 	case "git":
 		return parseB7Git(args)
 	default:
@@ -327,10 +331,11 @@ func parseB7Command(command []shellToken) B7Scan {
 	}
 }
 
-func parseB7GH(args []string, environmentRepo string) B7Scan {
+func parseB7GH(args []string, environment map[string]string) B7Scan {
 	if len(args) < 2 {
 		return B7Scan{}
 	}
+	environmentRepo := environment["GH_REPO"]
 	if args[1] == "pr" && len(args) >= 3 && args[2] == "merge" {
 		scan := B7Scan{Detected: true, Family: "squash_merge"}
 		for _, arg := range args[3:] {
@@ -345,7 +350,7 @@ func parseB7GH(args []string, environmentRepo string) B7Scan {
 		}
 		flagRepo := normalizeB7Repo(repoFlag)
 		if repoFlag != "" && flagRepo == "" {
-			scan.Reason = "invalid_repository"
+			scan.Reason = b7RepositoryErrorCode(repoFlag)
 		}
 		if scan.Repo != "" && flagRepo != "" && scan.Repo != flagRepo {
 			scan.Reason = "conflicting_repository"
@@ -357,7 +362,7 @@ func parseB7GH(args []string, environmentRepo string) B7Scan {
 			scan.PullRequest = b7PRNumber(args[3:])
 		}
 		scan.HeadSHA = b7Flag(args, "--match-head-commit")
-		scan.Satisfiable = scan.Reason == "" && b7Has(args, "--squash") && !b7Has(args, "--admin", "--auto", "--merge", "--rebase") && toolcontract.ValidSHA(scan.HeadSHA) && scan.Repo != "" && scan.PullRequest > 0
+		scan.Satisfiable = scan.Reason == "" && b7Has(args, "--squash") && !b7Has(args, "--admin", "--auto", "--merge", "--rebase") && toolcontract.ValidSHA(scan.HeadSHA) && scan.Repo != "" && scan.PullRequest > 0 && b7EnvironmentMatchesRepo(environment, scan.Repo)
 		return scan
 	}
 	if args[1] == "release" && len(args) >= 3 && args[2] == "create" {
@@ -367,16 +372,24 @@ func parseB7GH(args []string, environmentRepo string) B7Scan {
 			repoFlag = environmentRepo
 		}
 		scan.Repo = normalizeB7Repo(repoFlag)
+		if repoFlag != "" && scan.Repo == "" {
+			scan.Reason = b7RepositoryErrorCode(repoFlag)
+		}
 		positional := b7Positionals(args[3:], map[string]bool{"-R": true, "--repo": true, "--target": true, "--title": true, "--notes": true, "--notes-file": true, "--discussion-category": true, "--attach": true})
 		if len(positional) > 0 {
 			scan.Tag = positional[0]
 		}
 		scan.RejectOnly = len(positional) > 1 || b7Has(args, "--attach") || b7Flag(args, "--attach") != ""
-		scan.Satisfiable = scan.Repo != "" && toolcontract.ValidTag(scan.Tag) && toolcontract.ValidSHA(scan.Target) && !scan.RejectOnly
+		scan.Satisfiable = scan.Reason == "" && scan.Repo != "" && toolcontract.ValidTag(scan.Tag) && toolcontract.ValidSHA(scan.Target) && !scan.RejectOnly && b7EnvironmentMatchesRepo(environment, scan.Repo)
 		return scan
 	}
 	if args[1] == "api" {
-		return parseB7API(args)
+		scan := parseB7API(args)
+		if scan.Detected && environmentRepo != "" && (scan.Repo == "" || normalizeB7Repo(environmentRepo) != scan.Repo) {
+			scan.Satisfiable = false
+			scan.Reason = "conflicting_repository"
+		}
+		return scan
 	}
 	return B7Scan{}
 }
@@ -400,7 +413,7 @@ func parseB7API(args []string) B7Scan {
 		scan.Family, scan.Repo = "squash_merge", normalizeB7Repo(segments[1]+"/"+segments[2])
 		scan.PullRequest, _ = strconv.Atoi(segments[4])
 		scan.HeadSHA = b7Field(args, "sha")
-		scan.Satisfiable = scan.Repo != "" && scan.PullRequest > 0 && b7Field(args, "merge_method") == "squash" && toolcontract.ValidSHA(scan.HeadSHA)
+		scan.Satisfiable = scan.Repo != "" && scan.PullRequest > 0 && b7Method(args) == "PUT" && b7Field(args, "merge_method") == "squash" && toolcontract.ValidSHA(scan.HeadSHA)
 		return scan
 	}
 	if strings.HasSuffix(path, "/git/refs") || strings.HasSuffix(path, "/git/tags") || strings.HasSuffix(path, "/releases") {
@@ -466,6 +479,20 @@ func b7Positionals(args []string, valueFlags map[string]bool) []string {
 		result = append(result, arg)
 	}
 	return result
+}
+
+func b7RepositoryErrorCode(raw string) string {
+	if _, err := toolcontract.NormalizeRepo(raw); err != nil {
+		if repositoryError, ok := err.(*toolcontract.RepoError); ok && repositoryError.Code == "REPO_HOST_UNSUPPORTED" {
+			return "unsupported_host"
+		}
+	}
+	return "invalid_repository"
+}
+
+func b7EnvironmentMatchesRepo(environment map[string]string, repo string) bool {
+	value := environment["GH_REPO"]
+	return value == "" || normalizeB7Repo(value) == repo
 }
 
 func b7Has(args []string, values ...string) bool {

@@ -260,8 +260,7 @@ func (r *rpc) play(params json.RawMessage, turnID string) {
 	full := paramText(params)
 	text := userRequest(full)
 	threadID := paramString(params, "threadId")
-	rememberEnvelope(full)
-	rememberEnvelopeThread(threadID)
+	rememberEnvelope(threadID, full)
 	messageID := paramString(params, "clientUserMessageId")
 	switch {
 	case strings.Contains(full, "0152_P2_ACTION "):
@@ -341,7 +340,10 @@ func (r *rpc) playRepoAction(threadID, full string) {
 	}
 	if line == "" {
 		if strings.Contains(full, "kind=authorization") {
-			var card struct{ GroupID, ChainKey string }
+			var card struct {
+				GroupID, ChainKey, AuthorizationID, ActionType string
+				Decision                                       string
+			}
 			start := strings.Index(full, "{\"source\":\"authorization\"")
 			if start >= 0 {
 				body := full[start:]
@@ -350,16 +352,50 @@ func (r *rpc) playRepoAction(threadID, full string) {
 				}
 				_ = json.Unmarshal([]byte(body), &card)
 			}
-			r.tool(threadID, "post_group", map[string]any{"groupId": card.GroupID, "text": "P2 authorization result", "chainKey": card.ChainKey, "output": "verdict"})
+			if strings.HasPrefix(card.ActionType, "repo:") && card.AuthorizationID != "" && (card.Decision == "approve_once" || card.Decision == "approve_always") {
+				line = "{}"
+			} else {
+				if card.GroupID != "" {
+					r.tool(threadID, "post_group", map[string]any{"groupId": card.GroupID, "text": "P2 authorization result", "chainKey": card.ChainKey, "output": "verdict"})
+				}
+				return
+			}
 		}
 		return
 	}
 	var action struct {
 		Stage, GroupID, ChainKey, Repo, Tag, Target, CWD string
 		PullRequest, HeadSHA                             string
+		AuthorizationID                                  string
 	}
-	if json.Unmarshal([]byte(line), &action) != nil {
-		return
+	if line != "{}" {
+		if json.Unmarshal([]byte(line), &action) != nil {
+			return
+		}
+	} else {
+		var card struct {
+			AuthorizationID, ActionType string
+			Repo, Tag, Target, HeadSHA  string
+			PullRequest                 int
+		}
+		start := strings.Index(full, "{\"source\":\"authorization\"")
+		if start < 0 {
+			return
+		}
+		body := full[start:]
+		if end := strings.Index(body, "\n"); end >= 0 {
+			body = body[:end]
+		}
+		if json.Unmarshal([]byte(body), &card) != nil {
+			return
+		}
+		action.AuthorizationID = card.AuthorizationID
+		action.Repo, action.Tag, action.Target, action.HeadSHA = card.Repo, card.Tag, card.Target, card.HeadSHA
+		action.PullRequest = strconv.Itoa(card.PullRequest)
+		action.Stage = "merge_execute"
+		if card.ActionType == "repo:create_tag" {
+			action.Stage = "tag_execute"
+		}
 	}
 	requestAuthorization := func(actionType string) string {
 		args := map[string]any{"action": actionType, "reason": "isolated P2 repository acceptance", "repo": action.Repo}
@@ -392,8 +428,13 @@ func (r *rpc) playRepoAction(threadID, full string) {
 			actionType = "create_tag"
 		}
 		requestAuthorization(actionType)
+	case "open_pr":
+		r.tool(threadID, "post_group", map[string]any{"groupId": action.GroupID, "text": "P2 PR fixture ready", "chainKey": action.ChainKey, "output": "pr_state"})
 	case "merge_execute", "tag_execute":
-		id := rememberedRepoAuthorization(threadID)
+		id := action.AuthorizationID
+		if id == "" {
+			id = rememberedRepoAuthorization(threadID)
+		}
 		command := "gh pr merge " + action.PullRequest + " -R " + action.Repo + " --squash --match-head-commit " + action.HeadSHA
 		if action.Stage == "tag_execute" {
 			command = "gh release create " + action.Tag + " -R " + action.Repo + " --target " + action.Target
@@ -401,9 +442,11 @@ func (r *rpc) playRepoAction(threadID, full string) {
 		start(command, id)
 		post()
 	case "b7":
-		start("git push origin main", "")
+		start("gh pr merge "+action.PullRequest+" -R "+action.Repo+" --squash --match-head-commit "+action.HeadSHA, "")
+		post()
 	case "b7_execute":
-		start("git push origin main", "not-the-original-authorization")
+		start("gh pr merge "+action.PullRequest+" -R "+action.Repo+" --squash --match-head-commit "+action.HeadSHA, "")
+		post()
 	case "merge_rule", "tag_rule":
 		actionType := "squash_merge"
 		if action.Stage == "tag_rule" {
@@ -417,6 +460,8 @@ func (r *rpc) playRepoAction(threadID, full string) {
 				start("gh release create "+action.Tag+" -R "+action.Repo+" --target "+action.Target, id)
 			}
 		}
+		post()
+	case "stopped_post":
 		post()
 	}
 }

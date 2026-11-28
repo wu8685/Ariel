@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -108,33 +109,40 @@ func Test0152P2RuleIssuedAuthorizationPersisted(t *testing.T) {
 }
 
 func Test0152P2ConcurrentClaimForwardsOnce(t *testing.T) {
-	store, ctx := newAuthorizationFixture(t)
-	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
-	a := approvedRepoAuthorization(t, store, &now, "auth-concurrent")
+	fixture := newPolicyFixture(t, "full")
+	now := fixture.clock.Now()
+	a := Authorization{ID: "auth-concurrent", AssistantID: fixture.id, ActionJSON: string(mustJSON(FrozenAction{Tool: "request_authorization", ActionType: "repo:squash_merge", Repo: "owner/repo", PullRequest: 27, HeadSHA: fixtureSHA, Arguments: []byte(`{}`)})), ActionHash: randomID("hash"), RulesHit: "[]", Status: "approved", Kind: "decision", IssuedBy: "card", Decision: "approve_once", ActionType: "repo:squash_merge", Repo: "owner/repo", PullRequest: 27, HeadSHA: fixtureSHA, ExpiresAt: now.Add(30 * time.Minute), ExpiresAtMS: now.Add(30 * time.Minute).UnixMilli()}
+	if err := fixture.module.store.InsertAuthorization(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
 	var successes, used, forwards atomic.Int32
 	var wg sync.WaitGroup
 	for range 32 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			err := store.ClaimAuthorization(ctx, "assistant-a", a.ID, RepoObject{ActionType: a.ActionType, Repo: a.Repo, PullRequest: a.PullRequest, HeadSHA: a.HeadSHA}, randomID("claim"), "start_task")
-			switch {
-			case err == nil:
+			result := fixture.startMerge(a.ID)
+			switch result.Code {
+			case "":
+				if !result.Success {
+					t.Errorf("claim result=%+v", result)
+					return
+				}
 				successes.Add(1)
-				forwards.Add(1)
-			case errors.Is(err, ErrAuthorizationConsumed):
+			case "AUTHORIZATION_USED":
 				used.Add(1)
 			default:
-				t.Errorf("claim err=%v", err)
+				t.Errorf("claim result=%+v", result)
 			}
 		}()
 	}
 	wg.Wait()
+	forwards.Store(int32(len(fixture.bridge.callsTo("thread.bootstrap"))))
 	if successes.Load() != 1 || used.Load() != 31 || forwards.Load() != 1 {
 		t.Fatalf("success=%d used=%d forwards=%d", successes.Load(), used.Load(), forwards.Load())
 	}
 	var rows int
-	if err := store.db.QueryRow(`SELECT COUNT(*) FROM authorizations WHERE id=? AND status='used'`, a.ID).Scan(&rows); err != nil || rows != 1 {
+	if err := fixture.module.store.db.QueryRow(`SELECT COUNT(*) FROM authorizations WHERE id=? AND status='used'`, a.ID).Scan(&rows); err != nil || rows != 1 {
 		t.Fatalf("used rows=%d err=%v", rows, err)
 	}
 }
@@ -179,20 +187,35 @@ func Test0152P2ClaimConditions(t *testing.T) {
 }
 
 func Test0152P2ClaimBeforeForward(t *testing.T) {
-	store, ctx := newAuthorizationFixture(t)
-	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
-	a := approvedRepoAuthorization(t, store, &now, "auth-before-forward")
-	var usedBeforeForward bool
-	if err := store.ClaimAuthorization(ctx, "assistant-a", a.ID, RepoObject{ActionType: a.ActionType, Repo: a.Repo, PullRequest: a.PullRequest, HeadSHA: a.HeadSHA}, "claim-forward", "start_task"); err != nil {
-		t.Fatal(err)
-	}
-	stored, _ := store.Authorization(ctx, "assistant-a", a.ID)
-	usedBeforeForward = stored.Status == "used" && stored.UsedAtMS != nil
-	if !usedBeforeForward {
-		t.Fatalf("claim was not durable before Forward: %+v", stored)
-	}
-	if err := store.ReleaseAuthorization(ctx, "assistant-a", a.ID, "claim-forward", now); err != nil {
-		t.Fatal(err)
+	for _, code := range []string{"", "DEVICE_OFFLINE", "OUTCOME_UNKNOWN"} {
+		t.Run(map[string]string{"": "accepted", "DEVICE_OFFLINE": "offline", "OUTCOME_UNKNOWN": "unknown"}[code], func(t *testing.T) {
+			fixture := newPolicyFixture(t, "full")
+			now := fixture.clock.Now()
+			a := approvedRepoAuthorization(t, fixture.module.store, &now, "auth-before-forward")
+			fixture.bridge.beforeForward = func(method string) {
+				stored, err := fixture.module.store.Authorization(context.Background(), fixture.id, a.ID)
+				if err != nil || stored.Status != "used" || stored.UsedAtMS == nil {
+					t.Errorf("claim was not durable before Forward: %+v, %v", stored, err)
+				}
+			}
+			fixture.bridge.bootstrapCode = code
+			result := fixture.startMerge(a.ID)
+			stored, _ := fixture.module.store.Authorization(context.Background(), fixture.id, a.ID)
+			switch code {
+			case "":
+				if !result.Success || stored.Status != "used" {
+					t.Fatalf("accepted result=%+v stored=%+v", result, stored)
+				}
+			case "DEVICE_OFFLINE":
+				if result.Code != code || stored.Status != "approved" {
+					t.Fatalf("release result=%+v stored=%+v", result, stored)
+				}
+			default:
+				if result.Code != code || stored.Status != "used" {
+					t.Fatalf("nonrelease result=%+v stored=%+v", result, stored)
+				}
+			}
+		})
 	}
 }
 
@@ -224,6 +247,11 @@ func Test0152P2ReleaseWhitelist(t *testing.T) {
 			}
 			if stored.Status != want || ReleaseAllowed(test.code) != test.release {
 				t.Fatalf("status=%s releaseAllowed=%t", stored.Status, ReleaseAllowed(test.code))
+			}
+			if test.release {
+				if err := store.ClaimAuthorization(ctx, "assistant-a", a.ID, a.RepoObject(), randomID("claim"), "start_task"); err != nil {
+					t.Fatalf("released authorization cannot be claimed again: %v", err)
+				}
 			}
 		})
 	}

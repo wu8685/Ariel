@@ -58,6 +58,10 @@ func TestB7CommandParserTable(t *testing.T) {
 		"printf '%s' $(gh pr merge 27 -R owner/repo --squash --match-head-commit " + sha + ")",
 		"gh pr merge 27 --hostname git.example.com -R owner/repo --squash --match-head-commit " + sha,
 		"GH_HOST=git.example.com gh pr merge 27 -R owner/repo --squash --match-head-commit " + sha,
+		"GH_HOST=git.example.com git status",
+		"GH_REPO=owner/other gh api repos/owner/repo/pulls/27/merge -X PUT -f merge_method=squash -f sha=" + sha,
+		"gh api repos/owner/repo/pulls/27/merge -X GET -f merge_method=squash -f sha=" + sha,
+		"gh api repos/owner/repo/releases -X POST -f tag_name=v1 -f target_commitish=" + sha,
 		"gh release create v1 -R owner/repo --target " + sha + "; gh pr merge 27 -R owner/repo --squash --match-head-commit " + sha,
 		"cat <<'EOF'\ngh pr merge 27 -R owner/repo --squash --match-head-commit " + sha + "\nEOF",
 		"gh pr merge https://github.com/owner/repo/pull/27 -R owner/other --squash --match-head-commit " + sha,
@@ -94,6 +98,11 @@ func TestB7NaturalLanguageIntents(t *testing.T) {
 	for _, prompt := range []string{"merge sort", "tag the elements", "stagger", "merge", "tag", "release", "explain release engineering"} {
 		if ScanB7Prompt(prompt).Detected {
 			t.Errorf("false positive %q", prompt)
+		}
+	}
+	for _, prompt := range []string{"git merge topic", "git status --short", "gh pr view 27", "git tag --list"} {
+		if ScanB7Prompt(prompt).Detected {
+			t.Errorf("non-mutating or incomplete command false positive %q", prompt)
 		}
 	}
 }

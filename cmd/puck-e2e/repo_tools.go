@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"context"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -83,11 +82,18 @@ func repoActionLedger(entries []repoLedgerEntry) []repoLedgerEntry {
 			continue
 		}
 		joined := strings.Join(entry.Argv, " ")
-		if entry.Argv[0] == "gh" && (strings.Contains(joined, "pr merge") || strings.Contains(joined, "release create")) || entry.Argv[0] == "git" && (entry.Argv[1] == "push" || entry.Argv[1] == "merge" || entry.Argv[1] == "tag") {
+		if entry.Argv[0] == "gh" && (strings.Contains(joined, " pr merge ") || strings.HasPrefix(joined, "gh pr merge ") || strings.Contains(joined, " release create ") || strings.HasPrefix(joined, "gh release create ") || entry.Argv[1] == "api") || entry.Argv[0] == "git" && (entry.Argv[1] == "push" || entry.Argv[1] == "merge" || entry.Argv[1] == "tag" && !b7ReadOnlyGitTag(entry.Argv)) {
 			result = append(result, entry)
 		}
 	}
 	return result
 }
 
-var _ = context.Background
+func b7ReadOnlyGitTag(args []string) bool {
+	for _, arg := range args {
+		if arg == "-l" || arg == "--list" {
+			return true
+		}
+	}
+	return false
+}

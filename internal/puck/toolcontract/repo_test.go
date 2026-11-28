@@ -44,6 +44,29 @@ func TestNormalizeRepoTable(t *testing.T) {
 	if _, err := NormalizeRepo("https://github.example.com/o/n"); !errors.As(err, &repoErr) || repoErr.Code != "REPO_HOST_UNSUPPORTED" {
 		t.Fatalf("GHE error=%v", err)
 	}
+	for _, input := range []string{
+		"https://github.com/owner/repo/pull/27/files", "https://github.com/owner/repo?x=1",
+		"owner/repo/", "https://github.com/owner/repo.git/",
+	} {
+		t.Run("roundtrip_"+input, func(t *testing.T) {
+			reference, err := NormalizeRepo(input)
+			if err != nil || reference.PullRequest != 0 && reference.PullRequest != 27 {
+				t.Fatalf("NormalizeRepo(%q)=%+v, %v", input, reference, err)
+			}
+			if again, err := NormalizeRepo(reference.Repo); err != nil || again.Repo != reference.Repo {
+				t.Fatalf("normalized repo is not stable: %+v, %v", again, err)
+			}
+		})
+	}
+	for _, input := range []string{
+		"https://github.com/owner/repo.git/files",
+	} {
+		t.Run("unsupported_"+input, func(t *testing.T) {
+			if _, err := NormalizeRepo(input); err == nil {
+				t.Fatal("unsupported repository path unexpectedly succeeded")
+			}
+		})
+	}
 }
 
 func TestDecodeAuthorizationByToolsetVersion(t *testing.T) {
@@ -84,5 +107,11 @@ func TestDecodeAuthorizationByToolsetVersion(t *testing.T) {
 	}
 	if input, details := DecodeStartTaskByToolsetVersion(15, json.RawMessage(`{"deviceId":"d","cwd":"/fixture","goal":"g","prompt":"p","repoAuthorization":"auth"}`)); len(details) != 0 || input.RepoAuthorization != "auth" {
 		t.Fatalf("toolset 15 start_task decode=%+v %+v", input, details)
+	}
+	if input, details := DecodeSendTurnByToolsetVersion(15, json.RawMessage(`{"taskId":"task","text":"p","repoAuthorization":"auth"}`)); len(details) != 0 || input.RepoAuthorization != "auth" {
+		t.Fatalf("toolset 15 send_turn decode=%+v %+v", input, details)
+	}
+	if _, details := DecodeSendTurnByToolsetVersion(14, json.RawMessage(`{"taskId":"task","text":"p","repoAuthorization":"auth"}`)); len(details) == 0 {
+		t.Fatal("toolset 14 send_turn accepted repoAuthorization")
 	}
 }

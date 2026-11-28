@@ -38,6 +38,7 @@ type fakeModuleBridge struct {
 	snapshots         map[string]map[string]any
 	turnSeq           int
 	turnIDs           []string
+	beforeForward     func(method string)
 }
 
 func (f *fakeModuleBridge) Devices() []map[string]any {
@@ -75,10 +76,16 @@ func (f *fakeModuleBridge) emitThread(deviceID, threadID string, snapshot map[st
 }
 func (f *fakeModuleBridge) Forward(_ context.Context, origin relay.Origin, deviceID string, method string, params json.RawMessage) relay.PuckResponse {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.calls = append(f.calls, method)
 	f.params = append(f.params, append(json.RawMessage(nil), params...))
 	f.origins = append(f.origins, origin)
+	before := f.beforeForward
+	f.mu.Unlock()
+	if before != nil {
+		before(method)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if method == "puck.brain.ensure" {
 		if f.ensureFailures > 0 {
 			f.ensureFailures--

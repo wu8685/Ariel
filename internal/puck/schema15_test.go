@@ -155,6 +155,23 @@ func TestSchemaFreshEqualsMigrated15(t *testing.T) {
 func TestMigrate14To15FaultInjection(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "count.db")
 	createSchema14Fixture(t, path)
+	seedMigrationData := func(path string) {
+		db, err := sql.Open("sqlite", "file:"+path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if _, err := db.Exec(`INSERT INTO assistants(id,name,brain_device_id,brain_cwd,toolset_version,allowed_scope,policy,status,created_at,updated_at) VALUES('assistant-a','A','brain','/brain',14,'{}','{}','ready','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO authorization_rules VALUES('rule-a','assistant-a','request_authorization:deploy','exec-a','/work','2026-01-01T00:00:00Z')`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO authorizations(id,assistant_id,action_json,action_hash,rules_hit,status,expires_at,created_at) VALUES('auth-a','assistant-a','{"tool":"request_authorization"}','hash-a','[]','pending','2026-11-28T12:00:00Z','2026-01-01T00:00:00Z')`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedMigrationData(path)
 	last := 0
 	for step := 1; ; step++ {
 		migrationFaultAfterStep = step
@@ -173,7 +190,8 @@ func TestMigrate14To15FaultInjection(t *testing.T) {
 		t.Run(fmt.Sprintf("step_%d", step), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "fault.db")
 			createSchema14Fixture(t, path)
-			before := rawSchemaSnapshot(t, path)
+			seedMigrationData(path)
+			before := rawSchemaAndDataSnapshot(t, path)
 			migrationFaultAfterStep = step
 			_, err := OpenStore(path)
 			migrationFaultAfterStep = 0
@@ -188,10 +206,12 @@ func TestMigrate14To15FaultInjection(t *testing.T) {
 			if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 14 {
 				t.Fatalf("version=%d err=%v", version, err)
 			}
-			if after := rawSchemaSnapshot(t, db); before != after {
+			if after := rawSchemaAndDataSnapshot(t, path); before != after {
 				t.Fatalf("migration rolled back partially at step %d/%d", step, last)
 			}
-			db.Close()
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
 			store, err := OpenStore(path)
 			if err != nil {
 				t.Fatal(err)
@@ -199,6 +219,42 @@ func TestMigrate14To15FaultInjection(t *testing.T) {
 			store.Close()
 		})
 	}
+}
+
+func rawSchemaAndDataSnapshot(t *testing.T, path string) string {
+	t.Helper()
+	return rawSchemaSnapshot(t, path) + rowsSnapshot(t, path, `SELECT id,assistant_id,action_type,device_id,cwd_root,created_at FROM authorization_rules ORDER BY id`) + rowsSnapshot(t, path, `SELECT id,assistant_id,action_json,action_hash,rules_hit,status,expires_at,COALESCE(decided_at,''),created_at FROM authorizations ORDER BY id`)
+}
+
+func rowsSnapshot(t *testing.T, path, query string) string {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := db.Query(query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	columns, _ := rows.Columns()
+	values := make([]any, len(columns))
+	pointers := make([]any, len(columns))
+	for index := range values {
+		pointers[index] = &values[index]
+	}
+	var result strings.Builder
+	for rows.Next() {
+		if err := rows.Scan(pointers...); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(&result, "%v\n", values)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return result.String()
 }
 
 func rawSchemaSnapshot(t *testing.T, source any) string {

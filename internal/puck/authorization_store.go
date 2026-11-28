@@ -43,7 +43,7 @@ func (s *Store) ClaimAuthorization(ctx context.Context, assistantID, authorizati
 		return ErrAuthorizationConsumed
 	}
 	if expires <= now.UnixMilli() {
-		return ErrAuthorizationExpired
+		return AuthorizationCodedError{Code: "AUTHORIZATION_EXPIRED"}
 	}
 	result, err := s.db.ExecContext(ctx, `UPDATE authorizations SET status='used',used_at=?,used_at_ms=?,claim_token=?,claimed_tool=?
 		WHERE id=? AND assistant_id=? AND status='approved' AND used_at IS NULL AND expires_at_ms>?
