@@ -30,9 +30,11 @@ type shellToken struct {
 func ScanB7Prompt(prompt string) B7Scan {
 	commands, unparseable := shellCommandsForB7(prompt)
 	if unparseable {
-		return B7Scan{Detected: true, Family: "squash_merge", Reason: "unparseable"}
+		if b7PotentialCommandText(prompt) {
+			return B7Scan{Detected: true, Family: "squash_merge", Reason: "unparseable"}
+		}
 	}
-	if strings.Contains(prompt, "<<") {
+	if strings.Contains(prompt, "<<") && b7PotentialCommandText(prompt) {
 		return B7Scan{Detected: true, Family: "squash_merge", Reason: "here_document"}
 	}
 	var scans []B7Scan
@@ -84,6 +86,17 @@ func ScanB7Prompt(prompt string) B7Scan {
 		return B7Scan{Detected: true, Family: "create_tag", Reason: "natural_language"}
 	}
 	return B7Scan{}
+}
+
+func b7PotentialCommandText(prompt string) bool {
+	for _, field := range strings.FieldsFunc(strings.ToLower(prompt), func(char rune) bool {
+		return !unicode.IsLetter(char) && !unicode.IsDigit(char) && char != '-' && char != '_'
+	}) {
+		if field == "gh" || field == "git" {
+			return true
+		}
+	}
+	return false
 }
 
 func shellCommandsForB7(input string) ([][]shellToken, bool) {

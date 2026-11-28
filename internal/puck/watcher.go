@@ -660,10 +660,16 @@ func (m *Module) deliverAuthorizationWakeLocked(ctx context.Context, wake BrainW
 	request := mustJSON(map[string]any{"assistantId": assistant.ID, "threadId": assistant.BrainThreadID, "clientMessageId": newUUID(), "text": authorizationEnvelope(assistant, auth), "model": assistant.BrainModel, "effort": assistant.BrainReasoning})
 	result := m.startBrainTurnTriggered(ctx, assistant, request, "event")
 	if result.Error != nil || result.Outcome != "accepted" {
-		if m.expireBeforeAuthorizationRequeueForTest {
+		if m.expireBeforeAuthorizationRequeue {
 			m.clockAdvanceAuthorizationForTest(ctx, auth)
 		}
-		_, _ = m.store.db.ExecContext(ctx, `UPDATE brain_wakes SET not_before=? WHERE id=?`, nowText(m.now().Add(wakeGroupInterval)), wake.ID)
+		result, updateErr := m.store.db.ExecContext(ctx, `UPDATE brain_wakes SET not_before=? WHERE id=?`, nowText(m.now().Add(wakeGroupInterval)), wake.ID)
+		if updateErr == nil {
+			affected, _ := result.RowsAffected()
+			if affected == 0 {
+				m.pumpLocked(ctx, wake.AssistantID)
+			}
+		}
 		return false
 	}
 	turnID, _ := result.Data["turnId"].(string)

@@ -36,41 +36,41 @@ const (
 )
 
 type Module struct {
-	store                                   *Store
-	bridge                                  Orchestrator
-	supervisor                              *Supervisor
-	tools                                   *pucktools.Handler
-	rootCtx                                 context.Context
-	cancel                                  context.CancelFunc
-	wg                                      sync.WaitGroup
-	watchWg                                 sync.WaitGroup
-	watchMu                                 sync.Mutex
-	watchCancel                             map[string]context.CancelFunc
-	watchClosed                             bool
-	wakeMu                                  sync.Mutex
-	turnMu                                  sync.Mutex
-	wakeClock                               WakeClock
-	wakeTimer                               WakeTimer
-	wakeAlarm                               chan wakeAlarm
-	wakeGeneration                          uint64
-	authorizationTimer                      WakeTimer
-	authorizationAlarm                      chan uint64
-	authorizationGeneration                 uint64
-	pendingMu                               sync.Mutex
-	pending                                 map[string]pendingBrainTurn
-	lostBrainTurns                          map[string]time.Time
-	toolCalls                               map[string][]observedToolCall
-	wakeSkips                               map[string][]observedWakeSkip
-	lifecycle                               sync.RWMutex
-	ackDelay                                time.Duration
-	acknowledge                             func(context.Context, string, string, string, string, string) error
-	acknowledgeGroup                        func(context.Context, string, string, string) error
-	now                                     func() time.Time
-	watchSnapshotReads                      atomic.Uint64
-	brainReadyOverrideForTest               *bool
-	holdAuthorizationWakeDeletionForTest    bool
-	expireBeforeAuthorizationRequeueForTest bool
-	advanceAuthorizationClockForTest        func()
+	store                                *Store
+	bridge                               Orchestrator
+	supervisor                           *Supervisor
+	tools                                *pucktools.Handler
+	rootCtx                              context.Context
+	cancel                               context.CancelFunc
+	wg                                   sync.WaitGroup
+	watchWg                              sync.WaitGroup
+	watchMu                              sync.Mutex
+	watchCancel                          map[string]context.CancelFunc
+	watchClosed                          bool
+	wakeMu                               sync.Mutex
+	turnMu                               sync.Mutex
+	wakeClock                            WakeClock
+	wakeTimer                            WakeTimer
+	wakeAlarm                            chan wakeAlarm
+	wakeGeneration                       uint64
+	authorizationTimer                   WakeTimer
+	authorizationAlarm                   chan uint64
+	authorizationGeneration              uint64
+	pendingMu                            sync.Mutex
+	pending                              map[string]pendingBrainTurn
+	lostBrainTurns                       map[string]time.Time
+	toolCalls                            map[string][]observedToolCall
+	wakeSkips                            map[string][]observedWakeSkip
+	lifecycle                            sync.RWMutex
+	ackDelay                             time.Duration
+	acknowledge                          func(context.Context, string, string, string, string, string) error
+	acknowledgeGroup                     func(context.Context, string, string, string) error
+	now                                  func() time.Time
+	watchSnapshotReads                   atomic.Uint64
+	brainReadyOverrideForTest            *bool
+	holdAuthorizationWakeDeletionForTest bool
+	expireBeforeAuthorizationRequeue     bool
+	advanceAuthorizationClockForTest     func()
 }
 
 type observedToolCall struct {
@@ -785,6 +785,7 @@ func (b toolBackend) Authorize(ctx context.Context, assistantID string, action p
 		}
 	}
 	frozen := FrozenAction{Tool: action.Tool, SourceMessageID: action.SourceMessageID, ActionType: actionType, DeviceID: arguments.DeviceID, CWD: filepath.Clean(arguments.CWD), Arguments: action.Arguments, B7: b7.Detected, Notice: B7CardNotice(arguments.Prompt)}
+	freezeAuthorizationGroupContext(b.module, assistantID, &frozen)
 	if b7.Detected {
 		frozen.Repo, frozen.PullRequest, frozen.HeadSHA, frozen.Tag, frozen.Target, frozen.RejectOnly = b7.Repo, b7.PullRequest, b7.HeadSHA, b7.Tag, b7.Target, b7.RejectOnly
 	}

@@ -95,7 +95,7 @@ func TestB7NaturalLanguageIntents(t *testing.T) {
 			t.Errorf("missed intent %q", prompt)
 		}
 	}
-	for _, prompt := range []string{"merge sort", "tag the elements", "stagger", "merge", "tag", "release", "explain release engineering"} {
+	for _, prompt := range []string{"merge sort", "tag the elements", "stagger", "merge", "tag", "release", "explain release engineering", "Please don't change the fixture", "It's a read-only review", "解释 shell 的 <、> 和 << 操作符", "What does $(echo value) mean?"} {
 		if ScanB7Prompt(prompt).Detected {
 			t.Errorf("false positive %q", prompt)
 		}

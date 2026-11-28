@@ -261,6 +261,22 @@ func Test0152P2AuthorizationFreezesGroupContext(t *testing.T) {
 	if auth.GroupID != group.ID || auth.ChainKey != "group:source" || auth.GroupMessageID != "group-message" {
 		t.Fatalf("frozen group=%+v", auth)
 	}
+	module.clearPending(assistant.ID)
+	assistant.ToolsetVersion = 15
+	module.setPending(assistant, "next-group-turn", "next-group-message", "next-group-response", module.now(), false, group.ID)
+	module.pendingMu.Lock()
+	pending = module.pending[assistant.ID]
+	pending.chainKey = "group:source"
+	module.pending[assistant.ID] = pending
+	module.pendingMu.Unlock()
+	result := module.tools.Execute(context.Background(), pucktools.Call{AssistantID: assistant.ID, SourceMessageID: "next-group-message", Tool: "request_authorization", Arguments: json.RawMessage(`{"action":"create_tag","reason":"fixture","repo":"owner/repo","tag":"v1","target":"` + fixtureSHA + `"}`)})
+	if result.AuthorizationID == "" {
+		t.Fatalf("tool request lost group context: %+v", result)
+	}
+	auth, _ = module.store.Authorization(context.Background(), assistant.ID, result.AuthorizationID)
+	if auth.GroupID != group.ID || auth.ChainKey != "group:source" || auth.GroupMessageID != "next-group-message" {
+		t.Fatalf("tool frozen group=%+v", auth)
+	}
 }
 
 func Test0152P2AuthorizationWakeOnStoppedChain(t *testing.T) {

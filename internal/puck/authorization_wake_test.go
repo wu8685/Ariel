@@ -285,6 +285,12 @@ func Test0152P2ExpiryAfterAcceptedTurnBeforeWakeDelete(t *testing.T) {
 	fixture.module.setBrainReadyForTest(true)
 	id, _ := fixture.authorize(t, `{"action":"squash_merge","reason":"fixture","repo":"owner/repo","pullRequest":27,"headSha":"`+fixtureSHA+`"}`)
 	fixture.module.holdAuthorizationWakeDeletionForTest = true
+	fixture.module.advanceAuthorizationClockForTest = func() {
+		fixture.clock.advance(fixture.clock.Now().Add(authorizationUseTTL + time.Millisecond))
+		if err := fixture.module.expireDueAuthorizations(context.Background()); err != nil {
+			t.Error(err)
+		}
+	}
 	if err := fixture.decideJSON(mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": id, "decision": "approve_once"})); err != nil {
 		t.Fatal(err)
 	}
@@ -305,16 +311,32 @@ func Test0152P2ExpiryDuringInFlightRejectedTurn(t *testing.T) {
 	id, _ := fixture.authorize(t, `{"action":"squash_merge","reason":"fixture","repo":"owner/repo","pullRequest":27,"headSha":"`+fixtureSHA+`"}`)
 	fixture.bridge.turnFailures = 1
 	fixture.bridge.turnFailureCode = "PUCK_UNAVAILABLE"
-	fixture.module.expireBeforeAuthorizationRequeueForTest = true
+	fixture.module.expireBeforeAuthorizationRequeue = true
+	fixture.module.advanceAuthorizationClockForTest = func() {
+		fixture.clock.advance(fixture.clock.Now().Add(authorizationUseTTL + time.Millisecond))
+		if err := fixture.module.expireDueAuthorizations(context.Background()); err != nil {
+			t.Error(err)
+		}
+	}
 	if err := fixture.decideJSON(mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": id, "decision": "approve_once"})); err != nil {
 		t.Fatal(err)
 	}
-	fixture.clock.advance(fixture.clock.Now().Add(31 * time.Minute))
-	if err := fixture.module.expireDueAuthorizations(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if fixture.wakeCount(t, "approve_once") != 0 || fixture.wakeCount(t, "expired") != 1 {
+	if fixture.wakeCount(t, "approve_once") != 0 || fixture.wakeCount(t, "expired") != 0 {
 		t.Fatal("rejected in-flight approval was reinserted")
+	}
+	if got := len(fixture.bridge.callsTo("puck.brain.turn.start")); got != 1 {
+		t.Fatalf("rejected approval starts=%d want=1", got)
+	}
+	wake := BrainWake{ID: "expired-delivery-fixture", AssistantID: fixture.id, TaskKey: "authorization:" + id + ":expired"}
+	fixture.module.wakeMu.Lock()
+	delivered := fixture.module.deliverAuthorizationWakeLocked(context.Background(), wake)
+	fixture.module.wakeMu.Unlock()
+	if !delivered {
+		t.Fatal("expired result was not delivered")
+	}
+	starts := fixture.bridge.callsTo("puck.brain.turn.start")
+	if len(starts) != 2 || !strings.Contains(starts[1], `"decision":"expired"`) {
+		t.Fatalf("subsequent wake did not reload expired state: starts=%d", len(starts))
 	}
 }
 

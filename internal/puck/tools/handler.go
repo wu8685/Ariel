@@ -1099,7 +1099,7 @@ func (h *Handler) finishTask(ctx context.Context, call Call) ToolResult {
 }
 
 func (h *Handler) requestAuthorization(ctx context.Context, call Call) ToolResult {
-	id, err := h.backend.Authorize(ctx, call.AssistantID, Action{Tool: call.Tool, Arguments: call.Arguments})
+	id, err := h.backend.Authorize(ctx, call.AssistantID, Action{Tool: call.Tool, SourceMessageID: call.SourceMessageID, Arguments: call.Arguments})
 	if err != nil && !errors.Is(err, ErrAuthorizationRequired) {
 		code := "PUCK_UNAVAILABLE"
 		var repoErr *toolcontract.RepoError
