@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -82,20 +83,29 @@ func transportError(err error) bool {
 		return false
 	}
 	text := err.Error()
-	return strings.Contains(text, "closed network connection") || strings.Contains(text, "broken pipe") || strings.Contains(text, "use of closed") || strings.Contains(text, "connection reset") || strings.Contains(text, "websocket: close")
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || strings.Contains(text, "closed network connection") || strings.Contains(text, "broken pipe") || strings.Contains(text, "use of closed") || strings.Contains(text, "connection reset") || strings.Contains(text, "websocket: close")
 }
 
-func (c *client) callOnce(ctx context.Context, method, deviceID string, params any, _ time.Duration) (map[string]any, error) {
+func (c *client) callOnce(ctx context.Context, method, deviceID string, params any, timeout time.Duration) (map[string]any, error) {
 	c.seq++
 	requestID := fmt.Sprintf("00000000-0000-4000-8000-%012d", c.seq)
-	// A cancelled read context closes the websocket. Keep the run context so
-	// one slow call cannot make the next call fail with a transport error.
 	if err := wsjson.Write(ctx, c.conn, map[string]any{
 		"type": "request", "v": 1, "requestId": requestID, "deviceId": deviceID, "method": method, "params": params,
 	}); err != nil {
 		return nil, err
 	}
-	return c.read(ctx, requestID)
+	callCtx := ctx
+	cancel := func() {}
+	if timeout > 0 {
+		callCtx, cancel = context.WithTimeout(ctx, timeout)
+	}
+	defer cancel()
+	response, err := c.read(callCtx, requestID)
+	if err != nil && callCtx.Err() != nil && ctx.Err() == nil {
+		c.conn.CloseNow()
+		return nil, callCtx.Err()
+	}
+	return response, err
 }
 
 func (c *client) read(ctx context.Context, requestID string) (map[string]any, error) {

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func createSchema14Fixture(t *testing.T, path string) {
@@ -89,11 +90,12 @@ func TestMigrate14To15PreservesRulesAndEnforcesCheck(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	store, err := OpenStore(path)
+	module, err := NewModuleWithClock(filepath.Dir(path), &fakeModuleBridge{}, &fixtureWakeClock{at: time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer store.Close()
+	defer module.Close()
+	store := module.store
 	var version, count, used, expired int
 	if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 15 {
 		t.Fatalf("version=%d err=%v", version, err)
@@ -347,5 +349,13 @@ func TestMigrate14To15ExpiresInFlightAuthorizations(t *testing.T) {
 	var unrelatedWakes int
 	if err := store.db.QueryRow(`SELECT COUNT(*) FROM brain_wakes WHERE task_key IN ('authorization:already-expired-decision:expired','authorization:deleted-decision:expired')`).Scan(&unrelatedWakes); err != nil || unrelatedWakes != 0 {
 		t.Fatalf("preexisting or deleted decision wakes=%d err=%v", unrelatedWakes, err)
+	}
+	var retained int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM brain_wakes WHERE task_key IN ('authorization:pending-decision:expired','authorization:approved-decision:expired')`).Scan(&retained); err != nil || retained != 2 {
+		t.Fatalf("migration expiry was not persisted: wakes=%d err=%v", retained, err)
+	}
+	var duplicateExpiryWakes int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM brain_wakes WHERE task_key LIKE 'authorization:%:expired' AND summary='pending_expired'`).Scan(&duplicateExpiryWakes); err != nil || duplicateExpiryWakes != 0 {
+		t.Fatalf("startup rewrote migrated decisions: wakes=%d err=%v", duplicateExpiryWakes, err)
 	}
 }

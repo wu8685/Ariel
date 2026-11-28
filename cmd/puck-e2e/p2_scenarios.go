@@ -153,7 +153,7 @@ func (r *runner) p2Decide(bot, id, decision string) error {
 	if err := r.client.reconnect(r.ctx); err != nil {
 		return err
 	}
-	response, err := r.client.call(r.ctx, "puck.authorization.decide", "relay", map[string]any{"assistantId": bot, "authorizationId": id, "decision": decision}, r.step)
+	response, err := r.client.call(r.ctx, "puck.authorization.decide", "relay", map[string]any{"assistantId": bot, "authorizationId": id, "decision": decision}, 10*time.Second)
 	if err != nil {
 		return err
 	}
@@ -237,6 +237,13 @@ func sameP2Workspace(actual, expected string) bool {
 
 func (r *runner) scenarioP2LaurenFlow() ScenarioResult {
 	id, name := "0152-P2-LaurenFlow", "isolated repository authorization flow"
+	fail := func(checks []Check, check string, err error) ScenarioResult {
+		detail := ""
+		if err != nil {
+			detail = err.Error()
+		}
+		return passResult(id, name, append(checks, Check{Name: check, Detail: detail}))
+	}
 	dev, err := r.newNamedP2Bot("Dev-P2")
 	if err != nil {
 		return passResult(id, name, []Check{{Name: "dev-fixture"}})
@@ -305,7 +312,10 @@ func (r *runner) scenarioP2LaurenFlow() ScenarioResult {
 		return passResult(id, name, append(checks, Check{Name: "second-tag-still-card"}))
 	}
 	checks = append(checks, Check{Name: "second-tag-still-card", Pass: secondTagID != tagID})
-	if err := r.p2Decide(qa, secondTagID, "reject"); err != nil || !r.p2WaitAuth(qa, "pending", 0) {
+	if err := r.p2Decide(qa, secondTagID, "reject"); err != nil {
+		return fail(checks, "second-tag-rejected", err)
+	}
+	if !r.p2WaitAuth(qa, "pending", 0) {
 		return passResult(id, name, append(checks, Check{Name: "second-tag-rejected"}))
 	}
 	var ruleID string
