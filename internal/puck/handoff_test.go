@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/wu8685/Ariel/internal/puck/toolcontract"
 	pucktools "github.com/wu8685/Ariel/internal/puck/tools"
 	"github.com/wu8685/Ariel/internal/relay"
 )
@@ -90,15 +89,6 @@ func TestWatchedConclusionTravelsWithTheNextStartTask(t *testing.T) {
 	if strings.Count(bootstrapCalls(bridge), "x") != 1 {
 		t.Fatalf("bootstrap calls=%d", strings.Count(bootstrapCalls(bridge), "x"))
 	}
-}
-
-func toolRejectionMentions(details []toolcontract.FieldError, field, reason string) bool {
-	for _, detail := range details {
-		if detail.Field == field && strings.Contains(detail.Reason, reason) {
-			return true
-		}
-	}
-	return false
 }
 
 func TestIncludeMessagesAttachesSessionWithoutDumpingTheMessage(t *testing.T) {
@@ -277,7 +267,7 @@ func TestSendTurnRetryKeepsThePackWithoutRepeatingTheThread(t *testing.T) {
 	rejected := module.tools.Execute(ctx, pucktools.Call{AssistantID: assistantID, Tool: "send_turn", Arguments: mustJSON(map[string]any{
 		"taskId": "task-live", "threadId": target, "text": "继续看引用", "riskTags": []string{},
 	})})
-	if rejected.Success || rejected.Code != "INVALID_ARGUMENT" || !toolRejectionMentions(rejected.Details, "taskId", "mutually exclusive") {
+	if rejected.Success || rejected.Code != "INVALID_ARGUMENT" || !strings.Contains(rejected.Message, "taskId:") || !strings.Contains(rejected.Message, "mutually exclusive") {
 		t.Fatalf("rejection=%+v", rejected)
 	}
 	sent := module.Handle(ctx, "puck.message.send", mustJSON(map[string]any{"assistantId": assistantID, "clientMessageId": "user-retry", "text": "请对刚才的执行任务调用一次 send_turn，text 只写继续看引用。"}))

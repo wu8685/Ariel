@@ -341,7 +341,7 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 	}
-	if version < 14 {
+	if version < 14 && targetVersion >= 14 {
 		if err := migrateGroupRelay(ctx, tx); err != nil {
 			return err
 		}

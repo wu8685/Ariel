@@ -48,7 +48,7 @@ func Test0152P2ExecutionGuardRequiresRepoAuthorization(t *testing.T) {
 			if err := fixture.module.store.UpsertTask(context.Background(), Task{ID: taskID, AssistantID: fixture.id, DeviceID: "exec-a", CWD: "/work", NativeThreadID: "thread-old", Goal: "g", Status: "review"}); err != nil {
 				t.Fatal(err)
 			}
-			arguments := map[string]any{"deviceId": "exec-a", "cwd": "/work/retarget", "goal": "g", "prompt": "gh pr merge 27 -R owner/repo --squash --match-head-commit " + fixtureSHA}
+			arguments := map[string]any{"clientTaskId": taskID, "deviceId": "exec-a", "cwd": "/work/retarget", "goal": "g", "prompt": "gh pr merge 27 -R owner/repo --squash --match-head-commit " + fixtureSHA}
 			if provided {
 				arguments["repoAuthorization"] = auth.ID
 			}
@@ -58,8 +58,13 @@ func Test0152P2ExecutionGuardRequiresRepoAuthorization(t *testing.T) {
 					t.Fatal("retarget did not claim and forward once")
 				}
 				repeated := fixture.execute(t, "start_task", mustJSON(arguments))
-				if !repeated.Success || len(fixture.bridge.callsTo("thread.bootstrap")) != 1 {
-					t.Fatal("existing task path executed the same request twice")
+				if repeated.Code != "AUTHORIZATION_USED" || repeated.AuthorizationID != auth.ID || len(fixture.bridge.callsTo("thread.bootstrap")) != 1 {
+					t.Fatal("used authorization was accepted on the existing task path")
+				}
+				delete(arguments, "repoAuthorization")
+				existing := fixture.execute(t, "start_task", mustJSON(arguments))
+				if !existing.Success || len(fixture.bridge.callsTo("thread.bootstrap")) != 1 {
+					t.Fatal("existing task path did not return the task without forwarding")
 				}
 			} else if result.Code != "AUTHORIZATION_REQUIRED" || len(fixture.bridge.callsTo("thread.bootstrap")) != 0 {
 				t.Fatal("retarget bypassed B7")

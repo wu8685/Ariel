@@ -16,6 +16,7 @@ func TestB7CommandParserTable(t *testing.T) {
 		"gh api -X PUT repos/owner/repo/pulls/27/merge -f merge_method=squash -f sha=" + sha,
 		"gh release create v0.3.0 -R owner/repo --target " + sha,
 		"gh api -X POST repos/owner/repo/git/refs -f ref=refs/tags/v0.3.0 -f sha=" + sha,
+		"gh pr merge 27 \\\n --repo owner/repo --squash \\\n --match-head-commit " + sha,
 	}
 	for _, prompt := range satisfiable {
 		t.Run("satisfiable_"+prompt, func(t *testing.T) {
@@ -73,6 +74,11 @@ func TestB7CommandParserTable(t *testing.T) {
 		"gh pr merge https://github.com/owner/repo/pull/27 -R owner/other --squash --match-head-commit " + sha,
 		"gh pr merge https://github.com/owner/repo/pull/27 28 -R owner/repo --squash --match-head-commit " + sha,
 		"gh pr merge 28 -R https://github.com/owner/repo/pull/27 --squash --match-head-commit " + sha,
+		"printf '%s' `git push origin main`",
+		"printf '%s' \"$(git push origin main)\"",
+		"gh pr merge 27 --hostname github.com -R owner/repo --squash --match-head-commit " + sha,
+		"gh api -X POST repos/owner/repo/git/refs -f ref=refs/heads/main -f sha=" + sha,
+		"gh pr merge 27 -R owner/repo --repo owner/other --squash --match-head-commit " + sha,
 	}
 	for _, prompt := range cardOnly {
 		t.Run("card_"+prompt, func(t *testing.T) {
@@ -85,6 +91,24 @@ func TestB7CommandParserTable(t *testing.T) {
 	attachment := ScanB7Prompt("gh release create v1 -R owner/repo --target " + sha + " --attach asset.zip")
 	if !attachment.RejectOnly {
 		t.Fatal("release attachments must only offer rejection")
+	}
+	for _, flag := range []string{"--notes", "--title"} {
+		scan := ScanB7Prompt("gh release create v1 -R owner/repo --target " + sha + " " + flag + " description")
+		if scan.RejectOnly {
+			t.Fatalf("%s metadata was mistaken for a release attachment", flag)
+		}
+	}
+	for _, prompt := range []string{
+		"gh pr merge 27 -R owner/repo --squash --match-head-commit " + sha + "; gh release create v1 asset.zip -R owner/repo --target " + sha,
+		"gh release create v1 -R owner/repo --target " + sha + "; gh release create v2 asset.zip -R owner/repo --target " + sha,
+	} {
+		if !ScanB7Prompt(prompt).RejectOnly {
+			t.Fatal("an attachment in a command sequence must prohibit approval")
+		}
+	}
+	uppercase := ScanB7Prompt("gh release create v1 -R owner/repo --target " + strings.ToUpper(sha))
+	if !uppercase.Satisfiable || uppercase.Target != sha {
+		t.Fatalf("SHA was not normalized: %+v", uppercase)
 	}
 	if !strings.Contains(B7CardNotice("gh release create v1 -R owner/repo --target "+sha), "发布正式 release") {
 		t.Fatal("release card lacks the publication warning")
@@ -108,7 +132,7 @@ func TestB7NaturalLanguageIntents(t *testing.T) {
 			t.Errorf("false positive %q", prompt)
 		}
 	}
-	for _, prompt := range []string{"git merge topic", "git status --short", "gh pr view 27", "git tag --list"} {
+	for _, prompt := range []string{"git merge topic", "git status --short", "gh pr view 27", "git tag --list", "gh api repos/owner/repo", "gh api -X GET repos/owner/repo/git/refs"} {
 		if ScanB7Prompt(prompt).Detected {
 			t.Errorf("non-mutating or incomplete command false positive %q", prompt)
 		}

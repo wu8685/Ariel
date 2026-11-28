@@ -295,15 +295,17 @@ func (h *Handler) startTask(ctx context.Context, call Call, authorized bool) Too
 	}
 	input, details := toolcontract.DecodeStartTaskByToolsetVersion(version, arguments)
 	if len(details) != 0 {
-		return codedInvalidArguments("start_task", call.Arguments, details)
+		return invalidArguments("invalid start_task arguments", details)
 	}
 	if call.SourceMessageID != "" {
 		input.ClientTaskID = stableTaskID(call.AssistantID, sourceKey)
 	} else if input.ClientTaskID == "" {
 		input.ClientTaskID = toolcontract.FillUUID("")
 	}
-	if result, blocked := h.terminalExecutionAuthorization(ctx, call.AssistantID, input.RepoAuthorization); blocked {
-		return result
+	if !authorized {
+		if result, blocked := h.terminalExecutionAuthorization(ctx, call.AssistantID, input.RepoAuthorization); blocked {
+			return result
+		}
 	}
 	if call.SourceMessageID != "" {
 		if existing, err := h.backend.TaskBySourceMessage(ctx, call.AssistantID, call.SourceMessageID); err == nil {
@@ -782,11 +784,13 @@ func (h *Handler) sendTurn(ctx context.Context, call Call, authorized bool) Tool
 	}
 	input, details := toolcontract.DecodeSendTurnByToolsetVersion(version, call.Arguments)
 	if len(details) != 0 {
-		return codedInvalidArguments("send_turn", call.Arguments, details)
+		return invalidArguments("invalid send_turn arguments", details)
 	}
 	input.ClientMessageID = toolcontract.FillUUID(input.ClientMessageID)
-	if result, blocked := h.terminalExecutionAuthorization(ctx, call.AssistantID, input.RepoAuthorization); blocked {
-		return result
+	if !authorized {
+		if result, blocked := h.terminalExecutionAuthorization(ctx, call.AssistantID, input.RepoAuthorization); blocked {
+			return result
+		}
 	}
 	deviceID, threadID := input.DeviceID, input.ThreadID
 	if deviceID != "" && threadID != "" {

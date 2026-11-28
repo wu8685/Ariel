@@ -68,6 +68,9 @@ func ScanB7Prompt(prompt string) B7Scan {
 	}
 	if len(scans) > 1 {
 		scan := scans[0]
+		for _, candidate := range scans[1:] {
+			scan.RejectOnly = scan.RejectOnly || candidate.RejectOnly
+		}
 		scan.Satisfiable = false
 		scan.Reason = "multiple_commands"
 		return scan
@@ -153,9 +156,14 @@ func shellCommandsForB7(input string) ([][]shellToken, bool) {
 			continue
 		}
 		if escaped {
-			token.WriteRune(char)
+			if char != '\n' {
+				token.WriteRune(char)
+			}
 			escaped = false
 			continue
+		}
+		if quote != '\'' && (char == '`' || quote == '"' && char == '$' && index+1 < len(runes) && runes[index+1] == '(') {
+			return nil, true
 		}
 		if quote != 0 {
 			if char == quote {
@@ -351,23 +359,29 @@ func parseB7GH(args []string, environment map[string]string) B7Scan {
 	environmentRepo := environment["GH_REPO"]
 	if args[1] == "pr" && len(args) >= 3 && args[2] == "merge" {
 		scan := B7Scan{Detected: true, Family: "squash_merge"}
-		linkPullRequest := 0
-		for index, arg := range args[3:] {
-			if index > 0 && (args[index+2] == "-R" || args[index+2] == "--repo") {
-				continue
-			}
-			if reference, err := toolcontract.NormalizeRepo(arg); err == nil && reference.PullRequest > 0 {
-				scan.Repo, linkPullRequest = reference.Repo, reference.PullRequest
-				break
-			}
+		positionals := b7Positionals(args[3:], map[string]bool{"-R": true, "--repo": true, "--match-head-commit": true, "--hostname": true, "--subject": true, "--body": true, "--body-file": true, "--author-email": true})
+		if len(positionals) != 1 {
+			return scan
+		}
+		if reference, err := toolcontract.NormalizeRepo(positionals[0]); err == nil && reference.PullRequest > 0 {
+			scan.Repo, scan.PullRequest = reference.Repo, reference.PullRequest
+		} else {
+			scan.PullRequest, _ = strconv.Atoi(positionals[0])
 		}
 		repoFlag := b7Flag(args[3:], "-R", "--repo")
 		if repoFlag == "" {
 			repoFlag = environmentRepo
 		}
-		flagRepo := normalizeB7Repo(repoFlag)
-		if repoFlag != "" && flagRepo == "" {
-			scan.Reason = b7RepositoryErrorCode(repoFlag)
+		flagRepo := ""
+		if repoFlag != "" {
+			reference, err := toolcontract.NormalizeRepo(repoFlag)
+			if err != nil {
+				scan.Reason = b7RepositoryErrorCode(repoFlag)
+			} else if reference.PullRequest != 0 {
+				scan.Reason = "invalid_repository"
+			} else {
+				flagRepo = reference.Repo
+			}
 		}
 		if scan.Repo != "" && flagRepo != "" && scan.Repo != flagRepo {
 			scan.Reason = "conflicting_repository"
@@ -375,18 +389,12 @@ func parseB7GH(args []string, environment map[string]string) B7Scan {
 		} else if scan.Repo == "" {
 			scan.Repo = flagRepo
 		}
-		scan.PullRequest = b7PRNumber(args[3:], repoFlag != "")
-		if scan.PullRequest == 0 {
-			scan.PullRequest = linkPullRequest
-		} else if linkPullRequest != 0 && scan.PullRequest != linkPullRequest {
-			scan.Reason = "conflicting_pull_request"
-		}
-		scan.HeadSHA = b7Flag(args, "--match-head-commit")
-		scan.Satisfiable = scan.Reason == "" && b7Has(args, "--squash") && !b7Has(args, "--admin", "--auto", "--merge", "--rebase") && toolcontract.ValidSHA(scan.HeadSHA) && scan.Repo != "" && scan.PullRequest > 0 && b7EnvironmentMatchesRepo(environment, scan.Repo)
+		scan.HeadSHA = strings.ToLower(b7Flag(args, "--match-head-commit"))
+		scan.Satisfiable = scan.Reason == "" && !b7RepeatedFlag(args, "-R", "--repo") && !b7RepeatedFlag(args, "--match-head-commit") && b7Has(args, "--squash") && !b7Has(args, "--admin", "--auto", "--merge", "--rebase", "--hostname") && toolcontract.ValidSHA(scan.HeadSHA) && scan.Repo != "" && scan.PullRequest > 0 && b7EnvironmentMatchesRepo(environment, scan.Repo)
 		return scan
 	}
 	if args[1] == "release" && len(args) >= 3 && args[2] == "create" {
-		scan := B7Scan{Detected: true, Family: "create_tag", Target: b7Flag(args, "--target")}
+		scan := B7Scan{Detected: true, Family: "create_tag", Target: strings.ToLower(b7Flag(args, "--target"))}
 		repoFlag := b7Flag(args[3:], "-R", "--repo")
 		if repoFlag == "" {
 			repoFlag = environmentRepo
@@ -395,7 +403,7 @@ func parseB7GH(args []string, environment map[string]string) B7Scan {
 		if repoFlag != "" && scan.Repo == "" {
 			scan.Reason = b7RepositoryErrorCode(repoFlag)
 		}
-		positional := b7Positionals(args[3:], map[string]bool{"-R": true, "--repo": true, "--target": true})
+		positional := b7Positionals(args[3:], map[string]bool{"-R": true, "--repo": true, "--target": true, "--notes": true, "-n": true, "--title": true, "-t": true, "--notes-file": true, "-F": true, "--notes-start-tag": true, "--discussion-category": true, "--attach": true})
 		if len(positional) > 0 {
 			scan.Tag = positional[0]
 		}
@@ -407,7 +415,7 @@ func parseB7GH(args []string, environment map[string]string) B7Scan {
 				break
 			}
 		}
-		scan.Satisfiable = scan.Reason == "" && allowedFlags && scan.Repo != "" && toolcontract.ValidTag(scan.Tag) && toolcontract.ValidSHA(scan.Target) && !scan.RejectOnly && b7EnvironmentMatchesRepo(environment, scan.Repo)
+		scan.Satisfiable = scan.Reason == "" && allowedFlags && !b7RepeatedFlag(args, "-R", "--repo") && !b7RepeatedFlag(args, "--target") && scan.Repo != "" && toolcontract.ValidTag(scan.Tag) && toolcontract.ValidSHA(scan.Target) && !scan.RejectOnly && b7EnvironmentMatchesRepo(environment, scan.Repo)
 		return scan
 	}
 	if args[1] == "api" {
@@ -439,20 +447,22 @@ func parseB7API(args []string) B7Scan {
 	if len(segments) == 6 && segments[0] == "repos" && segments[3] == "pulls" && segments[5] == "merge" {
 		scan.Family, scan.Repo = "squash_merge", normalizeB7Repo(segments[1]+"/"+segments[2])
 		scan.PullRequest, _ = strconv.Atoi(segments[4])
-		scan.HeadSHA = b7Field(args, "sha")
+		scan.HeadSHA = strings.ToLower(b7Field(args, "sha"))
 		scan.Satisfiable = scan.Repo != "" && scan.PullRequest > 0 && b7Method(args) == "PUT" && b7Field(args, "merge_method") == "squash" && toolcontract.ValidSHA(scan.HeadSHA)
 		return scan
 	}
-	if strings.HasSuffix(path, "/git/refs") || strings.HasSuffix(path, "/git/tags") || strings.HasSuffix(path, "/releases") {
+	if b7Method(args) == "POST" && (strings.HasSuffix(path, "/git/refs") || strings.HasSuffix(path, "/git/tags") || strings.HasSuffix(path, "/releases")) {
 		scan.Family = "create_tag"
 		if len(segments) >= 3 {
 			scan.Repo = normalizeB7Repo(segments[1] + "/" + segments[2])
 		}
-		scan.Target = b7Field(args, "sha")
-		scan.Tag = strings.TrimPrefix(b7Field(args, "ref"), "refs/tags/")
-		scan.Satisfiable = strings.HasSuffix(path, "/git/refs") && b7Method(args) == "POST" && scan.Repo != "" && toolcontract.ValidTag(scan.Tag) && toolcontract.ValidSHA(scan.Target)
+		scan.Target = strings.ToLower(b7Field(args, "sha"))
+		ref := b7Field(args, "ref")
+		scan.Tag = strings.TrimPrefix(ref, "refs/tags/")
+		scan.Satisfiable = strings.HasSuffix(path, "/git/refs") && strings.HasPrefix(ref, "refs/tags/") && scan.Repo != "" && toolcontract.ValidTag(scan.Tag) && toolcontract.ValidSHA(scan.Target)
+		return scan
 	}
-	return scan
+	return B7Scan{}
 }
 
 func parseB7Git(args []string) B7Scan {
@@ -546,6 +556,18 @@ func b7Flag(args []string, flags ...string) string {
 	return ""
 }
 
+func b7RepeatedFlag(args []string, flags ...string) bool {
+	count := 0
+	for _, arg := range args {
+		for _, flag := range flags {
+			if arg == flag || strings.HasPrefix(arg, flag+"=") {
+				count++
+			}
+		}
+	}
+	return count > 1
+}
+
 func b7Field(args []string, name string) string {
 	for index, arg := range args {
 		if (arg == "-f" || arg == "--raw-field" || arg == "-F" || arg == "--field") && index+1 < len(args) {
@@ -581,22 +603,6 @@ func normalizeB7Repo(raw string) string {
 		return ""
 	}
 	return reference.Repo
-}
-
-func b7PRNumber(args []string, _ bool) int {
-	for index, arg := range args {
-		if strings.HasPrefix(arg, "-") {
-			continue
-		}
-		if index > 0 && (args[index-1] == "-R" || args[index-1] == "--repo") {
-			continue
-		}
-		number, err := strconv.Atoi(strings.TrimPrefix(arg, "#"))
-		if err == nil && number > 0 {
-			return number
-		}
-	}
-	return 0
 }
 
 func B7CardNotice(prompt string) string {
