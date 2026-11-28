@@ -17,11 +17,7 @@ func pendingDecisionFixture(t *testing.T, decision string) (policyFixture, strin
 	t.Helper()
 	fixture := newPolicyFixture(t, "ask")
 	fixture.module.setBrainReadyForTest(true)
-	id, err := fixture.authorize(t, `{"action":"deploy","reason":"fixture","deviceId":"exec-a","cwd":"/work","riskTags":["deploy"]}`)
-	if !errors.Is(err, pucktools.ErrAuthorizationRequired) || id == "" {
-		t.Fatalf("authorization fixture: id=%q err=%v", id, err)
-	}
-	return fixture, id
+	return fixture, fixture.pendingDecision(t, "request_authorization:deploy")
 }
 
 func Test0152P2DecideFaultInjectionRollsBackAll(t *testing.T) {
@@ -75,7 +71,7 @@ func Test0152P2CrashAfterDecideRedelivers(t *testing.T) {
 	if err := module.store.CreateAssistant(ctx, Assistant{ID: "assistant-a", Name: "Helper", BrainDeviceID: "brain-a", BrainCWD: "agent-managed", BrainThreadID: "brain-thread-a", ToolsetVersion: 15, Status: "ready", Policy: `{"permissionMode":"ask"}`}); err != nil {
 		t.Fatal(err)
 	}
-	id, err := (toolBackend{module: module}).Authorize(ctx, "assistant-a", pucktools.Action{Tool: "request_authorization", Arguments: json.RawMessage(`{"action":"deploy","reason":"fixture","deviceId":"exec-a","cwd":"/work","riskTags":["deploy"]}`)})
+	id, err := (toolBackend{module: module}).Authorize(ctx, "assistant-a", pucktools.Action{Tool: "request_authorization", Arguments: json.RawMessage(`{"action":"deploy","reason":"please deploy this change","deviceId":"exec-a","cwd":"/work"}`)})
 	if !errors.Is(err, pucktools.ErrAuthorizationRequired) || id == "" {
 		t.Fatalf("authorization fixture: id=%q err=%v", id, err)
 	}

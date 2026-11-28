@@ -51,6 +51,20 @@ func (f policyFixture) authorize(t *testing.T, raw string) (string, error) {
 	return toolBackend{module: f.module}.Authorize(context.Background(), f.id, pucktools.Action{Tool: "request_authorization", SourceMessageID: "source-a", Arguments: json.RawMessage(raw)})
 }
 
+func (f policyFixture) pendingDecision(t *testing.T, actionType string) string {
+	t.Helper()
+	service := NewAuthorizationService(f.module.store)
+	service.now = f.clock.Now
+	auth, err := service.Request(context.Background(), f.id, FrozenAction{Tool: "request_authorization", ActionType: actionType, DeviceID: "exec-a", CWD: "/work", Arguments: json.RawMessage(`{"action":"deploy","reason":"fixture","deviceId":"exec-a","cwd":"/work"}`)}, []string{"B5"}, authorizationPendingTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.module.store.UpsertMessage(context.Background(), Message{ID: "authorization-card:" + auth.ID, AssistantID: f.id, Role: "assistant", Kind: "authorization", CardJSON: `{"cardState":"pending"}`}); err != nil {
+		t.Fatal(err)
+	}
+	return auth.ID
+}
+
 func (f policyFixture) decide(raw string) error {
 	response := f.module.decideAuthorization(context.Background(), json.RawMessage(raw))
 	if response.Error != nil {
@@ -250,10 +264,7 @@ func Test0152P2DecisionWakesBrainExactlyOnce(t *testing.T) {
 	}
 	t.Run("deploy", func(t *testing.T) {
 		fixture := newPolicyFixture(t, "ask")
-		id, err := fixture.authorize(t, `{"action":"deploy","reason":"fixture","deviceId":"exec-a","cwd":"/work","riskTags":["deploy"]}`)
-		if !errors.Is(err, pucktools.ErrAuthorizationRequired) || id == "" {
-			t.Fatalf("authorization fixture: id=%q err=%v", id, err)
-		}
+		id := fixture.pendingDecision(t, "request_authorization:deploy")
 		auth, err := fixture.module.store.Authorization(context.Background(), fixture.id, id)
 		if err != nil {
 			t.Fatal(err)
