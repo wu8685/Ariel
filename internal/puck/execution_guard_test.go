@@ -264,9 +264,10 @@ func Test0152P2AuthorizationFreezesGroupContext(t *testing.T) {
 }
 
 func Test0152P2AuthorizationWakeOnStoppedChain(t *testing.T) {
-	module, _, group := groupFixture(t)
+	module, bridge, group := groupFixture(t)
 	ctx := context.Background()
 	assistantID := group.Members[0].AssistantID
+	module.clearPending(assistantID)
 	if suspended, err := module.store.groupTaskWakeSuspended(ctx, BrainWake{AssistantID: assistantID, TaskKey: "authorization:auth:approve_once"}); err != nil || suspended {
 		t.Fatalf("authorization suspended=%t err=%v", suspended, err)
 	}
@@ -295,6 +296,29 @@ func Test0152P2AuthorizationWakeOnStoppedChain(t *testing.T) {
 	}
 	if err := module.store.db.QueryRow(`SELECT COUNT(*) FROM brain_wakes WHERE task_key LIKE 'group:%'`).Scan(&wakes); err != nil || wakes != 0 {
 		t.Fatalf("mention wakes=%d err=%v", wakes, err)
+	}
+	auth := Authorization{ID: "auth-stopped-delivery", AssistantID: assistantID, ActionJSON: `{"tool":"request_authorization"}`, ActionHash: "hash", RulesHit: "[]", Status: "approved", Kind: "decision", IssuedBy: "card", Decision: "approve_once", ActionType: "repo:squash_merge", Repo: "owner/repo", PullRequest: 27, HeadSHA: fixtureSHA, GroupID: group.ID, ChainKey: "group:source", GroupMessageID: "group-message", ExpiresAt: module.now().Add(time.Hour), ExpiresAtMS: module.now().Add(time.Hour).UnixMilli()}
+	if err := module.store.InsertAuthorization(ctx, auth); err != nil {
+		t.Fatal(err)
+	}
+	wake := BrainWake{ID: "wake-stopped-delivery", AssistantID: assistantID, TaskKey: "authorization:" + auth.ID + ":approve_once", DedupeKey: "authorization:" + auth.ID + ":approve_once", Status: "approve_once", NotBefore: module.now(), CreatedAt: module.now()}
+	if err := module.store.UpsertBrainWake(ctx, wake); err != nil {
+		t.Fatal(err)
+	}
+	module.setBrainReadyForTest(true)
+	_ = module.store.DeleteBrainWake(ctx, "wake-stopped-delivery")
+	if err := module.store.UpsertBrainWake(ctx, wake); err != nil {
+		t.Fatal(err)
+	}
+	module.pumpAssistant(ctx, assistantID)
+	var authorizationStarts int
+	for _, params := range bridge.callsTo("puck.brain.turn.start") {
+		if strings.Contains(params, "kind=authorization") {
+			authorizationStarts++
+		}
+	}
+	if authorizationStarts != 1 {
+		t.Fatalf("authorization delivery on stopped chain=%d", authorizationStarts)
 	}
 }
 

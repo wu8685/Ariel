@@ -269,8 +269,10 @@ func Test0152P2ReleaseWhitelist(t *testing.T) {
 }
 
 func Test0152P2ExpiryBoundaryFakeClock(t *testing.T) {
-	store, ctx := newAuthorizationFixture(t)
-	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	fixture := newPolicyFixture(t, "ask")
+	fixture.module.setBrainReadyForTest(false)
+	store, ctx := fixture.module.store, context.Background()
+	now := fixture.clock.Now()
 	service := NewAuthorizationService(store)
 	service.now = func() time.Time { return now }
 	a, err := service.Request(ctx, "assistant-a", FrozenAction{Tool: "request_authorization", ActionType: "request_authorization:deploy", Arguments: []byte(`{}`)}, []string{"B5"}, 30*time.Minute)
@@ -286,9 +288,7 @@ func Test0152P2ExpiryBoundaryFakeClock(t *testing.T) {
 	if err := store.ClaimAuthorization(ctx, "assistant-a", a.ID, RepoObject{}, "claim-expiry-boundary", "start_task"); !errors.Is(err, ErrAuthorizationExpired) {
 		t.Fatalf("equal expiry claim=%v", err)
 	}
-	fixture := newPolicyFixture(t, "ask")
-	fixture.module.setBrainReadyForTest(false)
-	now = time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	now = fixture.clock.Now()
 	store.now = func() time.Time { return now }
 	b, err := service.Request(ctx, "assistant-a", FrozenAction{Tool: "request_authorization", ActionType: "request_authorization:deploy", Arguments: []byte(`{}`)}, []string{"B5"}, 30*time.Minute)
 	if err != nil {

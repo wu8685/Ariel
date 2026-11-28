@@ -208,7 +208,7 @@ func (r *runner) scenarioP2LaurenFlow() ScenarioResult {
 		return passResult(id, name, []Check{{Name: "group-fixture"}})
 	}
 	checks := []Check{{Name: "isolated-bots-and-group", Pass: true}}
-	chain := "p2-lauren"
+	chain := ""
 	beforeMessages := r.groupScalar(`SELECT COUNT(*) FROM group_messages WHERE group_id=? AND role='assistant'`, groupID)
 	if err := r.p2Send(dev, groupID, chain, p2Action{Stage: "open_pr", Repo: "sandbox/lauren", PullRequest: "27", HeadSHA: p2FixtureSHA}); err != nil || !r.p2Await(func() bool {
 		return r.groupScalar(`SELECT COUNT(*) FROM group_messages WHERE group_id=? AND role='assistant' AND author_assistant_id=?`, groupID, dev) == 1
@@ -216,6 +216,9 @@ func (r *runner) scenarioP2LaurenFlow() ScenarioResult {
 		return passResult(id, name, append(checks, Check{Name: "open-isolated-pr"}))
 	}
 	checks = append(checks, Check{Name: "open-isolated-pr", Pass: true})
+	if chain = r.p2ChainForMessage(groupID, dev); chain == "" {
+		return passResult(id, name, append(checks, Check{Name: "open-isolated-pr-chain"}))
+	}
 	merge := func(pr string, stage string) error {
 		return r.p2Send(qa, groupID, chain, p2Action{Stage: stage, Repo: "sandbox/lauren", PullRequest: pr, HeadSHA: p2FixtureSHA})
 	}
@@ -278,6 +281,17 @@ func (r *runner) scenarioP2LaurenFlow() ScenarioResult {
 	checks = append(checks, r.p2StoppedChainChecks(qa, groupID)...)
 	checks = append(checks, Check{Name: "authorization-wakes-do-not-increase-hop-budget", Pass: r.groupScalar(`SELECT COUNT(*) FROM brain_wakes WHERE assistant_id=? AND task_key LIKE 'authorization:%'`, qa) == 0})
 	return passResult(id, name, checks)
+}
+
+func (r *runner) p2ChainForMessage(groupID, bot string) string {
+	db, err := openStateDB(r.stack.iso.DBPath)
+	if err != nil {
+		return ""
+	}
+	defer db.Close()
+	var chain string
+	_ = db.QueryRow(`SELECT chain_key FROM group_message_context WHERE group_id=? AND message_id=(SELECT id FROM group_messages WHERE group_id=? AND role='assistant' AND author_assistant_id=? ORDER BY created_at DESC LIMIT 1)`, groupID, groupID, bot).Scan(&chain)
+	return chain
 }
 
 func (r *runner) newNamedP2Bot(name string) (string, error) {

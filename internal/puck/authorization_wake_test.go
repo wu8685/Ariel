@@ -177,6 +177,49 @@ func Test0152P2ExpiryTimerPersistsAcrossRestart(t *testing.T) {
 	if _, err := module.store.BrainWakeByTask(ctx, "assistant-a", "authorization:"+id.ID+":expired"); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("new_earlier_rows_rearm", func(t *testing.T) {
+		root := t.TempDir()
+		bridge := &fakeModuleBridge{}
+		later := &fixtureWakeClock{at: clock.Now()}
+		module, err := NewModuleWithClock(root, bridge, later)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer module.Close()
+		module.setBrainReadyForTest(false)
+		if err := module.store.CreateAssistant(ctx, Assistant{ID: "assistant-a", Name: "Helper", BrainDeviceID: "brain-a", BrainCWD: "/brain", ToolsetVersion: 15, Status: "ready"}); err != nil {
+			t.Fatal(err)
+		}
+		service := NewAuthorizationService(module.store)
+		service.now = later.Now
+		module.rearmAuthorizationExpiry()
+		initial, err := service.Request(ctx, "assistant-a", FrozenAction{Tool: "request_authorization", ActionType: "request_authorization:deploy", Arguments: []byte(`{}`)}, []string{"B5"}, 30*time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		module.rearmAuthorizationExpiry()
+		earlier, err := service.Request(ctx, "assistant-a", FrozenAction{Tool: "request_authorization", ActionType: "request_authorization:deploy_other", Arguments: []byte(`{}`)}, []string{"B5"}, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		module.rearmAuthorizationExpiry()
+		later.advance(earlier.ExpiresAt)
+		waitFor(t, func() bool {
+			stored, _ := module.store.Authorization(ctx, "assistant-a", earlier.ID)
+			return stored.Status == "expired"
+		})
+		stored, _ := module.store.Authorization(ctx, "assistant-a", initial.ID)
+		if stored.Status != "pending" {
+			t.Fatalf("later row expired early: %+v", stored)
+		}
+		approved := approvedRepoAuthorization(t, module.store, &initial.ExpiresAt, "auth-rearm-approved")
+		module.rearmAuthorizationExpiry()
+		later.advance(approved.ExpiresAt)
+		waitFor(t, func() bool {
+			stored, _ := module.store.Authorization(ctx, "assistant-a", approved.ID)
+			return stored.Status == "expired"
+		})
+	})
 }
 
 func Test0152P2ApproveVsExpireRace(t *testing.T) {
