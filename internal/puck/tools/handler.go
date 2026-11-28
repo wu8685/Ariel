@@ -108,6 +108,7 @@ type AuthorizationGuardBackend interface {
 	AuthorizationToolsetVersion(context.Context, string) int
 	ClaimExecutionAuthorization(context.Context, string, string, string) (string, string, error)
 	GuardExecutionAuthorization(context.Context, string, string, string) error
+	ReclassifyAuthorizationError(context.Context, string, string, error) error
 }
 
 type TaskFinish struct {
@@ -440,6 +441,9 @@ func (h *Handler) forwardExecution(ctx context.Context, call Call, authorized bo
 	if !authorized && authorizationID != "" {
 		if backend, ok := h.backend.(AuthorizationGuardBackend); ok {
 			id, token, err := backend.ClaimExecutionAuthorization(ctx, call.AssistantID, authorizationID, prompt)
+			if err != nil {
+				err = backend.ReclassifyAuthorizationError(ctx, call.AssistantID, authorizationID, err)
+			}
 			if err != nil {
 				return Result{Outcome: "rejected", Code: authorizationErrorCode(err), Message: err.Error(), Data: map[string]any{"authorizationId": authorizationID}}
 			}

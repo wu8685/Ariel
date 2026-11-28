@@ -123,22 +123,30 @@ func (b toolBackend) ClaimExecutionAuthorization(ctx context.Context, assistantI
 	if !scan.Detected {
 		return "", "", nil
 	}
-	auth, err := b.module.store.Authorization(ctx, assistantID, authorizationID)
-	if err != nil {
-		return "", "", ErrAuthorizationMismatch
-	}
-	if stateErr := authorizationTerminalError(ctx, b.module.store, auth); stateErr != nil {
-		return "", "", stateErr
-	}
-	if !scan.Satisfiable || auth.Status != "approved" || auth.ActionType != "repo:"+scan.Family || auth.Repo != scan.Repo || auth.PullRequest != scan.PullRequest || auth.Tag != scan.Tag || auth.HeadSHA != scan.HeadSHA || auth.Target != scan.Target {
+	if !scan.Satisfiable {
 		return "", "", ErrAuthorizationMismatch
 	}
 	token := randomID("claim")
 	object := RepoObject{ActionType: "repo:" + scan.Family, Repo: scan.Repo, PullRequest: scan.PullRequest, Tag: scan.Tag, HeadSHA: scan.HeadSHA, Target: scan.Target}
 	if err := b.module.store.ClaimAuthorization(ctx, assistantID, authorizationID, object, token, "execution"); err != nil {
+		err = b.ReclassifyAuthorizationError(ctx, assistantID, authorizationID, err)
 		return "", "", err
 	}
 	return authorizationID, token, nil
+}
+
+func (b toolBackend) ReclassifyAuthorizationError(ctx context.Context, assistantID, authorizationID string, err error) error {
+	if !errors.Is(err, ErrAuthorizationMismatch) {
+		return err
+	}
+	auth, readErr := b.module.store.Authorization(ctx, assistantID, authorizationID)
+	if readErr != nil {
+		return err
+	}
+	if terminalErr := authorizationTerminalError(ctx, b.module.store, auth); terminalErr != nil {
+		return terminalErr
+	}
+	return err
 }
 
 func (b toolBackend) GuardExecutionAuthorization(ctx context.Context, assistantID, authorizationID, prompt string) error {

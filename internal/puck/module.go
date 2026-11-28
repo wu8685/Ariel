@@ -750,7 +750,7 @@ func (b toolBackend) Authorize(ctx context.Context, assistantID string, action p
 			_ = json.Unmarshal(action.Arguments, &provided)
 			if provided.RepoAuthorization != "" {
 				guard := toolBackend{module: b.module}
-				if err := guard.GuardExecutionAuthorization(ctx, assistantID, provided.RepoAuthorization, arguments.Prompt); err != nil {
+				if err := guard.ReclassifyAuthorizationError(ctx, assistantID, provided.RepoAuthorization, guard.GuardExecutionAuthorization(ctx, assistantID, provided.RepoAuthorization, arguments.Prompt)); err != nil {
 					if !errors.Is(err, ErrAuthorizationMismatch) {
 						return provided.RepoAuthorization, err
 					}
