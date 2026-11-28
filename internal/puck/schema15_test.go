@@ -119,6 +119,10 @@ func TestMigrate14To15PreservesRulesAndEnforcesCheck(t *testing.T) {
 	if err := store.db.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil || integrity != "ok" {
 		t.Fatalf("integrity=%s err=%v", integrity, err)
 	}
+	var foreignIntegrity string
+	if err := store.db.QueryRow(`PRAGMA foreign_key_check`).Scan(&foreignIntegrity); err == nil {
+		t.Fatal("migrated legacy rule points at the temporary v15 table")
+	}
 }
 
 func TestSchemaFreshEqualsMigrated15(t *testing.T) {

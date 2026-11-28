@@ -32,7 +32,7 @@ func TestNormalizeRepoTable(t *testing.T) {
 	}
 	for _, input := range []string{
 		"https://github.example.com/o/n", "https://user:pass@github.com/o/n", "https://git@github.com/o/n",
-		"fork-owner:branch", "o/n/extra", "-owner/n", "o/..", "o/a..b", "o/n:main",
+		"http://github.com/o/n", "fork-owner:branch", "o/n/extra", "-owner/n", "o/..", "o/a..b", "o/n:main",
 	} {
 		t.Run("reject_"+input, func(t *testing.T) {
 			if _, err := NormalizeRepo(input); err == nil {
