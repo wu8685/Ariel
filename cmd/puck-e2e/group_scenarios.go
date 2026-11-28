@@ -224,7 +224,7 @@ func (r *runner) groupQueued(assistant, message string) int {
 func (r *runner) waitGate(gate *resultGate) bool {
 	select {
 	case <-gate.reached:
-		return true
+		return r.client.reconnect(r.ctx) == nil
 	case <-time.After(r.step):
 		return false
 	case <-r.ctx.Done():
@@ -399,8 +399,12 @@ func (r *runner) scenario0152E() ScenarioResult {
 				r.groupScalar(`SELECT count(*) FROM group_posts WHERE json_extract(result_json,'$.groupId')=?`, fixture.group) == limit &&
 				r.stack.groupBridge.count(fixture.first, "")+r.stack.groupBridge.count(fixture.second, "") == limit})
 		r.awaitGroup(func() bool { return r.stack.groupBridge.idle(fixture.first, fixture.second) })
-		_ = r.groupSend(fixture, newID(), groupAction(map[string]any{"mode": "silent"}))
-		checks = append(checks, Check{Name: output + "-owner-reset", Pass: r.groupScalar(`SELECT count(*) FROM group_relay_chains WHERE group_id=? AND chain_key=? AND status='active' AND hop_count=0 AND idle_hops=0`, fixture.group, chain) == 1})
+		resumeErr := r.client.reconnect(r.ctx)
+		if resumeErr == nil {
+			resumeErr = r.groupSend(fixture, newID(), groupAction(map[string]any{"mode": "silent"}))
+		}
+		checks = append(checks, Check{Name: output + "-owner-reset", Pass: resumeErr == nil &&
+			r.groupScalar(`SELECT count(*) FROM group_relay_chains WHERE group_id=? AND chain_key=? AND status='active' AND hop_count=0 AND idle_hops=0`, fixture.group, chain) == 1})
 		r.awaitGroup(func() bool { return r.stack.groupBridge.idle(fixture.first, fixture.second) })
 		db, openErr := openStateDB(r.stack.iso.DBPath)
 		if openErr != nil {

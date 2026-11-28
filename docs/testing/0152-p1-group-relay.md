@@ -56,6 +56,7 @@
 | 自 @；§5.3、§14.3 | `Test0152QASelfMentionDoesNotEnqueue` 使用名称和精确 ID 重复自 @，确认消息落库但 `bot_inbox` 与 `brain_wakes` 均为 0，实际群唤醒为 0 | Go 测试覆盖；既有 `0152-D` 保持原边界断言 |
 | QA 探针吸收 | 原样探针先跑红、修复后同命令跑绿，无编译适配。正式文件 `internal/puck/group_qa_probe_test.go`：`Test0152QAProbeChainKeyRotationBypassesHopCap`、`Test0152QAProbeChainlessRelayFromConversationTurn`、`Test0152QAProbeSecondGroupPostInSameWake`、`Test0152QAProbeHopCapBounds`；保留原断言并加强 2 跳、单链、单通知及明确错误码断言，删除临时 `zz_` 文件 | 原始探针的两个预算问题与 `0152-E/*-rotating-key-single-budget` 互补；hopCap 边界由 Go 测试覆盖 |
 | e2e 链夹具约束 | `Test0152QABudgetScriptOffersExtraHopWithRotatingKeys` 检查脚本提供 cap + 1 次发帖机会、两 Bot 交替、每跳 key 不同、产出枚举不变、每条工具正文 ≤ 4000 码位 | `0152-E` 改为一次用户发起后的自动接棒；每跳按实际消息来源核对 Bridge 与 wake_log 投递次数，最后一跳为 0，总回合数等于预算，不再用多个用户消息人为创建新链 |
+| e2e 等待模型的连接边界 | `Test0152GateRefreshesOwnerBeforeInterrupt` 先关闭旧 owner WebSocket，gate 到达后必须准备新连接再发送后续请求；不重试已经发出的 mutation | `0152-A/B/C/P` 的工具回执 gate 到达后先重连；`0152-E` 自动链结束后、Walk 恢复前也先重连，避免长时间等待模型时连接已失效。`requeue-rule`、`remaining-work-retained` 等原断言不变，`*-owner-reset` 还须请求成功 |
 
 P1c 的红证据来自未改实现上的实际失败：原样探针出现换 key 的 `hops=12 chains=13`、无链的 `hops=12 chains=0`，跨群返回了原群 receipt；新增 Go 回归也先实际失败，再修复。停止期间结果完成及停前排队结果丢失均在新增红测中复现。自 @ 已满足需求，新增断言首次通过，不冒称该项经历了生产缺陷红测。所有原有断言继续保留。
 
@@ -109,7 +110,7 @@ go test -count=1 ./cmd/puck-e2e -run Test0152RestartChainChecksDetectEveryFieldC
 
 ## 夹具设计
 
-- `0152-A/B/C/P` 通过包装实际 PuckBridge，单次暂停指定工具回执，确定性地制造忙碌或打断窗口。Brain 和工具调用仍经真实 Agent 协议。fake 与真实 Codex 使用同一个场景及断言。
+- `0152-A/B/C/P` 通过包装实际 PuckBridge，单次暂停指定工具回执，确定性地制造忙碌或打断窗口。gate 到达后先刷新隔离 owner 连接，避免模型等待期间没有 WebSocket reader 处理 heartbeat 而让下一条请求失败；gate 在后续动作完成前保持暂停。Brain 和工具调用仍经真实 Agent 协议。fake 与真实 Codex 使用同一个场景及断言。
 - `0152-P` 在隔离库中同时准备 conversation inbox 与群 wake，释放正在执行的回合后核对实际投递顺序、wake_log 和 inbox 归属。
 - `0152-E` 用一条用户发起消息提供逐层接棒指令，两位 Bot 自动交替发帖，每跳提供不同 chainKey；额外提供第 7／3 跳机会，但预算必须在第 6／2 跳阻止下一位。按每条已发消息的来源分别核对实际 Bridge 和 wake_log，核对单链、总回合数及只含一次 `@Walk` 的单条通知。`verdict` 分支由 Bot 自报新结论；Go 测试另以 `commit`、`pr_state` 和混合产出覆盖虚报。多 stopped 链用隔离库 fixture 准备，恢复动作经 Web 请求和实际 Brain 回合完成。
 - `0152-F` 的执行线程和目标目录均在临时 fixture。退出群成员和无关 Bot 都要对 `read_thread`、`watch_thread`、`send_turn`、`start_task(referenceThreads)` 获得 `UNAUTHORIZED`。
