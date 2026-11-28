@@ -78,6 +78,9 @@ func TestMigrate14To15PreservesRulesAndEnforcesCheck(t *testing.T) {
 	if _, err := db.Exec(`INSERT INTO authorization_rules VALUES('rule-a','assistant-a','request_authorization:deploy','exec-a','/work','2026-01-01T00:00:00Z')`); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.Exec(`PRAGMA user_version=14`); err != nil {
+		t.Fatal(err)
+	}
 	for index := 0; index < 107; index++ {
 		status := "consumed"
 		if index%3 == 0 {

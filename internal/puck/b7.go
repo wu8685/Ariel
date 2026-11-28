@@ -351,16 +351,17 @@ func parseB7GH(args []string, environment map[string]string) B7Scan {
 	environmentRepo := environment["GH_REPO"]
 	if args[1] == "pr" && len(args) >= 3 && args[2] == "merge" {
 		scan := B7Scan{Detected: true, Family: "squash_merge"}
+		linkPullRequest := 0
 		for index, arg := range args[3:] {
 			if index > 0 && (args[index+2] == "-R" || args[index+2] == "--repo") {
 				continue
 			}
 			if reference, err := toolcontract.NormalizeRepo(arg); err == nil && reference.PullRequest > 0 {
-				scan.Repo, scan.PullRequest = reference.Repo, reference.PullRequest
+				scan.Repo, linkPullRequest = reference.Repo, reference.PullRequest
 				break
 			}
 		}
-		repoFlag := b7Flag(args, "-R", "--repo")
+		repoFlag := b7Flag(args[3:], "-R", "--repo")
 		if repoFlag == "" {
 			repoFlag = environmentRepo
 		}
@@ -374,8 +375,11 @@ func parseB7GH(args []string, environment map[string]string) B7Scan {
 		} else if scan.Repo == "" {
 			scan.Repo = flagRepo
 		}
+		scan.PullRequest = b7PRNumber(args[3:], repoFlag != "")
 		if scan.PullRequest == 0 {
-			scan.PullRequest = b7PRNumber(args[3:], repoFlag != "")
+			scan.PullRequest = linkPullRequest
+		} else if linkPullRequest != 0 && scan.PullRequest != linkPullRequest {
+			scan.Reason = "conflicting_pull_request"
 		}
 		scan.HeadSHA = b7Flag(args, "--match-head-commit")
 		scan.Satisfiable = scan.Reason == "" && b7Has(args, "--squash") && !b7Has(args, "--admin", "--auto", "--merge", "--rebase") && toolcontract.ValidSHA(scan.HeadSHA) && scan.Repo != "" && scan.PullRequest > 0 && b7EnvironmentMatchesRepo(environment, scan.Repo)
@@ -383,7 +387,7 @@ func parseB7GH(args []string, environment map[string]string) B7Scan {
 	}
 	if args[1] == "release" && len(args) >= 3 && args[2] == "create" {
 		scan := B7Scan{Detected: true, Family: "create_tag", Target: b7Flag(args, "--target")}
-		repoFlag := b7Flag(args, "-R", "--repo")
+		repoFlag := b7Flag(args[3:], "-R", "--repo")
 		if repoFlag == "" {
 			repoFlag = environmentRepo
 		}
@@ -579,12 +583,12 @@ func normalizeB7Repo(raw string) string {
 	return reference.Repo
 }
 
-func b7PRNumber(args []string, hasRepoFlag bool) int {
+func b7PRNumber(args []string, _ bool) int {
 	for index, arg := range args {
 		if strings.HasPrefix(arg, "-") {
 			continue
 		}
-		if hasRepoFlag && (index == 0 || args[index-1] == "-R" || args[index-1] == "--repo") {
+		if index > 0 && (args[index-1] == "-R" || args[index-1] == "--repo") {
 			continue
 		}
 		number, err := strconv.Atoi(strings.TrimPrefix(arg, "#"))

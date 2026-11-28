@@ -100,6 +100,34 @@ func Test0152P2CrashAfterDecideRedelivers(t *testing.T) {
 	}
 }
 
+func Test0152P2DecisionPumpDoesNotDeadlockOnRunningBrain(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	fixture, id := pendingDecisionFixture(t, "approve_once")
+	assistant, err := fixture.module.store.Assistant(ctx, fixture.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.module.setPending(assistant, "brain-turn-running", "group-message", "response", fixture.clock.Now(), false, "group-fixture")
+	done := make(chan error, 1)
+	go func() {
+		response := fixture.module.Handle(ctx, "puck.authorization.decide", mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": id, "decision": "reject"}))
+		if response.Error != nil {
+			done <- errors.New(response.Error.Code)
+			return
+		}
+		done <- nil
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("authorization decision deadlocked behind a running brain turn")
+	}
+}
+
 func Test0152P2ExecutionDecisionCrashDoesNotReplay(t *testing.T) {
 	fixture := newPolicyFixture(t, "ask")
 	result := fixture.startMerge("")

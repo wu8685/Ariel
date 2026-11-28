@@ -39,6 +39,12 @@ func TestP2LaurenRejectReturns(t *testing.T) {
 	if err := stack.startAgent(ctx); err != nil {
 		t.Fatal(err)
 	}
+	defer func() {
+		if t.Failed() {
+			_ = pprof.Lookup("goroutine").WriteTo(os.Stderr, 2)
+		}
+		stack.stopAgent()
+	}()
 	owner, err := dialOwner(ctx, stack.wsURL(), stack.origin, stack.pin)
 	if err != nil {
 		t.Fatal(err)
@@ -48,6 +54,11 @@ func TestP2LaurenRejectReturns(t *testing.T) {
 	if err := run.waitDevice(); err != nil {
 		t.Fatal(err)
 	}
+	go func() {
+		<-ctx.Done()
+		stack.stopAgent()
+		stack.stopRelay()
+	}()
 	done := make(chan error, 1)
 	go func() {
 		result := run.scenarioP2LaurenFlow()
