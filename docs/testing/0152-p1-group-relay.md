@@ -151,3 +151,11 @@ sh scripts/e2e/puck-e2e.sh -fake -only 0152-R -keep \
 旧 Relay 的 HTTP 服务可以继续启动，但 Puck 模块拒绝 DB14；不能把“HTTP 端口能连接”误判为兼容。没有就地 14→13 降级迁移。
 
 加 `-keep` 后，备份位于结果 `isolation.root` 下的 `rollback/db13-backup.db`，校验和在 `online-backup13` check 中。恢复会丢弃备份点之后的 DB14 写入，这是规定的回滚语义。演练只操作临时目录，不部署或重启任何已有 Ariel 服务。
+
+## 已知限制：1:1 发言并入唯一活跃链
+
+本节为 2026-11-28 Ariel QA 复验 `3525eda` 时提出的非阻塞建议，行为符合 spec §6.1「链归属与跨群调用」。
+
+没有群来源的回合，即普通 1:1 回合或其执行任务的结果唤醒，向群里 `post_group` 且不指定 `chainKey` 时：若该群**恰好只有一条** active 链，这次发言并入该链并计一跳。即使内容与该链无关，也会消耗那条链的 `hop_count`／`idle_hops`，可能让不相干的链提前停下并 @Walk。群里没有 active 链或有多条时，不受此影响，会按 `group:<messageId>` 新建链。
+
+规避方式：Bot 从 1:1 回合在群里开启新话题时，显式传入新的 `chainKey`（例如 `owner/repo#<issue>`），这样就不会并入已有链。是否改为「无群来源时永不继承」需要先改 spec，本 PR 不改。相关测试：`Test0152QACanonicalChainBudget/conversation`（覆盖其它 active 链为 0／1／2 条的组合）。
