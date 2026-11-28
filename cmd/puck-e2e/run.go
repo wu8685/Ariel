@@ -70,7 +70,9 @@ func execute(ctx context.Context, opt options) (Report, error) {
 	}
 	var stack *stack
 	report := Report{}
+	cleanupTools := func() {}
 	defer func() {
+		cleanupTools()
 		writeReportFiles(root, opt.JSONPath, report)
 		if stack != nil {
 			stack.close()
@@ -102,6 +104,10 @@ func execute(ctx context.Context, opt options) (Report, error) {
 	}
 	if opt.UI {
 		stack.webDist = opt.WebDist
+	}
+	cleanupTools, err = prepareRepoTools(iso)
+	if err != nil {
+		return Report{}, err
 	}
 	if err := stack.startRelay(ctx); err != nil {
 		return Report{}, err
@@ -143,6 +149,10 @@ func execute(ctx context.Context, opt options) (Report, error) {
 		{"0152-F", "cross-bot handoff", true, run.scenario0152Handoff},
 		{"0152-G", "process restart", true, run.scenario0152Restart},
 		{"0152-R", "schema rollback", true, run.scenario0152Rollback},
+		{"0152-P2-LaurenFlow", "repository authorization flow", true, run.scenarioP2LaurenFlow},
+		{"0152-P2-LedgerInvariant", "repository authorization ledger", true, run.scenarioP2LedgerInvariant},
+		{"0152-P2-Rollback", "DB15 rollback", true, run.scenarioP2Rollback},
+		{"0152-P2-WakeRestart", "authorization wake restart", true, run.scenarioP2WakeRestart},
 		{"UI", "headless browser", true, func() ScenarioResult {
 			if !opt.UI {
 				return ScenarioResult{ID: "UI", Name: "headless browser", Status: "skipped"}

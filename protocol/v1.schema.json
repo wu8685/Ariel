@@ -213,8 +213,6 @@
     "puckAuthorizationRuleParams": { "type": "object", "additionalProperties": false, "required": ["assistantId", "ruleId"], "properties": { "assistantId": { "$ref": "#/$defs/id" }, "ruleId": { "$ref": "#/$defs/id" } } },
     "puckAuthorizationRule": { "type": "object", "additionalProperties": false, "required": ["id", "assistantId", "actionType", "deviceId", "cwd", "createdAt", "repo", "host"], "properties": { "id": { "$ref": "#/$defs/id" }, "assistantId": { "$ref": "#/$defs/id" }, "actionType": { "type": "string" }, "deviceId": { "type": "string" }, "cwd": { "type": "string" }, "createdAt": { "type": "string" }, "repo": { "type": "string" }, "host": { "type": "string" } } },
     "puckAuthorizationCard": { "type": "object", "additionalProperties": true, "required": ["authorizationId"], "properties": { "authorizationId": { "$ref": "#/$defs/id" }, "actionType": { "type": "string" }, "repo": { "type": "string" }, "pullRequest": { "type": "integer", "minimum": 0 }, "headSha": { "type": "string" }, "tag": { "type": "string" }, "target": { "type": "string" }, "b7": { "type": "boolean" }, "rejectOnly": { "type": "boolean" }, "notice": { "type": "string" }, "commandSnippet": { "type": "string", "maxLength": 200 } } },
-    "puckAuthorizationRuleList": { "type": "object", "additionalProperties": false, "required": ["rules"], "properties": { "rules": { "type": "array", "items": { "$ref": "#/$defs/puckAuthorizationRule" } } } },
-    "puckAuthorizationEvent": { "type": "object", "additionalProperties": false, "required": ["type", "card"], "properties": { "type": { "const": "puck.authorization" }, "card": { "$ref": "#/$defs/puckAuthorizationCard" } } },
     "puckDecisionParams": { "type": "object", "additionalProperties": false, "required": ["interactionId", "decision"], "properties": { "interactionId": { "$ref": "#/$defs/id" }, "decision": { "type": "string", "minLength": 1, "maxLength": 128 }, "answers": { "type": "object", "maxProperties": 32 } } },
     "puckBrainThreadParams": { "type": "object", "additionalProperties": false, "required": ["threadId"], "properties": { "threadId": { "$ref": "#/$defs/id" } } },
     "puckBrainEnsureParams": { "type": "object", "additionalProperties": false, "required": ["assistantId", "name", "cwd", "developerInstructions", "toolsetVersion"], "properties": { "assistantId": { "$ref": "#/$defs/id" }, "threadId": { "$ref": "#/$defs/id" }, "name": { "type": "string", "minLength": 1, "maxLength": 80 }, "cwd": { "type": "string", "minLength": 1, "maxLength": 4096, "pattern": "^/" }, "developerInstructions": { "type": "string", "minLength": 1, "maxLength": 65536 }, "toolsetVersion": { "type": "integer", "minimum": 1 }, "model": { "type": "string", "maxLength": 256 }, "effort": { "type": "string", "maxLength": 128 } } },
@@ -758,8 +756,6 @@
       "properties": {
         "type": { "const": "event" }, "v": { "const": 1 }, "event": { "const": "puck.event" },
         "assistantId": { "$ref": "#/$defs/id" }, "seq": { "type": "integer", "minimum": 1 },
-        "authorizationRuleList": { "$ref": "#/$defs/puckAuthorizationRuleList" },
-        "authorizationEvent": { "$ref": "#/$defs/puckAuthorizationEvent" },
         "kind": { "type": "string", "minLength": 1, "maxLength": 128 }, "payload": { "type": "object", "maxProperties": 64 }
       }
     },

@@ -15,9 +15,8 @@ type Request = (method: string, target: string, params: Record<string, unknown>)
 type SubscribeEvents = (listener: (event: Record<string, unknown>) => void) => () => void;
 type Device = { deviceId: string; name?: string; capabilities?: Record<string, boolean> };
 type Assistant = { assistantId: string; name: string; avatar?: string; description?: string; customContext?: string; brainDeviceId: string; status: string; permissionMode?: "full" | "ask"; unreadCount?: number; lastMessagePreview?: string; lastActivityAt?: string };
-import type { PuckAuthorizationRule as AuthorizationRule, PuckAuthorizationCard as AuthorizationCardData } from "../generated/protocol";
-const _authorizationCardContract: AuthorizationCardData = { authorizationId: "protocol-contract" };
-void _authorizationCardContract;
+export type AuthorizationRule = { id: string; assistantId: string; actionType: string; deviceId: string; cwd: string; createdAt: string; repo?: string; host?: string };
+export type AuthorizationCardData = { authorizationId: string; actionType?: string; repo?: string; pullRequest?: number; headSha?: string; tag?: string; target?: string; b7?: boolean; rejectOnly?: boolean; notice?: string; commandSnippet?: string };
 type Message = { id: string; assistantId?: string; authorAssistantId?: string; authorName?: string; role: string; kind: string; text: string; cardJSON?: string; createdAt?: string; workSummary?: string; reaction?: string; replyTo?: string };
 type PuckGroup = { groupId: string; name: string; members: Array<{ assistantId: string; name: string }>; lastMessagePreview?: string; lastActivityAt?: string };
 type SidebarMenu = { x: number; y: number; kind: "section"; id: string; name: string } | { x: number; y: number; kind: "blank" } | { x: number; y: number; kind: "assistant"; id: string; name: string };
@@ -283,10 +282,10 @@ function Card({ message, submitting, onAction }: { message: Message; submitting:
     <div className="puck-card-title"><span className="puck-card-icon" aria-hidden="true">◇</span><strong>{terminal ? "授权已处理" : data.b7 ? "执行层检测到合并或打 tag" : "需要授权"}</strong></div>
     <p>{message.text}</p>
     {repositoryCardSummary(data) && <p>{repositoryCardSummary(data)}</p>}
-    {data.b7 && <><p>{String(data.repo || "仓库未知")}</p>{data.commandSnippet != null && <code>{String(data.commandSnippet)}</code>}<p>Full 模式下执行层检测只是尽力而为，请配合 GitHub 分支保护</p></>}
+    {Boolean(data.b7) && <><p>{String(data.repo || "仓库未知")}</p>{data.commandSnippet != null && <code>{String(data.commandSnippet)}</code>}<p>Full 模式下执行层检测只是尽力而为，请配合 GitHub 分支保护</p></>}
     {String(data.actionType || "").startsWith("repo:") && <p>合并和打 tag 一律需要规则或你的确认（Full Access 也一样）</p>}
     {data.notice != null && <p>{String(data.notice)}</p>}
-    {data.rejectOnly && <p>不允许随 release 上传附件</p>}
+    {Boolean(data.rejectOnly) && <p>不允许随 release 上传附件</p>}
     <dl>{data.action != null && <><dt>动作</dt><dd>{String(data.action)}</dd></>}{data.deviceId != null && <><dt>主机</dt><dd>{String(data.deviceId)}</dd></>}{data.cwd != null && <><dt>目录</dt><dd className="puck-mono">{String(data.cwd)}</dd></>}{data.expiresAt != null && <><dt>有效期</dt><dd title={new Date(String(data.expiresAt)).toLocaleString("zh-CN")}>{expiryLabel(data.expiresAt)}</dd></>}</dl>
     {(data.risk != null || data.riskTags != null) && <p className="puck-risk"><span aria-hidden="true">△</span>风险：{String(data.risk || arrayData<string>(data.riskTags).join("、") || "无额外风险")}</p>}
     {data.reason != null && <p className="puck-risk"><span aria-hidden="true">△</span>原因：{String(data.reason)}</p>}

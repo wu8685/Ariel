@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"os"
+	"strings"
 	"sync"
 	"syscall"
 )
@@ -23,10 +24,12 @@ type storedThread struct {
 }
 
 type world struct {
-	Threads  map[string]storedThread `json:"threads"`
-	TaskID   string                  `json:"taskId"`
-	Envelope string                  `json:"envelope"`
-	Recalls  map[string]string       `json:"recalls"`
+	Threads        map[string]storedThread `json:"threads"`
+	TaskID         string                  `json:"taskId"`
+	Envelope       string                  `json:"envelope"`
+	RepoAuth       map[string]string       `json:"repoAuth,omitempty"`
+	EnvelopeThread string                  `json:"envelopeThread,omitempty"`
+	Recalls        map[string]string       `json:"recalls"`
 }
 
 var stateMu sync.Mutex
@@ -117,7 +120,36 @@ func rememberedTask() string {
 }
 
 func rememberEnvelope(text string) {
-	withState(func(state *world) { state.Envelope = text })
+	withState(func(state *world) {
+		state.Envelope = text
+		var payload struct {
+			AuthorizationID string `json:"authorizationId"`
+		}
+		start := strings.Index(text, "{\"source\":\"authorization\"")
+		if start < 0 {
+			return
+		}
+		line := text[start:]
+		if end := strings.Index(line, "\n"); end >= 0 {
+			line = line[:end]
+		}
+		if json.Unmarshal([]byte(line), &payload) == nil && payload.AuthorizationID != "" {
+			if state.RepoAuth == nil {
+				state.RepoAuth = map[string]string{}
+			}
+			state.RepoAuth[state.EnvelopeThread] = payload.AuthorizationID
+		}
+	})
+}
+
+func rememberEnvelopeThread(threadID string) {
+	withState(func(state *world) { state.EnvelopeThread = threadID })
+}
+
+func rememberedRepoAuthorization(threadID string) string {
+	var id string
+	withState(func(state *world) { id = state.RepoAuth[threadID] })
+	return id
 }
 
 func rememberRecall(name string, payload map[string]any) {

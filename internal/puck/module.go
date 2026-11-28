@@ -802,7 +802,7 @@ func (b toolBackend) Authorize(ctx context.Context, assistantID string, action p
 	if err != nil {
 		return "", err
 	}
-	card, _ := json.Marshal(map[string]any{"authorizationId": auth.ID, "rules": decision.Rules, "actionHash": auth.ActionHash, "action": authorizationActionLabel(action.Tool, arguments.Action), "reason": arguments.Reason, "summary": arguments.Summary, "deviceId": arguments.DeviceID, "cwd": arguments.CWD, "riskTags": arguments.RiskTags, "expiresAt": auth.ExpiresAt, "cardState": "pending", "b7": auth.B7, "repo": auth.Repo, "pullRequest": auth.PullRequest, "tag": auth.Tag, "rejectOnly": auth.RejectOnly, "notice": B7CardNotice(arguments.Prompt), "mismatch": providedRepoAuthorization != ""})
+	card, _ := json.Marshal(map[string]any{"authorizationId": auth.ID, "rules": decision.Rules, "actionHash": auth.ActionHash, "action": authorizationActionLabel(action.Tool, arguments.Action), "reason": arguments.Reason, "summary": arguments.Summary, "deviceId": arguments.DeviceID, "cwd": arguments.CWD, "riskTags": arguments.RiskTags, "expiresAt": auth.ExpiresAt, "cardState": "pending", "b7": auth.B7, "actionType": auth.ActionType, "repo": auth.Repo, "pullRequest": auth.PullRequest, "headSha": auth.HeadSHA, "tag": auth.Tag, "target": auth.Target, "rejectOnly": auth.RejectOnly, "notice": B7CardNotice(arguments.Prompt), "commandSnippet": B7CommandSnippet(arguments.Prompt), "mismatch": providedRepoAuthorization != ""})
 	text := arguments.Summary
 	if text == "" {
 		text = "这个操作需要你确认后才能继续。"

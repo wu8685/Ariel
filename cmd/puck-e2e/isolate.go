@@ -19,6 +19,8 @@ type Isolation struct {
 	BrainRoot      string `json:"brainRoot"`
 	WorkspaceA     string `json:"workspaceA"`
 	WorkspaceB     string `json:"workspaceB"`
+	ToolBinDir     string `json:"toolBinDir"`
+	RepoLedger     string `json:"repoLedger"`
 	CodexBinary    string `json:"codexBinary,omitempty"`
 	IPCSocket      string `json:"ipcSocket,omitempty"`
 	CodexConfig    string `json:"codexConfig"`
@@ -36,6 +38,8 @@ func layout(root, binary, socket string) Isolation {
 		BrainRoot:     filepath.Join(root, "brain"),
 		WorkspaceA:    filepath.Join(root, "workspace-a"),
 		WorkspaceB:    filepath.Join(root, "workspace-b"),
+		ToolBinDir:    filepath.Join(root, "tool-bin"),
+		RepoLedger:    filepath.Join(root, "repo-ledger.jsonl"),
 		CodexBinary:   binary,
 		IPCSocket:     socket,
 		CodexConfig:   "not-opened",
@@ -51,7 +55,7 @@ func validateIsolation(iso Isolation) error {
 	if err != nil {
 		return err
 	}
-	for _, path := range []string{iso.PuckDir, iso.DBPath, iso.HarnessDB, iso.AgentStateDir, iso.BrainRoot, iso.WorkspaceA, iso.WorkspaceB} {
+	for _, path := range []string{iso.PuckDir, iso.DBPath, iso.HarnessDB, iso.AgentStateDir, iso.BrainRoot, iso.WorkspaceA, iso.WorkspaceB, iso.ToolBinDir, iso.RepoLedger} {
 		if err := pathInside(root, path); err != nil {
 			return err
 		}
@@ -102,7 +106,7 @@ func prepareTree(iso Isolation) error {
 	if err := validateIsolation(iso); err != nil {
 		return err
 	}
-	for _, dir := range []string{iso.PuckDir, iso.AgentStateDir, iso.BrainRoot, iso.WorkspaceA, iso.WorkspaceB} {
+	for _, dir := range []string{iso.PuckDir, iso.AgentStateDir, iso.BrainRoot, iso.WorkspaceA, iso.WorkspaceB, iso.ToolBinDir} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err
 		}
