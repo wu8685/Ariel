@@ -54,7 +54,6 @@ func headlessLiveFactory(binary string) LiveFactory {
 // Desktop IPC and never launches a GUI.
 type headlessLive struct {
 	binary, threadID, cwd string
-	executionShellPath    string
 	startInteractive      func(context.Context, string, string) (executionProcess, error)
 	mu                    sync.Mutex
 	process               executionProcess
@@ -106,7 +105,6 @@ func (l *headlessLive) start(ctx context.Context, messageID, text string, images
 		}
 		params["sandboxPolicy"] = policy["sandboxPolicy"]
 	}
-	addExecutionShellEnvironment(params, l.executionShellPath)
 	var started struct {
 		Turn struct {
 			ID string `json:"id"`

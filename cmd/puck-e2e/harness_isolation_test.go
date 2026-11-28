@@ -1,0 +1,119 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/wu8685/Ariel/internal/codex/appserver"
+	"github.com/wu8685/Ariel/internal/probe"
+)
+
+func TestHarnessLauncherKeepsModelHomeAndIsolatesCommandEnvironment(t *testing.T) {
+	if os.Getenv("ARIEL_E2E_HARNESS_PROBE") != "1" {
+		t.Skip("explicit local Codex harness probe")
+	}
+	home := t.TempDir()
+	root := filepath.Join(home, "fixture")
+	defaults, err := probe.Defaults()
+	if err != nil {
+		t.Skip("Codex Desktop bundle is unavailable")
+	}
+	iso := layout(root, probe.BundledBinary(defaults.AppPath), "not-used")
+	if err := prepareTree(iso); err != nil {
+		t.Fatal(err)
+	}
+	launcher, err := prepareRepoTools(iso)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	rpc, err := appserver.Start(ctx, launcher, iso.WorkspaceA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rpc.Close()
+	var response struct {
+		Config map[string]json.RawMessage `json:"config"`
+	}
+	if err := rpc.Call(ctx, "config/read", map[string]any{"includeLayers": false, "cwd": iso.WorkspaceA}, &response); err != nil {
+		t.Fatal(err)
+	}
+	var policy struct {
+		Inherit string            `json:"inherit"`
+		Set     map[string]string `json:"set"`
+	}
+	if err := json.Unmarshal(response.Config["shell_environment_policy"], &policy); err != nil {
+		t.Fatal(err)
+	}
+	if policy.Set["PATH"] != iso.ToolBinDir+":/usr/bin:/bin:/usr/sbin:/sbin" || policy.Set["GH_TOKEN"] != "" || policy.Set["GITHUB_TOKEN"] != "" || policy.Set["HOME"] != root || policy.Set["CODEX_HOME"] != root || policy.Set["GH_CONFIG_DIR"] != filepath.Join(root, "empty-gh-config") {
+		t.Fatalf("isolated shell policy mismatch: path=%t credentialsEmpty=%t home=%t codexHome=%t ghConfig=%t", policy.Set["PATH"] == iso.ToolBinDir+":/usr/bin:/bin:/usr/sbin:/sbin", policy.Set["GH_TOKEN"] == "" && policy.Set["GITHUB_TOKEN"] == "", policy.Set["HOME"] == root, policy.Set["CODEX_HOME"] == root, policy.Set["GH_CONFIG_DIR"] == filepath.Join(root, "empty-gh-config"))
+	}
+	if _, err := os.Stat(filepath.Join(root, "AGENTS.md")); err != nil {
+		t.Fatal("isolated instructions file is missing")
+	}
+}
+
+func TestHarnessLauncherAddsLoginShellDefence(t *testing.T) {
+	root := t.TempDir()
+	probe := filepath.Join(root, "codex-probe")
+	if err := os.WriteFile(probe, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	iso := layout(filepath.Join(root, "state"), probe, "not-used")
+	if err := prepareTree(iso); err != nil {
+		t.Fatal(err)
+	}
+	launcher, err := prepareRepoTools(iso)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(launcher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fragment := range []string{"shell_environment_policy.set.PATH", "shell_environment_policy.set.HOME", "shell_environment_policy.set.CODEX_HOME", "shell_environment_policy.set.GH_CONFIG_DIR", "ZDOTDIR"} {
+		if !strings.Contains(string(body), fragment) {
+			t.Errorf("launcher lacks %s", fragment)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(iso.Root, "AGENTS.md")); err != nil {
+		t.Fatal("isolated instructions file is missing")
+	}
+}
+
+func TestRepositoryPreflightRequiresFakeToolsAndLocalRemotes(t *testing.T) {
+	root := t.TempDir()
+	iso := layout(root, "/bin/true", "not-used")
+	if err := prepareTree(iso); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prepareRepoTools(iso); err != nil {
+		t.Fatal(err)
+	}
+	path := iso.ToolBinDir + ":/usr/bin:/bin:/usr/sbin:/sbin"
+	if err := prepareLocalRepositoryRemotes(iso); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GH_TOKEN", "")
+	t.Setenv("GITHUB_TOKEN", "")
+	result, err := checkRepositoryPreflight(context.Background(), iso, path)
+	if err != nil || !result.ToolsIsolated || !result.RemotesLocal || !result.CredentialsEmpty {
+		t.Fatalf("preflight=%+v err=%v", result, err)
+	}
+	command := exec.Command("git", "-C", iso.WorkspaceA, "remote", "set-url", "origin", "https://example.invalid/owner/repo.git")
+	command.Env = append(os.Environ(), "PATH="+path, "PUCK_E2E_REPO_LEDGER="+iso.RepoLedger)
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("remote fixture: %s", output)
+	}
+	result, err = checkRepositoryPreflight(context.Background(), iso, path)
+	if err == nil || result.RemotesLocal {
+		t.Fatalf("external remote accepted: %+v err=%v", result, err)
+	}
+}

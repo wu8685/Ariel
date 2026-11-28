@@ -48,34 +48,6 @@ func (p *recordingExecutionProcess) Close() error {
 	return nil
 }
 
-func TestPuckExecutionShellEnvironmentScopedToHeadlessThreads(t *testing.T) {
-	path := "/isolated/tool-bin:/usr/bin:/bin"
-	process := newRecordingExecutionProcess()
-	bootstrapper := AppServerBootstrapper{
-		Binary:             "/fixture/codex",
-		ExecutionShellPath: path,
-		startInteractive: func(context.Context, string, string) (executionProcess, error) {
-			return process, nil
-		},
-	}
-	_, err := bootstrapper.BootstrapWithExecutionPolicy(context.Background(), t.TempDir(), "00000000-0000-4000-8000-000000000076", "fixture", nil, nil, "full")
-	if !errors.Is(err, appserver.ErrOutcomeUnknown) {
-		t.Fatalf("bootstrap error=%v", err)
-	}
-	assertExecutionShellEnvironment(t, process.calls["thread/start"], path)
-
-	live := newHeadlessLive("/fixture/codex", "thread-fixture", t.TempDir())
-	live.executionShellPath = path
-	live.startInteractive = func(context.Context, string, string) (executionProcess, error) {
-		return process, nil
-	}
-	defer live.Close()
-	if _, err := live.StartWithExecutionPolicy(context.Background(), "message-fixture", "fixture", nil, "full"); err != nil {
-		t.Fatal(err)
-	}
-	assertExecutionShellEnvironment(t, process.calls["turn/start"], path)
-}
-
 func TestPuckExecutionShellEnvironmentDefaultsToUnchanged(t *testing.T) {
 	process := newRecordingExecutionProcess()
 	live := newHeadlessLive("/fixture/codex", "thread-fixture", t.TempDir())
@@ -88,25 +60,5 @@ func TestPuckExecutionShellEnvironmentDefaultsToUnchanged(t *testing.T) {
 	}
 	if _, exists := process.calls["turn/start"]["config"]; exists {
 		t.Fatal("default execution thread unexpectedly overrides the Codex environment")
-	}
-}
-
-func TestPuckExecutionShellEnvironmentPreservesModelConfig(t *testing.T) {
-	params := map[string]any{"config": map[string]any{"model_reasoning_effort": "high"}}
-	addExecutionShellEnvironment(params, "/fixture/tool-bin:/usr/bin:/bin")
-	config := params["config"].(map[string]any)
-	if config["model_reasoning_effort"] != "high" {
-		t.Fatal("shell environment overwrote execution settings")
-	}
-	assertExecutionShellEnvironment(t, params, "/fixture/tool-bin:/usr/bin:/bin")
-}
-
-func assertExecutionShellEnvironment(t *testing.T, params map[string]any, path string) {
-	t.Helper()
-	config, _ := params["config"].(map[string]any)
-	policy, _ := config["shell_environment_policy"].(map[string]any)
-	set, _ := policy["set"].(map[string]any)
-	if policy["inherit"] != "all" || set["PATH"] != path || set["GH_TOKEN"] != "" || set["GITHUB_TOKEN"] != "" {
-		t.Fatalf("shell environment policy=%#v", policy)
 	}
 }
