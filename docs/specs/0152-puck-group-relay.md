@@ -150,7 +150,7 @@ sequenceDiagram
 | --- | --- |
 | `groupId` | 必填。调用方必须是该群成员 |
 | `text` | 必填，1–4000 个 Unicode 码位 |
-| `chainKey` | 可选。省略时继承本回合唤醒所关联的链；本回合不是群唤醒且群里又没有可继承的链时，不建链、不记跳数 |
+| `chainKey` | 可选。群唤醒回合及其执行任务的结果唤醒一律沿用来源链，传入的不同值被忽略。没有群来源时可以指定；省略时，群里恰好一条 active 链就继承它，否则带有效 @ 的发言以 `group:<messageId>` 建链（见 §6.1 末「链归属与跨群调用」） |
 | `output` | 可选，枚举 `none` / `commit` / `pr_state` / `verdict`，默认 `none` |
 
 成功：`{messageId, groupId, posted: true, mentions, chainKey, hop, wakeId}`。随后按 5.1 的同一套规则写 inbox、enqueue wake，并按 §8 记跳数。`text` 里的 @ 与解析规则相同。
@@ -162,6 +162,14 @@ sequenceDiagram
 - 每个目标成员在同一 `wakeId` 下最多被唤醒一次，即使正文里被 @ 了多次，或同一唤醒里发生了重复调用。
 
 此工具不得进入执行会话的工具集。旧的 `send_message` 保持 1:1，不增加目标助理字段。
+
+#### 链归属与跨群调用（2026-11-28 QA 修订）
+
+`chainKey` 为可选字段。群 @ 唤醒回合，以及来源可追溯到群链的执行任务结果唤醒回合，必须沿用来源链。调用方省略、重复填写或填写不同的 `chainKey`，都使用来源链的 canonical key；不同值被忽略，不建立新链或别名。返回值的 `chainKey` 为实际计费的 canonical key。因此 issue 变为 PR、每跳换 key 均不能重置 `hop_count` 或 `idle_hops`。
+
+没有群来源的回合，可以指定 `chainKey`；省略时，仅当目标群恰好存在一条 active 链才继承该链。不存在唯一可继承链而本次发言含有效 @ 时，以本次 `post_group` 成功消息的 ID 建立 `group:<messageId>` 链，并把这次 Bot 发言计为第 1 跳。后续被唤醒的回合继承该链。没有有效 @、没有群来源且没有指定或可继承链的发言可以只落消息。
+
+群唤醒及其执行任务结果唤醒只允许向来源群 `post_group`。目标群不同，返回 `WAKE_GROUP_MISMATCH`，不写消息、不写 receipt、不入 inbox、不 enqueue wake。即使这是本回合第一次调用，也须拒绝。已成功调用的同一 wake 再向不同群调用，同样返回该错误，不能返回其它群的成功 receipt。同群重复调用保留首次成功的幂等语义。普通 1:1 回合没有 `BrainWake.ID`，不受来源群限制，其发帖幂等范围为 turn + group；结果中的 `wakeId` 仍返回回合身份。没有群来源的任务 wake 首次可选择任一所属群，成功后同一 wake 绑定首次发帖的群。
 
 ### 6.2 `start_task` 的 `harness`（第三阶段才生效）
 
@@ -251,6 +259,12 @@ CREATE TABLE group_relay_chains (
 
 `group:` 唤醒不使用 5 分钟的 `wakeTaskInterval`。比照 `nextWakeTimeLocked` 里对 `queue:inbox:` 已有的短间隔特例，新增 `wakeGroupInterval`，默认 2 秒。群唤醒使用单独的全局窗口（默认每分钟 20 次），不要和任务事件的 6 次/分钟挤在一起。超过每分钟 20 次的群唤醒必须推迟（写入或更新 `NotBefore`），**不得丢弃**。刷屏主要靠链预算和总开关，不靠 5 分钟间隔。用可注入的时钟（fake clock）覆盖这套限频与定时器，见 §10 与 §14.6。
 
+### 8.1 预算不可绕过与结果挂起（2026-11-28 QA 修订）
+
+所有会叫醒成员的群发言必须属于一条非空链。用户发言仍不计跳；Bot 发言在继承链上计跳，普通 1:1 或其执行任务结果发起带有效 @ 的群接力也计第 1 跳。连续两跳 `output=none` 在第 2 跳停止；自报产出仍最多 6 跳（或配置的 cap）。达到停止条件的该次发帖不得再叫醒成员。每次 active → stopped 转换只产生一条停链通知，其中仅出现一次 `@Walk`。
+
+链停止时，未投递的群 @ wake 及对应群 inbox 被清理；Walk 恢复链时不重放这些旧群 @。群来源的执行任务结果 wake 则保留在 `brain_wakes`，以其来源链的 stopped 状态挂起：停止前已排队的结果、停止期间新到达的结果都不能删除或投递。Walk 唯一指认恢复链后，保留的结果唤醒继续受现有忙碌、设备在线和限频条件约束，并恰好投递一次。该规则不改变 Walk 回复清零预算和从当前回复继续的语义。
+
 ## 9. 合并与打 tag（扩展 0138）
 
 现有规则仍然按设备加目录匹配，行为不变。本稿在 P2 增加一类「仓库动作」规则，用来覆盖 0138 原先列为非目标的合并和打 tag，且只限这两个动作：
@@ -273,6 +287,10 @@ CREATE TABLE group_relay_chains (
 3. 不再用 1 秒 `ticker` 做 `pumpAll`。设备重新上线仍走现有的 `DeviceStatus` → `reconcileDevice`。
 4. Relay 重启后，必须根据库里尚未投递的 `brain_wakes.not_before` 重新设置定时器（re-arm），不得丢掉已推迟的唤醒，也不得等到下一次偶然泵才投递。
 5. 群 @ 到达时目标成员的 Agent（大脑所在设备）离线：唤醒仍然入库，不当场失败丢弃。设备重新上线后经 `reconcileDevice`（或与之等价的重订阅／补拉）投递**恰好一次**。
+
+### 10.1 挂起队列与定时器（2026-11-28 QA 修订）
+
+结果唤醒的挂起由持久化的任务来源和链状态判断，无需第二套队列。调度与 timer 选择候选时跳过 stopped 链的结果 wake，不允许它阻塞同一助理的其它可投递工作，也不能为已经到期但仍挂起的 wake 不断设置零延迟 timer。Walk 恢复链后重新计算候选与最早 `NotBefore`；到期且空闲时投递，未来到期的仍重新布防。Relay 重启不删除挂起结果，不改变其身份、去重键、内容或调度时间。
 
 ## 11. Harness
 
@@ -337,6 +355,14 @@ Schema 14 的回滚必须按下列步骤执行，没有就地 14→13 降级迁�
 - Walk 的回复能唯一确定一条 `stopped` 链时：该链重新 `active`，`hop_count` 与 `idle_hops` 都清零，从当前这一跳继续，而不是从头再跑一遍。
 - Walk **不带 @**、正文也指不出唯一一条链：该群恰好一条 `stopped` 链时按上款恢复；该群有多于一条 `stopped` 链时，**一条都不恢复**，群里出现请 Walk 点名要接上哪一条的提示。
 
+#### 14.4 补充（2026-11-28 QA 修订）
+
+两个 Bot 交替 `post_group`、每跳提供不同 key；分别以 `none` 和 `verdict` 验证第 2 跳／第 6 跳停止，canonical key 始终不变，没有新增链，停止通知恰好一条且 `@Walk` 恰好一次，之后不再唤醒任何成员。群来源任务结果也必须继承同一预算。
+
+普通 1:1 回合及其任务结果，在目标群无 active 链或有多条 active 链时，带有效 @ 的首次发言以 `group:<messageId>` 建链并计 hop=1；后续接棒继承，在上述两个阈值停止。队列中的任一群 wake 必须关联非空链。自 @ 不写 `bot_inbox`、不 enqueue `brain_wakes`。
+
+同一 wake 跨群发言返回 `WAKE_GROUP_MISMATCH`，无任何写入或新唤醒；原群重试仍返回原 receipt。普通 1:1 回合可向不同所属群发言，各群内分别幂等。
+
 ### 14.5 跨 Bot 交接（P1）
 
 - 同一群的 QA 用 `start_task` 的 `referenceThreads` 引用 Lauren 的执行会话：交接包只有链接（`deviceId` / `threadId` / `cwd` / `codex://threads/...`），不含对方会话原文。
@@ -350,6 +376,10 @@ Schema 14 的回滚必须按下列步骤执行，没有就地 14→13 降级迁�
 - Relay 重启时若库里有未来的 `NotBefore`：定时器必须按这些值重新设置（re-arm）。把时钟拨到该时刻后，唤醒被投递恰好一次，不必再等下一轮偶然的泵。
 - 目标成员的 Agent 离线时向群里 @ 该成员：唤醒入库；Agent 重新上线后经 `reconcileDevice`（或等价路径）投递恰好一次，不得在离线期间丢弃，也不得在重连后投两次。
 - 重启前后 `group_relay_chains` 的 `chain_key`、`hop_count`、`idle_hops`、`status`、`last_message_id` 与停机前一致；已 `stopped` 的链重启后不会自行恢复为 `active`。
+
+#### 14.6 补充（2026-11-28 QA 修订）
+
+链 stopped 期间执行任务完成：结果 wake 不投递但仍在库。重启 Relay、重连 Agent 后仍保留且不投递。Walk 回复恢复该链后，结果 wake 恰好投递一次；重复 pump、重复结论或后续重连不能重复投递。另覆盖停止前已排队的结果不被停链事务删除，以及挂起结果不阻塞其它工作。既有 `Test0152ResumeNeverReplaysStoppedQueuedMentions` 和停止群 @ 清理断言必须继续通过。
 
 ### 14.7 Schema 14 回滚（P1，QA 必须按 §13 真实演练）
 
@@ -374,3 +404,4 @@ Schema 14 的回滚必须按下列步骤执行，没有就地 14→13 降级迁�
 2. ~~`output` 是否要用 watch 摘要交叉校验。~~ **已接受**：继续采信 Bot 在 `post_group` 里自报的 `output`，P1／P2 都不做交叉校验。误报由 §14.4 的夹具约束——两个 Bot 每一跳都虚报有产出时，链仍在第 6 跳停下并只 @Walk 一次。
 3. P3 的 Claude Code 适配用 CLI 还是 SDK，开工前用探针确认。
 4. 群唤醒注入 40 条是否够用。不够只改这个数字，不在代码里另设隐藏上限。
+5. **已知风险（P1 不改）**：`Module.message` 在 `turnMu` 与 `wakeMu` 内执行同步 Bridge 操作的问题暂不改变。锁外调用需要为 start／interrupt 的在途窗口增加回合预留、版本核对和失败恢复，并协调 tool call、turn completion 与 timer；简单移动调用会破坏本轮要求保持的私聊优先及旧回合隔离。本轮保留现状并运行完整 race 门禁，不宣称消除了外部调用阻塞风险。
