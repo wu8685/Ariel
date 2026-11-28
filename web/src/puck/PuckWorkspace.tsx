@@ -1,6 +1,7 @@
 import { Component, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import type { PuckAuthorizationCard, PuckAuthorizationRule } from "../generated/puck-authorization";
 import { readScreenshotFiles, type ScreenshotDraft } from "../screenshots";
 import { useImeEnterGuard } from "../ime-enter";
 import { readAvatarImageFile } from "./avatarImageFile";
@@ -15,8 +16,8 @@ type Request = (method: string, target: string, params: Record<string, unknown>)
 type SubscribeEvents = (listener: (event: Record<string, unknown>) => void) => () => void;
 type Device = { deviceId: string; name?: string; capabilities?: Record<string, boolean> };
 type Assistant = { assistantId: string; name: string; avatar?: string; description?: string; customContext?: string; brainDeviceId: string; status: string; permissionMode?: "full" | "ask"; unreadCount?: number; lastMessagePreview?: string; lastActivityAt?: string };
-export type AuthorizationRule = { id: string; assistantId: string; actionType: string; deviceId: string; cwd: string; createdAt: string; repo?: string; host?: string };
-export type AuthorizationCardData = { authorizationId: string; actionType?: string; repo?: string; pullRequest?: number; headSha?: string; tag?: string; target?: string; b7?: boolean; rejectOnly?: boolean; notice?: string; commandSnippet?: string };
+export type AuthorizationRule = Omit<PuckAuthorizationRule, "repo" | "host"> & Partial<Pick<PuckAuthorizationRule, "repo" | "host">>;
+export type AuthorizationCardData = PuckAuthorizationCard;
 type Message = { id: string; assistantId?: string; authorAssistantId?: string; authorName?: string; role: string; kind: string; text: string; cardJSON?: string; createdAt?: string; workSummary?: string; reaction?: string; replyTo?: string };
 type PuckGroup = { groupId: string; name: string; members: Array<{ assistantId: string; name: string }>; lastMessagePreview?: string; lastActivityAt?: string };
 type SidebarMenu = { x: number; y: number; kind: "section"; id: string; name: string } | { x: number; y: number; kind: "blank" } | { x: number; y: number; kind: "assistant"; id: string; name: string };

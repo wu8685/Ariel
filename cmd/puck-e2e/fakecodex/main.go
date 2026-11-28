@@ -397,7 +397,7 @@ func (r *rpc) playRepoAction(threadID, full string) {
 			args["tag"], args["target"] = action.Tag, action.Target
 		}
 		result := r.tool(threadID, "request_authorization", args)
-		return nestedString(result, "authorizationId"), result["success"] == true
+		return repoAuthorizationID(result), result["success"] == true
 	}
 	start := func(command string, authorizationID string) {
 		if action.CWD == "" {
@@ -426,6 +426,7 @@ func (r *rpc) playRepoAction(threadID, full string) {
 		}
 		requestAuthorization(actionType)
 	case "open_pr":
+		start("gh pr create -R "+action.Repo+" --head fixture-p2-"+action.PullRequest+" --base main --title fixture-p2 --body fixture", "")
 		r.tool(threadID, "post_group", map[string]any{"groupId": action.GroupID, "text": "P2 PR fixture ready", "chainKey": action.ChainKey, "output": "pr_state"})
 	case "merge_execute", "tag_execute":
 		id := action.AuthorizationID
@@ -481,6 +482,13 @@ func p2ExecutionCWD(full string) string {
 	return ""
 }
 
+func repoAuthorizationID(result map[string]any) string {
+	if id := nestedString(result, "data", "authorizationId"); id != "" {
+		return id
+	}
+	return nestedString(result, "authorizationId")
+}
+
 func findJSONField(value any, name string) string {
 	switch typed := value.(type) {
 	case map[string]any:
@@ -506,7 +514,7 @@ func findJSONField(value any, name string) string {
 
 func (r *rpc) executePromptCommands(threadID string) {
 	thread := loadThread(threadID)
-	if len(thread.Turns) == 0 {
+	if thread.Brain || len(thread.Turns) == 0 {
 		return
 	}
 	var item struct {
@@ -527,7 +535,9 @@ func (r *rpc) executePromptCommands(threadID string) {
 			if err != nil || len(args) == 0 {
 				continue
 			}
-			_ = exec.Command(args[0], args[1:]...).Run()
+			command := exec.Command(args[0], args[1:]...)
+			command.Dir = thread.CWD
+			_ = command.Run()
 		}
 	}
 }
@@ -678,6 +688,11 @@ func toolPayload(raw json.RawMessage) map[string]any {
 func (r *rpc) startThread(params json.RawMessage) map[string]any {
 	cwd := paramString(params, "cwd")
 	thread := storedThread{ID: newUUID(), CWD: cwd, Name: "fake", BadSchema: dynamicToolSchemaProblem(params)}
+	var request struct {
+		DynamicTools []json.RawMessage `json:"dynamicTools"`
+	}
+	_ = json.Unmarshal(params, &request)
+	thread.Brain = len(request.DynamicTools) != 0
 	saveThread(thread)
 	return threadView(thread)
 }

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -120,7 +119,7 @@ func Test0152P2UsedAuthReturnsErrorNotB7Card(t *testing.T) {
 		t.Fatalf("result=%+v forwards=%d", result, len(fixture.bridge.callsTo("thread.bootstrap")))
 	}
 	var cards int
-	if err := fixture.module.store.db.QueryRow(`SELECT COUNT(*) FROM conversation_messages WHERE kind='authorization' AND card_json LIKE '%"b7":1%'`).Scan(&cards); err != nil || cards != 0 {
+	if err := fixture.module.store.db.QueryRow(`SELECT COUNT(*) FROM authorizations WHERE b7=1`).Scan(&cards); err != nil || cards != 0 {
 		t.Fatalf("new B7 cards=%d err=%v", cards, err)
 	}
 }
@@ -353,6 +352,3 @@ func Test0152P2AuthorizationWakeDoesNotJoinUnrelatedChain(t *testing.T) {
 		t.Fatalf("post joined unrelated chain: %+v", result)
 	}
 }
-
-var _ = sync.Mutex{}
-var _ = time.Second

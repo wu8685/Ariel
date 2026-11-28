@@ -2,7 +2,6 @@ package puck
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -277,46 +276,45 @@ func Test0152P2ReleaseWhitelist(t *testing.T) {
 }
 
 func Test0152P2ExpiryBoundaryFakeClock(t *testing.T) {
-	fixture := newPolicyFixture(t, "ask")
-	fixture.module.setBrainReadyForTest(false)
-	store, ctx := fixture.module.store, context.Background()
-	now := fixture.clock.Now()
-	service := NewAuthorizationService(store)
-	service.now = func() time.Time { return now }
-	a, err := service.Request(ctx, "assistant-a", FrozenAction{Tool: "request_authorization", ActionType: "request_authorization:deploy", Arguments: []byte(`{}`)}, []string{"B5"}, 30*time.Minute)
-	if err != nil {
-		t.Fatal(err)
-	}
-	now = a.ExpiresAt.Add(-time.Millisecond)
-	if err := service.Decide(ctx, "assistant-a", a.ID, "approve_once", a.ActionHash); err != nil {
-		t.Fatal(err)
-	}
-	now = a.ExpiresAt.Add(30 * time.Minute)
-	store.now = func() time.Time { return now }
-	if err := store.ClaimAuthorization(ctx, "assistant-a", a.ID, RepoObject{}, "claim-expiry-boundary", "start_task"); !errors.Is(err, ErrAuthorizationExpired) {
-		t.Fatalf("equal expiry claim=%v", err)
-	}
-	now = fixture.clock.Now()
-	store.now = func() time.Time { return now }
-	b, err := service.Request(ctx, "assistant-a", FrozenAction{Tool: "request_authorization", ActionType: "request_authorization:deploy", Arguments: []byte(`{}`)}, []string{"B5"}, 30*time.Minute)
-	if err != nil {
-		t.Fatal(err)
-	}
-	now = b.ExpiresAt
-	store.now = func() time.Time { return now }
-	fixture.module.now = func() time.Time { return now }
-	if err := fixture.module.store.UpsertMessage(ctx, Message{ID: "authorization-card:" + b.ID, AssistantID: "assistant-a", Role: "assistant", Kind: "authorization", CardJSON: `{"cardState":"pending"}`}); err != nil {
-		t.Fatal(err)
-	}
-	migrated, err := store.Authorization(ctx, "assistant-a", b.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := fixture.module.decideStoredAuthorization(ctx, migrated, "approve_once", "brain-a"); !errors.Is(err, ErrAuthorizationExpired) {
-		t.Fatalf("equal expiry approval=%v", err)
-	}
-	if _, err := store.BrainWakeByTask(ctx, "assistant-a", "authorization:"+b.ID+":expired"); err != nil {
-		t.Fatalf("approval boundary did not expire in place: %v", err)
+	t.Run("claim", func(t *testing.T) {
+		fixture := newPolicyFixture(t, "ask")
+		now := fixture.clock.Now()
+		auth := approvedRepoAuthorization(t, fixture.module.store, &now, "claim-boundary")
+		fixture.module.wakeMu.Lock()
+		defer fixture.module.wakeMu.Unlock()
+		fixture.clock.advance(auth.ExpiresAt.Add(-time.Millisecond))
+		if err := fixture.module.store.ClaimAuthorization(context.Background(), fixture.id, auth.ID, auth.RepoObject(), "claim-before", "start_task"); err != nil {
+			t.Fatalf("1ms before expiry claim=%v", err)
+		}
+		if err := fixture.module.store.ReleaseAuthorization(context.Background(), fixture.id, auth.ID, "claim-before", fixture.clock.Now()); err != nil {
+			t.Fatal(err)
+		}
+		fixture.clock.advance(auth.ExpiresAt)
+		if err := fixture.module.store.ClaimAuthorization(context.Background(), fixture.id, auth.ID, auth.RepoObject(), "claim-equal", "start_task"); !errors.Is(err, ErrAuthorizationExpired) {
+			t.Fatalf("equal expiry claim=%v", err)
+		}
+	})
+	for _, offset := range []time.Duration{-time.Millisecond, 0} {
+		t.Run(fmt.Sprint(offset), func(t *testing.T) {
+			fixture := newPolicyFixture(t, "ask")
+			id := fixture.pendingDecision(t, "request_authorization:deploy")
+			auth, _ := fixture.module.store.Authorization(context.Background(), fixture.id, id)
+			fixture.clock.advance(auth.ExpiresAt.Add(offset))
+			err := fixture.decideJSON(mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": id, "decision": "approve_once"}))
+			if offset < 0 {
+				stored, _ := fixture.module.store.Authorization(context.Background(), fixture.id, id)
+				if err != nil || stored.Status != "approved" || stored.ExpiresAtMS != fixture.clock.Now().Add(authorizationUseTTL).UnixMilli() {
+					t.Fatalf("1ms before expiry approve err=%v status=%s", err, stored.Status)
+				}
+			} else {
+				if err == nil || err.Error() != "AUTHORIZATION_EXPIRED" || fixture.wakeCount(t, "expired") != 1 {
+					t.Fatalf("equal expiry approval=%v", err)
+				}
+				if err := fixture.decideJSON(mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": id, "decision": "approve_once"})); err == nil || err.Error() != "AUTHORIZATION_EXPIRED" {
+					t.Fatalf("already expired approval=%v", err)
+				}
+			}
+		})
 	}
 }
 
@@ -383,5 +381,3 @@ func Test0152P2ReleaseOwnTokenOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 }
-
-var _ = sql.ErrNoRows

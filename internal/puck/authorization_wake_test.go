@@ -100,6 +100,37 @@ func Test0152P2CrashAfterDecideRedelivers(t *testing.T) {
 	}
 }
 
+func Test0152P2ExecutionDecisionCrashDoesNotReplay(t *testing.T) {
+	fixture := newPolicyFixture(t, "ask")
+	result := fixture.startMerge("")
+	if result.AuthorizationID == "" {
+		t.Fatal("missing execution authorization")
+	}
+	auth, err := fixture.module.store.Authorization(context.Background(), fixture.id, result.AuthorizationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.module.decideStoredAuthorization(context.Background(), auth, "approve_once", "brain-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.module.Close(); err != nil {
+		t.Fatal(err)
+	}
+	module, err := NewModuleWithClock(fixture.root, fixture.bridge, fixture.clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer module.Close()
+	stored, err := module.store.Authorization(context.Background(), fixture.id, auth.ID)
+	if err != nil || stored.Status != "used" || len(fixture.bridge.callsTo("thread.bootstrap")) != 0 {
+		t.Fatal("execution decision was replayed after restart")
+	}
+	var raw string
+	if err := module.store.db.QueryRow(`SELECT card_json FROM conversation_messages WHERE id=?`, "authorization-card:"+auth.ID).Scan(&raw); err != nil || !strings.Contains(raw, "已批准，未执行") {
+		t.Fatal("unfinished execution card was not marked on startup")
+	}
+}
+
 func Test0152P2BrainTurnRejectedKeepsWake(t *testing.T) {
 	fixture, id := pendingDecisionFixture(t, "approve_once")
 	fixture.bridge.turnFailures = 1
@@ -329,6 +360,21 @@ func Test0152P2ExpiryAfterAcceptedTurnBeforeWakeDelete(t *testing.T) {
 	if code := fixture.claimFrozenRepoAuthorization(id); code != "AUTHORIZATION_EXPIRED" {
 		t.Fatalf("claim code=%s", code)
 	}
+	fixture.module.holdAuthorizationWakeDeletionForTest = false
+	fixture.module.pendingMu.Lock()
+	delete(fixture.module.pending, fixture.id)
+	fixture.module.pendingMu.Unlock()
+	fixture.module.pumpAssistant(context.Background(), fixture.id)
+	starts := fixture.bridge.callsTo("puck.brain.turn.start")
+	var request struct {
+		Text string `json:"text"`
+	}
+	if len(starts) != 2 || json.Unmarshal([]byte(starts[1]), &request) != nil || !strings.Contains(request.Text, `"decision":"expired"`) {
+		t.Fatal("the next delivery was not the persisted expiry wake")
+	}
+	if len(fixture.bridge.callsTo("thread.bootstrap")) != 0 || fixture.wakeCount(t, "approve_once") != 0 {
+		t.Fatal("expired acceptance forwarded or revived approval")
+	}
 }
 
 func Test0152P2ExpiryDuringInFlightRejectedTurn(t *testing.T) {
@@ -385,5 +431,3 @@ func (f policyFixture) claimFrozenRepoAuthorization(id string) string {
 	result := f.module.tools.Execute(context.Background(), pucktools.Call{AssistantID: f.id, Tool: "start_task", Arguments: json.RawMessage(`{"deviceId":"exec-a","cwd":"/work","goal":"g","prompt":"gh pr merge 27 -R owner/repo --squash --match-head-commit ` + fixtureSHA + `","repoAuthorization":"` + id + `"}`)})
 	return result.Code
 }
-
-var _ = errors.New

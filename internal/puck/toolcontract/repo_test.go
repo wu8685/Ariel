@@ -31,7 +31,7 @@ func TestNormalizeRepoTable(t *testing.T) {
 		t.Fatalf("PR reference=%+v err=%v", pr, err)
 	}
 	for _, input := range []string{
-		"https://github.example.com/o/n", "https://user:pass@github.com/o/n",
+		"https://github.example.com/o/n", "https://user:pass@github.com/o/n", "https://git@github.com/o/n",
 		"fork-owner:branch", "o/n/extra", "-owner/n", "o/..", "o/a..b", "o/n:main",
 	} {
 		t.Run("reject_"+input, func(t *testing.T) {
@@ -43,6 +43,11 @@ func TestNormalizeRepoTable(t *testing.T) {
 	var repoErr *RepoError
 	if _, err := NormalizeRepo("https://github.example.com/o/n"); !errors.As(err, &repoErr) || repoErr.Code != "REPO_HOST_UNSUPPORTED" {
 		t.Fatalf("GHE error=%v", err)
+	}
+	for _, input := range []string{"git@git.example.com:owner/repo.git", "git.example.com/owner/repo"} {
+		if _, err := NormalizeRepo(input); !errors.As(err, &repoErr) || repoErr.Code != "REPO_HOST_UNSUPPORTED" {
+			t.Fatalf("unsupported host was not classified: err=%v", err)
+		}
 	}
 	for _, input := range []string{
 		"https://github.com/owner/repo/pull/27/files", "https://github.com/owner/repo?x=1",
