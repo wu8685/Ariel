@@ -1225,7 +1225,7 @@ func TestFirstMessageStartTaskHonorsFullAndAskModes(t *testing.T) {
 			}
 			arguments := `{"deviceId":"exec-a","cwd":"/fixture","goal":"test","prompt":"run isolated tests","riskTags":[],"clientTaskId":"00000000-0000-4000-8000-000000000244"}`
 			bridge.events <- relay.BrainEvent{DeviceID: "brain-a", ThreadID: "brain-thread-a", AssistantID: id, Name: "puck.brain.toolCall", Payload: json.RawMessage(`{"callId":"first-call-` + mode + `","tool":"start_task","arguments":` + arguments + `}`)}
-			duplicateArguments := `{"deviceId":"exec-a","cwd":"/fixture","goal":"test again","prompt":"run isolated tests again","riskTags":[],"clientTaskId":"00000000-0000-4000-8000-000000000245"}`
+			duplicateArguments := arguments
 			bridge.events <- relay.BrainEvent{DeviceID: "brain-a", ThreadID: "brain-thread-a", AssistantID: id, Name: "puck.brain.toolCall", Payload: json.RawMessage(`{"callId":"duplicate-call-` + mode + `","tool":"start_task","arguments":` + duplicateArguments + `}`)}
 
 			authorizationCount := func() int {

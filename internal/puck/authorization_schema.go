@@ -43,6 +43,17 @@ func migrateAuthorizations15(ctx context.Context, tx *sql.Tx, oldVersion int) er
 				return err
 			}
 		}
+		for _, column := range []struct{ name, definition string }{{"action_json", "TEXT NOT NULL DEFAULT ''"}, {"action_hash", "TEXT NOT NULL DEFAULT ''"}, {"rules_hit", "TEXT NOT NULL DEFAULT '[]'"}, {"expires_at", "TEXT NOT NULL DEFAULT ''"}, {"decided_at", "TEXT"}, {"created_at", "TEXT NOT NULL DEFAULT ''"}} {
+			var present int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('authorizations') WHERE name=?`, column.name).Scan(&present); err != nil {
+				return err
+			}
+			if present == 0 {
+				if err := exec(`ALTER TABLE authorizations ADD COLUMN ` + column.name + ` ` + column.definition); err != nil {
+					return err
+				}
+			}
+		}
 		var wakesTable int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='brain_wakes'`).Scan(&wakesTable); err != nil {
 			return err

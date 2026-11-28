@@ -39,7 +39,7 @@ func TestMemorySchemaMigratesFromV11(t *testing.T) {
 	if err := store.db.QueryRow(`SELECT count(*) FROM bot_memories_fts WHERE bot_memories_fts MATCH '机主啊'`).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("fts=%d err=%v", count, err)
 	}
-	if _, err := store.db.Exec(`PRAGMA user_version = 15`); err != nil {
+	if _, err := store.db.Exec(`PRAGMA user_version = 16`); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.migrate(context.Background()); err == nil || !strings.Contains(err.Error(), "newer") {
