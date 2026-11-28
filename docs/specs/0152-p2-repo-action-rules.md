@@ -1,11 +1,11 @@
 # 0152 P2：仓库动作授权规则（合并与打 tag）详细设计
 
-- 状态：Draft rev 3，等待 Walk 批准（§10 的 D1–D6 保持此前约定；D7 已按 N5 的表述由 QA 同意）。实现须等 Walk 批准后才开工。
+- 状态：Draft rev 4，等待 Walk 批准（§10 的 D1–D6 保持此前约定；D7 已按 N5 的表述由 QA 同意）。QA 对 rev 3 的阻塞已在本稿消除，实现仍须等 Walk 批准后才开工。
 - 日期：2026-11-28
 - 基线：`main@e1c4ad3ac0b5c9c7ffda285f9ff261bf8bc12dae`（`storeSchemaVersion` 14，`toolcontract.Version` 14，生产已上线）。文中 `文件:行号` 一律指该提交，§13 有逐条核对表。
 - 上位文档：[0152 Puck 群聊多 Bot 接力](0152-puck-group-relay.md) §9、§12 第 2 项、§14.9、§15.1、§15.6；[0138 持久授权规则](0138-puck-persistent-authorization-rules.md)
 - 不改变：0138 设备＋目录规则的匹配与 UI、Passkey 与 fresh owner、P1 的群接力与链预算、1:1 语义、大脑仍由 Codex app-server 承载。
-- 修订记录：rev 1（cdde83b）→ rev 2（a933fbc）响应首次评审；rev 2 → rev 3 响应 Ariel QA 对 PR #101 rev 2 的复审。对应关系：阻塞 N1、N2 → §5.4、§9.5；阻塞 N3 → §5.0；阻塞 N5 与 D7 → §5.6、§10；非阻塞 N4 → §5.2；N6 → §5.2、§9.4、§11；N7 → §5.2、§8、§10 D6；N8、N9 → §5.4、§12.1；N10 → §5.2、§5.5、§12。
+- 修订记录：rev 1（cdde83b）→ rev 2（a933fbc）响应首次评审；rev 2 → rev 3 响应 Ariel QA 对 PR #101 rev 2 的复审。对应关系：阻塞 N1、N2 → §5.4、§9.5；阻塞 N3 → §5.0；阻塞 N5 与 D7 → §5.6、§10；非阻塞 N4 → §5.2；N6 → §5.2、§9.4、§11；N7 → §5.2、§8、§10 D6；N8、N9 → §5.4、§12.1；N10 → §5.2、§5.5、§12。rev 3（30f5457）→ rev 4 响应 Ariel QA 对 PR #101 rev 3 的复审：阻塞（投递失败后的回队不得复活已被过期事务删掉的批准唤醒）→ §5.2、§9.4 W10–W12；非阻塞 N9 补遗（单独的 `git push origin main`）→ §5.4、G8。
 
 0152 §9 定下了规则形状（Bot＋动作＋仓库）和底线（§14.9：没有命中规则时合并与打 tag 必须弹卡，Full Access 也不例外）。本稿补齐实现前还没定的部分：授权状态机与原子领用、批准结果如何恰好一次回到大脑、执行层怎么不被绕过、schema 与工具集版本、界面、迁移回滚，以及可自动断言的验收和测试映射。
 
@@ -283,15 +283,22 @@ UPDATE authorizations
   - 工具集 15：批准时的指令是「把该 id 填进执行调用的 `repoAuthorization`；拒绝或过期：不得执行，并向 Walk 说明」。
   - 工具集 14 及以下：**不得出现 `repoAuthorization` 这个字段名**（旧大脑不认识，写了反而会再弹一张卡，N7）。措辞改为：已批准／已拒绝／已过期；当前大脑还是工具集 14，请等待 Desktop Agent 升级到工具集 15 后再执行；在此窗口内如果直接执行合并或打 tag，执行层守卫仍会再弹卡。
 
-- **投递：回合被接受之后才删除唤醒。** 新增 `deliverAuthorizationWakeLocked`，行为对齐群唤醒路径（`watcher.go:661-678`）而不是非群路径（`watcher.go:578-608`），并且**不走** `deliverGroupWakeLocked` / `groupWakeContext`（后者无法解析 `authorization:` 键，见 §5.6）：
-  - 回合被拒绝或报错：唤醒原样留在队列，`NotBefore = now + 2 s`（指数退避，上限 30 s），不写文本回退消息、不 `RecordWake`；
-  - 大脑未就绪或设备离线：留在队列，设备上线后经 `reconcileDevice` 投递（0152 §10.5）；
-  - 回合被接受：删除唤醒；
+- **投递：回合被接受之后才删除唤醒。** 新增 `deliverAuthorizationWakeLocked`。它与群唤醒路径一样，会等待大脑回合的启动结果（`startBrainTurnTriggered`，群路径在 `watcher.go:661-668`），而不是走非群路径的先删后投（`watcher.go:578-608`），并且**不走** `deliverGroupWakeLocked` / `groupWakeContext`（后者无法解析 `authorization:` 键，见 §5.6）。QA 写的 `watcher.go:521-523` 是 `pumpAssistant` 加锁并调用 `pumpLocked` 的位置，其本身不等待回合结果；相邻的 `:528-530` 会在已有回合进行时停止泵送。
+
+  **回队方式不得照搬群唤醒。** 群路径在回合被拒绝时调用 `UpsertBrainWake`（`watcher.go:665-668`），而 `UpsertBrainWake` 是 `INSERT INTO brain_wakes … ON CONFLICT(assistant_id, task_key) DO UPDATE`（`watch_store.go:311-314`）。投递在等待回合结果的窗口里，过期定时器可能已经提交并删掉了批准唤醒、写入了过期唤醒；此时再 `INSERT` 会把批准唤醒复活，大脑就可能先收到过期、再收到一张过期的批准。因此：
+  - 回合被拒绝或报错：只用 `UPDATE brain_wakes SET not_before=? … WHERE id=?` 把 `NotBefore` 调到 `now + 2 s`（指数退避，上限 30 s）。`RowsAffected==0`（行已被过期事务删掉）时**不得再插入，也不得调用 `UpsertBrainWake`**。不写文本回退消息、不 `RecordWake`。
+  - 其它会把授权唤醒写回队列的路径同样只允许 `UPDATE … WHERE id=?`，行不在了就结束。这包括打断进行中的回合后、类似 `module.go:1514-1516` 对群唤醒那种 `UpsertBrainWake` 的回队。
+  - 大脑未就绪或设备离线：若行还在，就留在队列，设备上线后经 `reconcileDevice` 投递（0152 §10.5）；不得为了「留在队列」再插入一行已经删掉的唤醒。
+  - 回合被接受：`DELETE` 该唤醒。若过期事务已经删掉了这一行，删除是空操作，同样不得再插入。
   - **限频旁路（N10）**：在 `nextWakeTimeLocked`（`watcher.go:478-509`）里，若 `taskKey` 带 `authorization:` 前缀，直接返回 `now`，不套用默认的 5 分钟任务间隔、全局每分钟 6 次，也不套用 `group:` 的每分钟 20 次。`enqueueLocked`（`:451`、`:464`）和 `pumpLocked`（`:545`）都经过这个函数，所以旁路点就在这里。授权唤醒不写 `wake_log`、不调用 `RecordWake`，因此也不占用其它唤醒的全局额度。
 - 授权来自群来源回合时的链归属见 §5.6。
 - 这一修正对所有 `request_authorization` 生效，不只是仓库动作（D4）。
 
-**「恰好一次」的准确含义**：状态变更与唤醒入队在同一事务里要么都发生要么都不发生，所以不会出现「批准了但大脑永远不知道」，也不会因重试多写出第二个相同后缀的唤醒（`ON CONFLICT DO NOTHING`）。唤醒投递是「回合被接受之后才删除」，所以回合失败不丢。唯一残留的窗口是「回合已被接受、唤醒尚未删除时进程崩溃」，重启后会再投一次；该唤醒的 `authorizationId` 写在信封里，信封指令要求大脑对同一 id 只处理一次。这个窗口与 P1 群唤醒相同，跨进程无法消除（已知限制 12.5）。大脑若因这次重投而再次 `start_task`，按 §5.4 得到 `AUTHORIZATION_USED`，不再弹卡、不转发。
+**「恰好一次」的准确含义**：状态变更与唤醒入队在同一事务里要么都发生要么都不发生，所以不会出现「批准了但大脑永远不知道」，也不会因重试多写出第二个相同后缀的唤醒（`ON CONFLICT DO NOTHING`）。唤醒投递是「回合被接受之后才删除」，回合失败时若行还在则用 `UPDATE … WHERE id=?` 回队，所以不会因为投递失败而丢唤醒。若过期事务已经删掉了该行，回队不得把它插回来；接着投递的是过期唤醒。
+
+**授权行的当前状态是唯一真相来源。** 过期之后的领用一律返回 `AUTHORIZATION_EXPIRED`，不弹卡、不转发。即使大脑刚才收到过批准唤醒（回合已接受，或过期发生在领用之前），只要领用时该行已是 `expired`，结果仍是 `AUTHORIZATION_EXPIRED`，不得按批准信封执行，也不得改走 B7 卡（W10–W12）。
+
+唯一残留的窗口是「回合已被接受、唤醒尚未删除时进程崩溃，且该授权此时尚未过期」：重启后可能再投一次批准唤醒；信封里的 `authorizationId` 要求大脑对同一 id 只处理一次。这个窗口与 P1 群唤醒相同，跨进程无法消除（已知限制 12.5）。若崩溃时授权已经过期，批准唤醒不得被复活，随后投递过期唤醒。大脑之后 `start_task`：授权仍有效且已被用过则 `AUTHORIZATION_USED`（G14）；已经过期则 `AUTHORIZATION_EXPIRED`；两种情况都不弹卡、不转发。
 
 ### 5.3 批准的绑定与 `approve_always`
 
@@ -315,7 +322,7 @@ UPDATE authorizations
 
 | 族 | 命令形态 | 对应动作 |
 |---|---|---|
-| 合并 | `gh pr merge …`；`gh api` 访问 `repos/{o}/{r}/pulls/{n}/merge`（任何方法）；`gh api graphql` 且正文含 `mergePullRequest`、`enablePullRequestAutoMerge`、`mergeBranch`；`git push <remote> <src>:<默认分支>`（`HEAD:main`、`HEAD:refs/heads/main`、`master`，含 `+` 与 `--force`）；`git push --all`、`--mirror`；**`git merge <x> && git push origin main`（及等价的 `||`、`;`、换行串联，目标分支为 `main` / `master` / 默认分支）** | `squash_merge` 类 |
+| 合并 | `gh pr merge …`；`gh api` 访问 `repos/{o}/{r}/pulls/{n}/merge`（任何方法）；`gh api graphql` 且正文含 `mergePullRequest`、`enablePullRequestAutoMerge`、`mergeBranch`；`git push <remote> <src>:<默认分支>`（`HEAD:main`、`HEAD:refs/heads/main`、`master`，含 `+` 与 `--force`）；`git push --all`、`--mirror`；**`git merge <x> && git push origin main`（及等价的 `||`、`;`、换行串联，目标分支为 `main` / `master` / 默认分支）**；**单独的 `git push origin main` / `git push origin master`（无冒号、前面没有 `git merge`）** | `squash_merge` 类 |
 | 打 tag | `git tag <名称>`（创建形态，`-l`、`--list` 除外）；`git push <remote> <tag>`（`refs/tags/…`、形如 `v0.3.0` 的裸 tag、`--tags`、`--follow-tags`）；`gh release create <tag>`；`gh api` 对 `…/git/refs`、`…/git/tags`、`…/releases` 的 POST | `create_tag` 类 |
 
 **第二步：判断一次授权能不能满足这条命令。** 只有下列形态**可以被一张 repo 授权满足**，其余一律只能走 B7 卡：
@@ -324,7 +331,7 @@ UPDATE authorizations
 - 合并：`gh pr merge <PR号或 PR 链接> -R|--repo owner/name --squash --match-head-commit <40位SHA>`；或 REST `…/pulls/{n}/merge` 且带 `merge_method=squash` 与 `sha=<40位SHA>`。命令里必须显式给出仓库（`-R`/`--repo`、PR 链接或 API 路径），Relay 无法从工作目录推断仓库。
 - 打 tag：`gh release create <tag> -R owner/name --target <40位SHA>`，且**没有**附件或资产文件（没有额外位置参数、没有 `--attach` 及同类旗标）；或 `gh api -X POST repos/owner/name/git/refs -f ref=refs/tags/<tag> -f sha=<40位SHA>`。
 - 解析出的 `(动作类型, 仓库, PR 号 | tag, headSha | target)` 必须与授权行完全一致（§5.0 的领用 SQL）。仓库按 §3.2 规范化，PR 链接里的仓库与 PR 号也参与比对；`-R` 与 PR 链接指向不同仓库时视为无法解析。
-- **永远不能被授权满足**（只能 B7 卡，且卡上无 `approve_always`）：`--admin`、`--auto`、`--merge`、`--rebase` 或不带策略旗标（交互式）、不带 `--match-head-commit`、`gh api graphql` 合并、`git push <remote> HEAD:main`、`git merge <x> && git push origin main`、`git tag` 加 `git push origin v0.3.0`（Relay 不知道 `origin` 指向哪个仓库，卡上仓库栏写「仓库未知」）、`-R` 缺失、分支选择器、`--hostname` 或非 github.com 主机。
+- **永远不能被授权满足**（只能 B7 卡，且卡上无 `approve_always`）：`--admin`、`--auto`、`--merge`、`--rebase` 或不带策略旗标（交互式）、不带 `--match-head-commit`、`gh api graphql` 合并、`git push <remote> HEAD:main`、`git merge <x> && git push origin main`、**单独的 `git push origin main` / `git push origin master`（无冒号、前面没有 `git merge`，同样不能被任何授权满足）**、`git tag` 加 `git push origin v0.3.0`（Relay 不知道 `origin` 指向哪个仓库，卡上仓库栏写「仓库未知」）、`-R` 缺失、分支选择器、`--hostname` 或非 github.com 主机。
 - **`gh release create` 带附件或资产文件**：不能被仓库授权满足；B7 卡只提供「拒绝」，不提供批准，文案写明不允许随 release 上传附件。不带附件的形态可以走「仅这一次允许」，卡上必须写明「批准后将在 GitHub 上发布正式 release」。
 - 无法解析（引号不闭合、变量展开、`eval`、脚本文件名）：B7 卡，仓库栏写「仓库未知」。
 
@@ -342,7 +349,7 @@ UPDATE authorizations
 | 授权存在且仍是 `approved`，但与解析出的动作、仓库、PR、SHA、tag 不一致 | **这是唯一因「已有授权但对不上操作」而弹 B7 卡的情况**。卡上写明原因 `mismatch` |
 | 未提供 `repoAuthorization`、id 不存在，或命令无法被任何授权满足 | B7 卡（没有可用的仓库授权，不是「用过的授权再弹一张卡」） |
 
-判定顺序：先看提供的 id 是否属于 used / expired / revoked（这类直接返回工具错误），再看是否与操作匹配。唤醒重投后大脑再次 `start_task` 同一 id，必须走 `AUTHORIZATION_USED`：不再生成新卡，也不转发（验收 G14）。
+判定顺序：先看提供的 id 是否属于 used / expired / revoked（这类直接返回工具错误），再看是否与操作匹配。**以授权行在领用那一刻的状态为准，不以唤醒信封为准。** 过期之后的领用一律 `AUTHORIZATION_EXPIRED`，不弹卡、不转发，即使大脑先收到过批准唤醒（W12）。唤醒重投后大脑再次 `start_task` 同一已用 id，必须走 `AUTHORIZATION_USED`：不再生成新卡，也不转发（验收 G14）。
 
 **B7 卡的内容与批准（N2）：** 标题「执行层检测到合并或打 tag」，显示命令族、解析出的仓库与 PR 或 tag（解析不出或仓库只在 remote 里就写「仓库未知」）、命令片段（≤200 字符，令牌类字符串打码）。`gh release create` 的卡必须写明「批准后将在 GitHub 上发布正式 release」；带附件的只给「拒绝」。其它 B7 卡只有「拒绝」和「仅这一次允许」。
 
@@ -462,13 +469,16 @@ UPDATE authorizations
 |---|---|---|
 | W1 | 故障注入：决定事务内每一步之后注入错误；**测试本身带超时（5 秒）**，超时视为失败（防止单连接自死锁把套件挂住） | 整体回滚：授权仍 pending、没有规则、没有唤醒、卡未变；重试后恰好得到一个唤醒 |
 | W2 | 决定事务提交后、`pumpAssistant` 之前崩溃（重启） | 重启后唤醒仍在并被投递 1 次 |
-| W3 | 大脑回合被拒绝 | 唤醒留在队列、`NotBefore` 后移、不写文本回退消息；回合被接受后才删除 |
+| W3 | 大脑回合被拒绝 | 用 `UPDATE … WHERE id=?` 把 `NotBefore` 后移并留在队列，不调用 `UpsertBrainWake`，不写文本回退消息；回合被接受后才删除 |
 | W4 | 大脑离线 | 唤醒入库不失败；设备上线后恰好投递 1 次 |
 | W5 | 信封模板 | `authorizationEnvelope` 含 id、结论、动作、仓库、PR 或 tag；不含 `taskId` 字段；卡片 `source=authorization`；工具集 15 才出现 `repoAuthorization`，工具集 14 的信封不含该字符串 |
 | W6 | 到期定时器 | 无人操作时，到点自动 expired 并写入 1 个 `authorization:<id>:expired` 唤醒；Relay 在到期期间停机，重启后立即补发；新写入 pending／approved 后闹钟被重新布防，更早的到期时刻不会被漏掉 |
 | W7 | 批准与到期并发（`-race` + fake clock） | 对 pending→批准／过期的竞争：唯一赢家，要么 approved 加 `…:approve_*` 唤醒，要么 expired 加 `…:expired` 唤醒，不会两者都有；批准请求与到期相遇时就地跑过期处理 |
 | W8 | 授权唤醒旁路限频 | `nextWakeTimeLocked` 对 `authorization:` 直接返回 `now`；不写 `wake_log` / `RecordWake`；连发 25 个授权唤醒不被默认 5 分钟间隔、全局每分钟 6 次或群的每分钟 20 次延迟 |
 | W9 | 唤醒键带状态后缀 | 批准唤醒仍在队列时让该授权过期：过期唤醒被写入（不会被 `DO NOTHING` 丢掉）；尚未投递的批准唤醒被删除 |
+| W10 | 回合已接受、尚未删除唤醒时过期（fake clock） | 批准唤醒不会被重新入队；接下来投递的是过期唤醒；之后的 `start_task` 得到 `AUTHORIZATION_EXPIRED`，不弹卡、不转发 |
+| W11 | 回合还在进行中时过期，随后回合被拒绝（fake clock） | 批准唤醒不会再出现在 `brain_wakes` 里（`UPDATE … WHERE id=?` 的 `RowsAffected` 为 0，不插入） |
+| W12 | 批准唤醒已投递、尚未领用时过期（fake clock） | 领用返回 `AUTHORIZATION_EXPIRED`，不弹卡、不转发 |
 | G-X1 | 群来源回合申请授权 | 授权行冻结了 `group_id`、`chain_key`、`group_message_id` |
 | G-X2 | 该授权的唤醒投递后大脑 `post_group`；链已 stopped | 唤醒仍投递（`groupTaskWakeSuspended` 不挂起 `authorization:`）；随后 `post_group`：**消息发出**、**不触发 @ 唤醒**、**不新开链**、**`hop_count` 与 `idle_hops` 不变**。唤醒本身也不增加 hop |
 | G-X3 | 同群另有一条 active 链 | 授权唤醒之后的 `post_group` 不会并入那条无关的链（P1 §15.6 不触发） |
@@ -484,7 +494,7 @@ UPDATE authorizations
 | G5 | `send_turn` 以及经 `continueReusableTask` 并入的 `start_task` | 与 G1–G4 相同；`repoAuthorization` 没有在并入时丢失 |
 | G6 | prompt 不含 B7 命令和「动词＋对象」意图 | 行为与 0138 完全一致（回归） |
 | G7 | 跨授权复用 | 授权 PR 27、命令 PR 28；授权仓库 A、命令仓库 B；Bot X 的授权给 Bot Y 用：全部 B7 卡（mismatch 或越权按 ID 不匹配处理） |
-| G8 | 命令解析表驱动：`-R`、`--repo`、PR 链接、`gh api …/merge`、`gh api graphql mergePullRequest`、`gh release create`、`git push origin v0.3.0`、`git push --follow-tags`、`git push origin HEAD:main`、`git merge x && git push origin main`、`--admin`、`--auto`、缺 `--match-head-commit`、`--merge`、`--rebase`、分号或 `&&` 串联、`bash -c`、here-doc、无法解析的变量、带 `--attach` 或位置参数文件的 `gh release create` | 能满足的形态才可被授权满足；其余都是 B7 卡且无 `approve_always`；带附件的 `gh release create` 只有拒绝、没有批准 |
+| G8 | 命令解析表驱动：`-R`、`--repo`、PR 链接、`gh api …/merge`、`gh api graphql mergePullRequest`、`gh release create`、`git push origin v0.3.0`、`git push --follow-tags`、`git push origin HEAD:main`、`git merge x && git push origin main`、单独的 `git push origin main`（无冒号、前面没有 `git merge`）、`--admin`、`--auto`、缺 `--match-head-commit`、`--merge`、`--rebase`、分号或 `&&` 串联、`bash -c`、here-doc、无法解析的变量、带 `--attach` 或位置参数文件的 `gh release create` | 能满足的形态才可被授权满足；其余都是 B7 卡且无 `approve_always`；带附件的 `gh release create` 只有拒绝、没有批准 |
 | G9 | 自然语言（Full 模式）：「合并 PR 27」「打 tag v0.3.0」「squash and merge」 | B7 卡；必须同时有动词和对象。正例反例表（`merge sort`、以及只含 merge／tag／release、没有对象的句子不触发）。历史 prompt 负例夹具的误报率为 0 |
 | G10 | B7 命中时已有同 Bot、同设备目录的 `start_task` 规则 | 仍弹卡（不查规则）；`approve_always` 被拒绝 |
 | G11 | 冻结参数 | `authorizationResult` 冻结的 JSON 保留 `repoAuthorization` |
@@ -528,7 +538,7 @@ UPDATE authorizations
 - **D3 非规范的合并或 tag 动作**（推荐拒绝，QA 条件）：精确整串白名单加整串别名黑名单（§3.1），不做子串匹配；黑名单外的动作名（如 `emergency_stop`、`deploy_to_staging`）按普通 0138 动作处理。
 - **D4 批准语义修正的范围**（推荐全部，QA 条件）：所有 `request_authorization` 都改成纯决策并唤醒大脑。必须带回归测试 R16：旧的设备＋目录规则仍然自动放行。
 - **D5 沙箱仓库**（QA 条件）
-  - 全量门禁用 fake `gh`／`git`：记录**完整 argv**（含 `-R`、PR 链接、`--match-head-commit`、`--admin`、`--auto`、`gh api`、`gh api graphql`、`gh release create`（含是否带附件）、`git push <tag>`、`git push origin HEAD:main`、`git merge … && git push origin main`）、工作目录与相关环境变量，账本是 JSON 行；不连 GitHub，不需要凭据。
+  - 全量门禁用 fake `gh`／`git`：记录**完整 argv**（含 `-R`、PR 链接、`--match-head-commit`、`--admin`、`--auto`、`gh api`、`gh api graphql`、`gh release create`（含是否带附件）、`git push <tag>`、`git push origin HEAD:main`、`git merge … && git push origin main`、单独的 `git push origin main`）、工作目录与相关环境变量，账本是 JSON 行；不连 GitHub，不需要凭据。
   - **另外**在部署前由 Walk 指定一个真实的 GitHub 沙箱仓库（不是 lauren）做一次真实跑：这涉及外部账号与仅限该仓库的凭据，只能由 Walk 创建和配置，实现方不会自行创建；该次运行不进自动门禁，结果记入 `docs/testing/`。
 - **D6 发布**：P2 需要 schema 15 和工具集 15，合并后要按 P1 的流程再上线一次（备份 DB14、隔离演练、回滚演练）。发布说明必须写明：**回滚到 DB14 会丢失升级之后创建的仓库规则、授权记录和授权唤醒**；升级时在途的授权卡会被过期；**先升级 Relay、后升级 Agent 的窗口期内，工具集 14 的大脑收不到 `repoAuthorization`，批准唤醒使用不同措辞，直接执行合并或打 tag 仍会弹 B7 卡**。是否等 P3 合并发布由 Walk 定。
 - **D7 stopped 链上的授权唤醒**（QA 已按 N5 的表述同意）：授权唤醒即使链已 stopped 也投递（专用投递函数从授权行读取冻结的群和链；`groupTaskWakeSuspended` 不挂起 `authorization:` 前缀）。stopped 链上的 `post_group` **不会被拒绝**：消息发出、不触发 @ 唤醒、不计跳、不新开链（`group_relay_store.go:130,162-168`）。这是对 rev 2「`post_group` 会被拒绝、改用 1:1 汇报」这一错误前提的更正。
@@ -543,10 +553,10 @@ UPDATE authorizations
 | R10 | `internal/puck` 模块 | `Test0152P2DecideIgnoresForgedScope` |
 | R14 | `internal/puck` 模块 + 契约 | `Test0152P2LegacyToolsetRepoActionScopeInvalid`、`TestDecodeAuthorizationByToolsetVersion`、`Test0152P2Toolset14EnvelopeOmitsRepoAuthorization` |
 | A1–A11 | `internal/puck` store、`internal/puck/tools` | `Test0152P2AuthorizationStateMachine`、`Test0152P2RuleIssuedAuthorizationPersisted`、`Test0152P2ConcurrentClaimForwardsOnce`（`-race`；冲突结果为 `AUTHORIZATION_USED`）、`Test0152P2ClaimConditions`（表驱动，含 used／expired／revoked 工具错误与 mismatch 弹卡）、`Test0152P2ClaimBeforeForward`、`Test0152P2ReleaseWhitelist`（表驱动：白名单码释放；空码、`PUCK_UNAVAILABLE`、Agent 自定义码不释放）、`Test0152P2ExpiryBoundaryFakeClock`、`Test0152P2RevokeBetweenIssueAndUse`（含并发）、`Test0152P2ReleaseOwnTokenOnly` |
-| W1–W9 | `internal/puck` 模块 | `Test0152P2DecideFaultInjectionRollsBackAll`（带 5 秒超时）、`Test0152P2CrashAfterDecideRedelivers`、`Test0152P2BrainTurnRejectedKeepsWake`、`Test0152P2WakeWhileBrainOffline`、`Test0152P2AuthorizationEnvelopeTemplate`、`Test0152P2ExpiryTimerPersistsAcrossRestart`（含新行重新布防）、`Test0152P2ApproveVsExpireRace`（`-race` + fake clock；含就地过期处理）、`Test0152P2AuthorizationWakeBypassesRateLimit`（断言旁路点在 `nextWakeTimeLocked`）、`Test0152P2WakeKeyStateSuffixKeepsExpiry` |
+| W1–W12 | `internal/puck` 模块 | `Test0152P2DecideFaultInjectionRollsBackAll`（带 5 秒超时）、`Test0152P2CrashAfterDecideRedelivers`、`Test0152P2BrainTurnRejectedKeepsWake`（拒绝后用 `UPDATE … WHERE id=?` 回队，不走 `UpsertBrainWake`）、`Test0152P2WakeWhileBrainOffline`、`Test0152P2AuthorizationEnvelopeTemplate`、`Test0152P2ExpiryTimerPersistsAcrossRestart`（含新行重新布防）、`Test0152P2ApproveVsExpireRace`（`-race` + fake clock；含就地过期处理）、`Test0152P2AuthorizationWakeBypassesRateLimit`（断言旁路点在 `nextWakeTimeLocked`）、`Test0152P2WakeKeyStateSuffixKeepsExpiry`、`Test0152P2ExpiryAfterAcceptedTurnBeforeWakeDelete`（W10，fake clock）、`Test0152P2ExpiryDuringInFlightRejectedTurn`（W11，fake clock）、`Test0152P2ExpiryAfterDeliveryBeforeClaim`（W12，fake clock） |
 | G-X1–G-X3 | `internal/puck` 模块 | `Test0152P2AuthorizationFreezesGroupContext`、`Test0152P2AuthorizationWakeOnStoppedChain`（消息发出、无 @、无新链、跳数不变；`groupTaskWakeSuspended` 不挂起 `authorization:`）、`Test0152P2AuthorizationWakeDoesNotJoinUnrelatedChain` |
 | G1–G7、G10–G11、G14–G17 | `internal/puck/tools` + 模块 + `internal/relay` | `Test0152P2ExecutionGuardRequiresRepoAuthorization`（start_task、send_turn、reuse、continueReusableTask、mismatch、regression 子测试）、`Test0152P2UsedAuthReturnsErrorNotB7Card`（含唤醒重投后再 `start_task`）、`Test0152P2B7ApprovalDoesNotReclaimOriginal`（批准后转发恰好 1 次，不领用原 id）、`Test0152P2CrossAuthorizationReuse`、`Test0152P2GuardSkipsDeviceDirRules`、`Test0152P2FrozenArgumentsKeepRepoAuthorization`、`Test0152P2RespondInteractionRequiresUserDecision`、`Test0152P2ReleaseCreateCardCopyAndAttachments` |
-| G8–G9 | `internal/puck` 单元 | `TestB7CommandParserTable`（含 `git merge x && git push origin main`、带附件的 `gh release create`）、`TestB7NaturalLanguageIntents`（必须动词＋对象；正反例）、`TestB7HistoricalPromptsFalsePositiveRate`（testdata 负例夹具，误报率 0） |
+| G8–G9 | `internal/puck` 单元 | `TestB7CommandParserTable`（含 `git merge x && git push origin main`、单独的 `git push origin main`、带附件的 `gh release create`）、`TestB7NaturalLanguageIntents`（必须动词＋对象；正反例）、`TestB7HistoricalPromptsFalsePositiveRate`（testdata 负例夹具，误报率 0） |
 | G12–G13 | `cmd/puck-e2e` | 场景 `0152-P2-LedgerInvariant`（`-fake` 与真实 Codex）、`TestB7KnownBypassPinned` |
 | S1、S4–S6 | `internal/puck` store | `TestMigrate14To15PreservesRulesAndEnforcesCheck`、`TestSchemaFreshEqualsMigrated15`、`TestMigrate14To15FaultInjection`（DROP 与 RENAME 之间及每一步）、`TestMigrate14To15ExpiresInFlightAuthorizations` |
 | S2、S3 | `cmd/puck-e2e` 进程级 | 场景 `0152-P2-Rollback`、`0152-P2-WakeRestart` |
@@ -559,8 +569,8 @@ UPDATE authorizations
 1. **B7 在 Full 模式下是尽力而为**：Full 执行线程是 `approvalPolicy=never` + `danger-full-access`（`internal/codex/appserver/execution.go:24-30`），Relay 看不到执行模型实际运行的命令。刻意改写（别名、脚本、环境变量拼接、让执行模型自选合并方式、不含「动词＋对象」的 prompt）可以绕过，G13 把这条限制固定成测试。自然语言兜底必须同时出现动词和对象（N8），历史 prompt 负例夹具的误报率须为 0；`git merge && git push origin main` 与带附件的 `gh release create` 都不能被仓库授权满足（N9）。**硬兜底是 GitHub 分支保护（要求 PR 与审批、禁止管理员绕过、限制直接推送默认分支）、tag 保护规则和执行主机上的最小权限凭据**，不在 Ariel 范围。
 2. 规则不绑定设备时（D2），同一 Bot 在任何主机上对同名仓库都生效。
 3. `repo` 只做字面规范化，不带主机，不调用 GitHub 确认仓库真实存在、改名或转移；P2 只接受 github.com，GHE 被拒绝。
-4. Relay 无法从工作目录推断仓库，所以 `git tag` 加 `git push origin <tag>`、以及 `git merge <x> && git push origin main` 这类「仓库隐含在 remote 里」的形态只能走 B7 卡，不能被规则自动放行；卡上仓库栏写「仓库未知」。要自动放行需用 `gh release create -R … --target <sha>`（不得带附件）或 `gh api` 的显式形态。
-5. 唤醒投递在「回合已被接受、唤醒尚未删除」的窗口里崩溃会再投一次（信封带 `authorizationId` 供大脑去重）；跨进程的严格恰好一次无法做到，与 P1 群唤醒相同。重投后再次执行同一 id 得到 `AUTHORIZATION_USED`，不再弹卡。
+4. Relay 无法从工作目录推断仓库，所以 `git tag` 加 `git push origin <tag>`、`git merge <x> && git push origin main`、以及单独的 `git push origin main`（无冒号、前面没有 `git merge`）这类「仓库隐含在 remote 里」的形态只能走 B7 卡，不能被规则自动放行；卡上仓库栏写「仓库未知」。要自动放行需用 `gh release create -R … --target <sha>`（不得带附件）或 `gh api` 的显式形态。
+5. 唤醒投递在「回合已被接受、唤醒尚未删除，且该授权尚未过期」的窗口里崩溃会再投一次（信封带 `authorizationId` 供大脑去重）；跨进程的严格恰好一次无法做到，与 P1 群唤醒相同。重投后若授权已被用过，得到 `AUTHORIZATION_USED`，不再弹卡。若该窗口里授权已经过期，批准唤醒不得被复活，随后投递过期唤醒，领用得到 `AUTHORIZATION_EXPIRED`，不弹卡（W10–W12）。
 6. **`respond_interaction` 已核对**：`PuckBridge.Forward` 要求当前用户决定（`puck_bridge.go:196-197`），否则 `UNAUTHORIZED`。大脑不能用这条路径自行批准执行线程里的 `gh` 命令。G16 覆盖此结论。
 7. 执行类授权的「决定与执行之间进程崩溃」仍会使该次批准丢失（现状如此，P2 只合并了 `Decide` 与领用的事务）；启动扫描把此类卡标成「已批准，未执行」，不自动重放。
 8. **执行类授权到期不发唤醒**是 0138 的现有行为，P2 保持不变。只有 `kind='decision'` 且 `issued_by='card'` 的授权在到期时写入 `authorization:<id>:expired` 唤醒。
@@ -593,5 +603,7 @@ UPDATE authorizations
 | `groupWakeContext` 不认识授权键 | `group_relay_store.go:298-308` | 正确 |
 | `deliverGroupWakeLocked` 在 stopped 链上挂起非 `group:` 唤醒 | `watcher.go:634-641` | 正确 |
 | `groupTaskWakeSuspended` | `group_relay_store.go:319-331`；调用点 `watcher.go:539`、`wake_clock.go:57`。现状对非 `group:` 键按 `task_id` 查找。P2 必须让 `authorization:` 前缀早退为不挂起 | 正确 |
+| 群唤醒在回合被拒绝时回队 | `watcher.go:665-668`（`UpsertBrainWake`）；`watch_store.go:311-314`（`INSERT … ON CONFLICT(assistant_id, task_key) DO UPDATE`，函数从 `:306` 起） | 正确。授权唤醒的回队不得走这条路径，只能 `UPDATE … WHERE id=?` |
+| 投递等待回合启动结果 | 群路径 `watcher.go:661-668`（`startBrainTurnTriggered` 之后根据 `Outcome` 决定回队或删除）。QA 写的 `:521-523` 是 `pumpAssistant` 加锁并调用 `pumpLocked` 的位置，其本身不等待回合结果；相邻 `:528-530` 在已有回合进行时停止泵送。另有 `module.go:1514-1516` 在打断未完成的群唤醒回合时 `UpsertBrainWake`，授权唤醒若走到类似路径也必须改成 `UPDATE … WHERE id=?` | 正确；对 521-523 的指向已按源码更精确地注明 |
 
-rev 2 的文字里，除了 D7／§5.6 把 stopped 链上的 `post_group` 误写成「会被拒绝」之外，没有发现错误的行号引用。rev 3 新增的引用按上表逐条核对过。实现阶段改动这些位置后需要同步更新本表。
+rev 2 的文字里，除了 D7／§5.6 把 stopped 链上的 `post_group` 误写成「会被拒绝」之外，没有发现错误的行号引用。rev 3、rev 4 新增的引用按上表逐条核对过。实现阶段改动这些位置后需要同步更新本表。
