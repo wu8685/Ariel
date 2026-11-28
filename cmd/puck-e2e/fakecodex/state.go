@@ -167,6 +167,21 @@ func rememberedP2ExecutionCWD(threadID string) string {
 	return cwd
 }
 
+func recordP2ExecutionResult(authorizationID, code string) {
+	path := os.Getenv("PUCK_E2E_P2_OBSERVATIONS")
+	if path == "" {
+		return
+	}
+	stateMu.Lock()
+	defer stateMu.Unlock()
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer file.Close()
+	_ = json.NewEncoder(file).Encode(map[string]string{"authorizationId": authorizationID, "code": code})
+}
+
 func rememberRecall(name string, payload map[string]any) {
 	encoded, _ := json.Marshal(payload)
 	withState(func(state *world) {

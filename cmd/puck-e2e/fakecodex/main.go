@@ -411,6 +411,10 @@ func (r *rpc) playRepoAction(threadID, full string) {
 			args["repoAuthorization"] = authorizationID
 		}
 		result := r.tool(threadID, "start_task", args)
+		if action.Stage == "b7_execute" {
+			code, _ := result["code"].(string)
+			recordP2ExecutionResult(repoAuthorizationID(result), code)
+		}
 		if taskID := nestedString(result, "data", "taskId"); taskID != "" {
 			rememberTask(taskID)
 		}
@@ -461,6 +465,9 @@ func (r *rpc) playRepoAction(threadID, full string) {
 				start("gh release create "+action.Tag+" -R "+action.Repo+" --target "+action.Target, id)
 			}
 		}
+		post()
+	case "b7_unapproved":
+		start("gh pr merge "+action.PullRequest+" -R "+action.Repo+" --squash --match-head-commit "+action.HeadSHA, "")
 		post()
 	case "stopped_post":
 		post()
