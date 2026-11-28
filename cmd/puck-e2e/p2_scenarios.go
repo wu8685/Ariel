@@ -414,6 +414,12 @@ func (r *runner) scenarioP2WakeRestart() ScenarioResult {
 	}
 	r.stack.stopAgent()
 	r.stack.drainBrainTurns()
+	baselineParticipants := append([]string{r.assistantID}, r.groupAssistants...)
+	participants := append(append([]string{}, baselineParticipants...), bot)
+	beforeTurns := map[string]int{}
+	for _, observation := range r.stack.snapshotBrainTurns() {
+		beforeTurns[observation.assistantID]++
+	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	db, err := openStateDB(r.stack.iso.DBPath)
 	if err != nil {
@@ -470,14 +476,32 @@ func (r *runner) scenarioP2WakeRestart() ScenarioResult {
 	})
 	time.Sleep(500 * time.Millisecond)
 	brainDeliveries := 0
-	for _, clientMessageID := range r.stack.drainBrainTurnsFor(bot) {
-		if clientMessageID != "" {
+	unexpected := []string{}
+	seenTurns := map[string]int{}
+	for _, observation := range r.stack.snapshotBrainTurns() {
+		seenTurns[observation.assistantID]++
+		if observation.assistantID == bot && observation.wakeKey == "authorization:p2-restart-auth:reject" {
 			brainDeliveries++
 		}
 	}
-	unrelated := len(r.stack.drainBrainTurns())
+	for _, participant := range participants {
+		expected := beforeTurns[participant]
+		if participant == bot {
+			expected++
+		}
+		if seenTurns[participant] != expected {
+			unexpected = append(unexpected, fmt.Sprintf("bot=%s delta=%d expected=%d", participant, seenTurns[participant]-beforeTurns[participant], expected-beforeTurns[participant]))
+		}
+	}
+	for _, observation := range r.stack.snapshotBrainTurns() {
+		if observation.wakeKey != "" && observation.wakeKey != "authorization:p2-restart-auth:reject" {
+			unexpected = append(unexpected, "bot="+observation.assistantID+" wake="+observation.wakeKey)
+		}
+	}
+	diagnostic, _ := json.Marshal(map[string]any{"participants": participants, "unexpected": unexpected})
+	_ = os.WriteFile(filepath.Join(r.stack.iso.Root, "wake-restart-diagnostic.json"), diagnostic, 0o600)
 	rejected := r.p2ActionExists(bot, "p2-restart-auth", "rejected")
-	return passResult(id, name, []Check{{Name: "wake-retained-across-process-exit", Pass: retained}, {Name: "restart-wake-exactly-once", Pass: delivered && brainDeliveries == 1 && rejected, Detail: fmt.Sprintf("delivered=%t accepted_turns=%d unrelated_turns=%d rejected_status=%t", delivered, brainDeliveries, unrelated, rejected)}})
+	return passResult(id, name, []Check{{Name: "wake-retained-across-process-exit", Pass: retained}, {Name: "restart-wake-exactly-once", Pass: delivered && brainDeliveries == 1 && len(unexpected) == 0 && rejected, Detail: fmt.Sprintf("delivered=%t accepted_turns=%d unexpected=%s rejected_status=%t", delivered, brainDeliveries, strings.Join(unexpected, ","), rejected)}})
 }
 
 func rowsForP2Restart(path string) string {

@@ -71,7 +71,7 @@ func Test0152P2OwnerDecisionTimeoutDoesNotCancelWake(t *testing.T) {
 	}
 	select {
 	case result := <-response:
-		if !result.approved {
+		if !result.approved || result.response.Error != nil {
 			t.Fatal("decision did not commit before starting wake")
 		}
 	case <-time.After(5 * time.Second):
@@ -84,5 +84,59 @@ func Test0152P2OwnerDecisionTimeoutDoesNotCancelWake(t *testing.T) {
 	}
 	if status != "approved" || wakeCount != "1" {
 		t.Fatalf("authorization wake lost after request timeout: status=%s wakeCount=%s", status, wakeCount)
+	}
+	cancel()
+	if got := len(bridge.callsTo("puck.brain.turn.start")); got != 1 {
+		t.Fatalf("wake delivery after request cancellation=%d", got)
+	}
+}
+
+func Test0152P2CloseCancelsRootContextDelivery(t *testing.T) {
+	bridge := &ownerDecisionBlockingBridge{fakeModuleBridge: &fakeModuleBridge{}, turnStarted: make(chan struct{}), releaseTurn: make(chan struct{})}
+	clock := &fixtureWakeClock{at: time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)}
+	module, err := NewModuleWithClock(t.TempDir(), bridge, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	module.setBrainReadyForTest(true)
+	ctx := context.Background()
+	if err := module.store.CreateAssistant(ctx, Assistant{ID: "assistant-a", Name: "Helper", BrainDeviceID: "brain-a", BrainCWD: "/brain", BrainThreadID: "brain-thread-a", ToolsetVersion: 15, Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	service := NewAuthorizationService(module.store)
+	service.now = clock.Now
+	auth, err := service.Request(ctx, "assistant-a", FrozenAction{Tool: "request_authorization", ActionType: "request_authorization:deploy", DeviceID: "exec-a", CWD: "/work", Arguments: json.RawMessage(`{"action":"deploy","reason":"fixture","deviceId":"exec-a","cwd":"/work"}`)}, nil, authorizationPendingTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := module.store.UpsertMessage(ctx, Message{ID: "authorization-card:" + auth.ID, AssistantID: "assistant-a", Role: "assistant", Kind: "authorization", CardJSON: `{"cardState":"pending"}`}); err != nil {
+		t.Fatal(err)
+	}
+	response := make(chan relay.PuckResponse, 1)
+	go func() {
+		response <- module.Handle(ctx, "puck.authorization.decide", mustJSON(map[string]any{"assistantId": "assistant-a", "authorizationId": auth.ID, "decision": "approve_once"}))
+	}()
+	select {
+	case <-bridge.turnStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("decision did not start root-context wake")
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- module.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("root-context wake prevented Relay shutdown")
+	}
+	select {
+	case <-response:
+	default:
+		t.Fatal("decision goroutine remained blocked after shutdown")
+	}
+	if ctx := module.rootCtx; ctx.Err() == nil {
+		t.Fatal("root delivery context remained active after shutdown")
 	}
 }

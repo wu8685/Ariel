@@ -42,6 +42,7 @@ type stack struct {
 
 type brainTurnObservation struct {
 	assistantID, clientMessageID string
+	wakeKey                      string
 }
 
 func newStack(iso Isolation) (*stack, error) {
@@ -81,6 +82,7 @@ func (s *stack) startRelay(ctx context.Context) error {
 		return err
 	}
 	observed := observeGroupBridge(ctx, r.PuckBridge())
+	observed.turnObserver = s.recordBrainTurnWithWake
 	module, err := puck.NewModule(s.iso.PuckDir, observed)
 	if err != nil {
 		listener.Close()
@@ -149,9 +151,19 @@ func (s *stack) drainBrainTurns() []string {
 }
 
 func (s *stack) recordBrainTurn(assistantID, clientMessageID string) {
+	s.recordBrainTurnWithWake(assistantID, clientMessageID, "")
+}
+
+func (s *stack) recordBrainTurnWithWake(assistantID, clientMessageID, wakeKey string) {
 	s.brainTurnsMu.Lock()
 	defer s.brainTurnsMu.Unlock()
-	s.brainTurns = append(s.brainTurns, brainTurnObservation{assistantID, clientMessageID})
+	s.brainTurns = append(s.brainTurns, brainTurnObservation{assistantID, clientMessageID, wakeKey})
+}
+
+func (s *stack) snapshotBrainTurns() []brainTurnObservation {
+	s.brainTurnsMu.Lock()
+	defer s.brainTurnsMu.Unlock()
+	return append([]brainTurnObservation(nil), s.brainTurns...)
 }
 
 func (s *stack) drainBrainTurnsFor(assistantID string) []string {

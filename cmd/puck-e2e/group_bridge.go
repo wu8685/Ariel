@@ -28,13 +28,14 @@ func (gate *resultGate) open() { gate.once.Do(func() { close(gate.release) }) }
 
 type groupBridge struct {
 	*relay.PuckBridge
-	mu         sync.Mutex
-	starts     []groupTrace
-	interrupts map[string]int
-	busy       map[string]string
-	gate       *resultGate
-	events     chan relay.BrainEvent
-	cancel     context.CancelFunc
+	mu           sync.Mutex
+	starts       []groupTrace
+	interrupts   map[string]int
+	busy         map[string]string
+	gate         *resultGate
+	events       chan relay.BrainEvent
+	cancel       context.CancelFunc
+	turnObserver func(string, string, string)
 }
 
 func observeGroupBridge(ctx context.Context, base *relay.PuckBridge) *groupBridge {
@@ -104,6 +105,16 @@ func observeGroupBridge(ctx context.Context, base *relay.PuckBridge) *groupBridg
 func (bridge *groupBridge) BrainEvents() <-chan relay.BrainEvent { return bridge.events }
 
 func (bridge *groupBridge) Forward(ctx context.Context, origin relay.Origin, device, method string, raw json.RawMessage) relay.PuckResponse {
+	if method == "puck.brain.turn.start" && bridge.turnObserver != nil {
+		var request struct {
+			AssistantID     string `json:"assistantId"`
+			ClientMessageID string `json:"clientMessageId"`
+			Text            string `json:"text"`
+		}
+		if json.Unmarshal(raw, &request) == nil {
+			bridge.turnObserver(request.AssistantID, request.ClientMessageID, authorizationWakeKey(request.Text))
+		}
+	}
 	if method == "puck.brain.toolResult" {
 		var result struct {
 			ContentItems []struct {
@@ -165,6 +176,20 @@ func (bridge *groupBridge) Forward(ctx context.Context, origin relay.Origin, dev
 		bridge.busy[origin.AssistantID] = trace.turn
 	}
 	return result
+}
+
+func authorizationWakeKey(text string) string {
+	var envelope struct {
+		Source          string `json:"source"`
+		AuthorizationID string `json:"authorizationId"`
+		Decision        string `json:"decision"`
+	}
+	for _, line := range strings.Split(text, "\n") {
+		if json.Unmarshal([]byte(line), &envelope) == nil && envelope.Source == "authorization" && envelope.AuthorizationID != "" {
+			return "authorization:" + envelope.AuthorizationID + ":" + envelope.Decision
+		}
+	}
+	return ""
 }
 
 func (bridge *groupBridge) block(assistant string, posted bool) *resultGate {

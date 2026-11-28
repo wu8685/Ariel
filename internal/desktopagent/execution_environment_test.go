@@ -6,8 +6,6 @@ import (
 	"errors"
 	"sync"
 	"testing"
-
-	"github.com/wu8685/Ariel/internal/codex/appserver"
 )
 
 type recordingExecutionProcess struct {
