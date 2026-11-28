@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -40,6 +39,33 @@ func (f *fakeModuleBridge) callsTo(method string) []string {
 }
 
 func Test0152P2ExecutionGuardRequiresRepoAuthorization(t *testing.T) {
+	t.Run("retarget_and_existing_task_paths", func(t *testing.T) {
+		for _, provided := range []bool{false, true} {
+			fixture := newPolicyFixture(t, "full")
+			now := fixture.clock.Now()
+			auth := approvedRepoAuthorization(t, fixture.module.store, &now, randomID("auth"))
+			taskID := newUUID()
+			if err := fixture.module.store.UpsertTask(context.Background(), Task{ID: taskID, AssistantID: fixture.id, DeviceID: "exec-a", CWD: "/work", NativeThreadID: "thread-old", Goal: "g", Status: "review"}); err != nil {
+				t.Fatal(err)
+			}
+			arguments := map[string]any{"clientTaskId": taskID, "deviceId": "exec-a", "cwd": "/work/retarget", "goal": "g", "prompt": "gh pr merge 27 -R owner/repo --squash --match-head-commit " + fixtureSHA}
+			if provided {
+				arguments["repoAuthorization"] = auth.ID
+			}
+			result := fixture.execute(t, "start_task", mustJSON(arguments))
+			if provided {
+				if !result.Success || len(fixture.bridge.callsTo("thread.bootstrap")) != 1 {
+					t.Fatal("retarget did not claim and forward once")
+				}
+				repeated := fixture.execute(t, "start_task", mustJSON(arguments))
+				if !repeated.Success || len(fixture.bridge.callsTo("thread.bootstrap")) != 1 {
+					t.Fatal("existing task path executed the same request twice")
+				}
+			} else if result.Code != "AUTHORIZATION_REQUIRED" || len(fixture.bridge.callsTo("thread.bootstrap")) != 0 {
+				t.Fatal("retarget bypassed B7")
+			}
+		}
+	})
 	for _, test := range []struct{ name, permission string }{{"start_task", "full"}, {"send_turn", "full"}, {"regression", "ask"}} {
 		t.Run(test.name, func(t *testing.T) {
 			fixture := newPolicyFixture(t, test.permission)
@@ -92,6 +118,42 @@ func Test0152P2ExecutionGuardRequiresRepoAuthorization(t *testing.T) {
 			}
 		}
 	})
+	t.Run("terminal_status_before_same_target_idempotency", func(t *testing.T) {
+		for _, tool := range []string{"start_task", "send_turn"} {
+			fixture := newPolicyFixture(t, "full")
+			now := fixture.clock.Now()
+			auth := approvedRepoAuthorization(t, fixture.module.store, &now, randomID("auth"))
+			task := Task{ID: "task-a", AssistantID: fixture.id, SourceMessageID: "message-a", DeviceID: "exec-a", CWD: "/work", NativeThreadID: "thread-a", Goal: "merge fixture", Status: "review"}
+			if err := fixture.module.store.UpsertTask(context.Background(), task); err != nil {
+				t.Fatal(err)
+			}
+			arguments := map[string]any{
+				"deviceId": "exec-a", "cwd": "/work", "goal": "merge fixture",
+				"prompt":            "gh pr merge 27 -R owner/repo --squash --match-head-commit " + fixtureSHA,
+				"repoAuthorization": auth.ID,
+			}
+			call := pucktools.Call{AssistantID: fixture.id, Tool: tool, Arguments: mustJSON(arguments)}
+			if tool == "start_task" {
+				call.SourceMessageID = task.SourceMessageID
+			} else {
+				delete(arguments, "deviceId")
+				delete(arguments, "cwd")
+				delete(arguments, "goal")
+				arguments["text"] = arguments["prompt"]
+				delete(arguments, "prompt")
+				arguments["taskId"] = task.ID
+				call.Arguments = mustJSON(arguments)
+			}
+			var authID string
+			if err := fixture.module.store.db.QueryRow(`UPDATE authorizations SET status='used' WHERE id=? RETURNING id`, auth.ID).Scan(&authID); err != nil || authID != auth.ID {
+				t.Fatal(err)
+			}
+			result := fixture.module.tools.Execute(context.Background(), call)
+			if result.Code != "AUTHORIZATION_USED" || result.AuthorizationID != auth.ID || len(fixture.bridge.callsTo("thread.bootstrap")) != 0 || len(fixture.bridge.callsTo("turn.start")) != 0 {
+				t.Fatalf("tool=%s result=%+v bootstrap=%d turn=%d", tool, result, len(fixture.bridge.callsTo("thread.bootstrap")), len(fixture.bridge.callsTo("turn.start")))
+			}
+		}
+	})
 	t.Run("mismatch", func(t *testing.T) {
 		fixture := newPolicyFixture(t, "full")
 		now := fixture.clock.Now()
@@ -120,7 +182,7 @@ func Test0152P2UsedAuthReturnsErrorNotB7Card(t *testing.T) {
 		t.Fatalf("result=%+v forwards=%d", result, len(fixture.bridge.callsTo("thread.bootstrap")))
 	}
 	var cards int
-	if err := fixture.module.store.db.QueryRow(`SELECT COUNT(*) FROM conversation_messages WHERE kind='authorization' AND card_json LIKE '%"b7":1%'`).Scan(&cards); err != nil || cards != 0 {
+	if err := fixture.module.store.db.QueryRow(`SELECT COUNT(*) FROM authorizations WHERE b7=1`).Scan(&cards); err != nil || cards != 0 {
 		t.Fatalf("new B7 cards=%d err=%v", cards, err)
 	}
 }
@@ -353,6 +415,3 @@ func Test0152P2AuthorizationWakeDoesNotJoinUnrelatedChain(t *testing.T) {
 		t.Fatalf("post joined unrelated chain: %+v", result)
 	}
 }
-
-var _ = sync.Mutex{}
-var _ = time.Second

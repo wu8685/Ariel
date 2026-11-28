@@ -41,21 +41,25 @@ func NormalizeRepo(raw string) (RepoReference, error) {
 	host := "github.com"
 	path := input
 	switch {
-	case strings.HasPrefix(lower, "git@github.com:"):
-		path = input[len("git@github.com:"):]
+	case strings.HasPrefix(lower, "git@") && strings.Contains(input, ":"):
+		host, path, _ = strings.Cut(input[len("git@"):], ":")
+		host = strings.ToLower(host)
 	case strings.HasPrefix(lower, "ssh://"), strings.HasPrefix(lower, "http://"), strings.HasPrefix(lower, "https://"):
 		parsed, err := url.Parse(input)
 		if err != nil {
 			return RepoReference{}, repoError("INVALID_ARGUMENT", "repo URL is invalid")
 		}
 		if parsed.User != nil {
-			if _, password := parsed.User.Password(); password || parsed.User.Username() != "git" {
+			if _, password := parsed.User.Password(); password || parsed.User.Username() != "git" || parsed.Scheme != "ssh" {
 				return RepoReference{}, repoError("INVALID_ARGUMENT", "repo URL must not contain user information")
 			}
 		}
 		host = strings.ToLower(parsed.Hostname())
 		path = strings.TrimPrefix(parsed.Path, "/")
 	case strings.HasPrefix(lower, "github.com/"), strings.HasPrefix(lower, "www.github.com/"):
+		parts := strings.SplitN(input, "/", 2)
+		host, path = strings.ToLower(parts[0]), parts[1]
+	case strings.Contains(strings.SplitN(input, "/", 2)[0], ".") && strings.Count(input, "/") >= 2:
 		parts := strings.SplitN(input, "/", 2)
 		host, path = strings.ToLower(parts[0]), parts[1]
 	}

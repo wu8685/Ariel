@@ -5,8 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"strings"
 	"time"
 )
 
@@ -245,6 +243,3 @@ func migrateAuthorizations15(ctx context.Context, tx *sql.Tx, oldVersion int) er
 	}
 	return nil
 }
-
-var _ = fmt.Sprintf
-var _ = strings.Contains

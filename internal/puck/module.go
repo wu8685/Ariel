@@ -68,6 +68,7 @@ type Module struct {
 	acknowledgeGroup                     func(context.Context, string, string, string) error
 	now                                  func() time.Time
 	watchSnapshotReads                   atomic.Uint64
+	authorizationMu                      sync.Mutex
 	brainReadyOverrideForTest            *bool
 	holdAuthorizationWakeDeletionForTest bool
 	expireBeforeAuthorizationRequeue     bool
@@ -117,7 +118,16 @@ func NewModuleWithClock(dataDir string, bridge Orchestrator, clock WakeClock) (*
 	m.acknowledgeGroup = store.AcknowledgeGroupMessage
 	m.tools = pucktools.New(toolOrchestrator{bridge}, toolBackend{module: m})
 	m.wakeMu.Lock()
-	_ = m.expireDueAuthorizations(ctx)
+	startupErr := m.expireDueAuthorizations(ctx)
+	if startupErr == nil {
+		startupErr = m.store.recoverUnfinishedExecutionAuthorizations(ctx)
+	}
+	if startupErr != nil {
+		m.wakeMu.Unlock()
+		cancel()
+		_ = store.Close()
+		return nil, startupErr
+	}
 	m.rearmAuthorizationExpiryLocked()
 	m.wakeMu.Unlock()
 	m.syncBrainThreads(context.Background())
@@ -137,7 +147,9 @@ func (m *Module) Close() error {
 		m.wakeTimer.Stop()
 	}
 	if m.authorizationTimer != nil {
+		m.authorizationMu.Lock()
 		m.authorizationTimer.Stop()
+		m.authorizationMu.Unlock()
 	}
 	m.wakeMu.Unlock()
 	m.stopWatches()
@@ -804,7 +816,7 @@ func (b toolBackend) Authorize(ctx context.Context, assistantID string, action p
 		return "", err
 	}
 	b.module.rearmAuthorizationExpiry()
-	card, _ := json.Marshal(map[string]any{"authorizationId": auth.ID, "rules": decision.Rules, "actionHash": auth.ActionHash, "action": authorizationActionLabel(action.Tool, arguments.Action), "reason": arguments.Reason, "summary": arguments.Summary, "deviceId": arguments.DeviceID, "cwd": arguments.CWD, "riskTags": arguments.RiskTags, "expiresAt": auth.ExpiresAt, "cardState": "pending", "b7": auth.B7, "actionType": auth.ActionType, "repo": auth.Repo, "pullRequest": auth.PullRequest, "headSha": auth.HeadSHA, "tag": auth.Tag, "target": auth.Target, "rejectOnly": auth.RejectOnly, "notice": B7CardNotice(arguments.Prompt), "commandSnippet": B7CommandSnippet(arguments.Prompt), "mismatch": providedRepoAuthorization != ""})
+	card, _ := json.Marshal(map[string]any{"authorizationId": auth.ID, "rules": decision.Rules, "actionHash": auth.ActionHash, "action": authorizationActionLabel(action.Tool, arguments.Action), "reason": arguments.Reason, "summary": arguments.Summary, "deviceId": arguments.DeviceID, "cwd": arguments.CWD, "riskTags": arguments.RiskTags, "expiresAt": auth.ExpiresAt, "cardState": "pending", "b7": auth.B7, "commandFamily": b7.Family, "actionType": auth.ActionType, "repo": auth.Repo, "pullRequest": auth.PullRequest, "headSha": auth.HeadSHA, "tag": auth.Tag, "target": auth.Target, "rejectOnly": auth.RejectOnly, "notice": B7CardNotice(arguments.Prompt), "commandSnippet": B7CommandSnippet(arguments.Prompt), "mismatch": providedRepoAuthorization != ""})
 	text := arguments.Summary
 	if text == "" {
 		text = "这个操作需要你确认后才能继续。"
@@ -1980,7 +1992,7 @@ func (m *Module) decideAuthorization(ctx context.Context, raw json.RawMessage) r
 		return notFound()
 	}
 	if (auth.Status == "pending" || auth.Status == "approved") && auth.ExpiresAtMS <= m.now().UnixMilli() {
-		if err := m.expireAuthorizationNow(ctx, auth, "authorization_expired"); err != nil && !errors.Is(err, ErrAuthorizationConsumed) {
+		if err := m.expireAuthorizationNow(ctx, auth, ""); err != nil && !errors.Is(err, ErrAuthorizationConsumed) {
 			return moduleError("PUCK_UNAVAILABLE", err.Error())
 		}
 		m.pumpAssistant(ctx, input.AssistantID)
@@ -2013,10 +2025,16 @@ func (m *Module) decideAuthorization(ctx context.Context, raw json.RawMessage) r
 	if err := json.Unmarshal([]byte(auth.ActionJSON), &action); err != nil {
 		return moduleError("AUTHORIZATION_INVALID", err.Error())
 	}
-	result := m.tools.ExecuteAuthorized(ctx, pucktools.Call{AssistantID: input.AssistantID, SourceMessageID: action.SourceMessageID, Tool: action.Tool, Arguments: action.Arguments})
+	result := pucktools.ToolResult{Success: true, Code: "REJECTED"}
+	if input.Decision != "reject" {
+		result = m.tools.ExecuteAuthorized(ctx, pucktools.Call{AssistantID: input.AssistantID, SourceMessageID: action.SourceMessageID, Tool: action.Tool, Arguments: action.Arguments})
+	}
 	if !result.Success {
 		_ = m.finalizeCard(ctx, input.AssistantID, "authorization-card:"+input.AuthorizationID, "failed", map[string]any{"error": result.Message})
 		return moduleError(result.Code, result.Message)
+	}
+	if err := m.finalizeCard(ctx, input.AssistantID, "authorization-card:"+input.AuthorizationID, "used", map[string]any{"executionOutcome": "accepted"}); err != nil {
+		return moduleError("PUCK_UNAVAILABLE", "authorization execution receipt could not be recorded")
 	}
 	return accepted(map[string]any{"state": "used", "result": result.Data})
 }

@@ -2,7 +2,6 @@ package puck
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -14,6 +13,7 @@ import (
 )
 
 type policyFixture struct {
+	root   string
 	module *Module
 	bridge *fakeModuleBridge
 	id     string
@@ -24,7 +24,8 @@ func newPolicyFixture(t *testing.T, permission string) policyFixture {
 	t.Helper()
 	bridge := &fakeModuleBridge{}
 	clock := &fixtureWakeClock{at: time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)}
-	module, err := NewModuleWithClock(t.TempDir(), bridge, clock)
+	root := t.TempDir()
+	module, err := NewModuleWithClock(root, bridge, clock)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +45,7 @@ func newPolicyFixture(t *testing.T, permission string) policyFixture {
 			t.Fatal(err)
 		}
 	}
-	return policyFixture{module: module, bridge: bridge, id: assistant.ID, clock: clock}
+	return policyFixture{root: root, module: module, bridge: bridge, id: assistant.ID, clock: clock}
 }
 
 func (f policyFixture) authorize(t *testing.T, raw string) (string, error) {
@@ -381,4 +382,16 @@ func Test0152P2RepoActionErrorsPreserveContractCodes(t *testing.T) {
 	}
 }
 
-var _ = sql.ErrNoRows
+func Test0152P2RejectedExecutionAuthorizationNeverForwards(t *testing.T) {
+	fixture := newPolicyFixture(t, "full")
+	result := fixture.startMerge("")
+	if result.AuthorizationID == "" {
+		t.Fatal("missing B7 card")
+	}
+	if err := fixture.decideJSON(mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": result.AuthorizationID, "decision": "reject"})); err != nil {
+		t.Fatal(err)
+	}
+	if len(fixture.bridge.callsTo("thread.bootstrap")) != 0 {
+		t.Fatal("rejected B7 authorization was forwarded")
+	}
+}

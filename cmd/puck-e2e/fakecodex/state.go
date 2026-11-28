@@ -20,6 +20,7 @@ type storedThread struct {
 	Name      string       `json:"name"`
 	Archived  bool         `json:"archived"`
 	BadSchema string       `json:"badSchema,omitempty"`
+	Brain     bool         `json:"brain,omitempty"`
 	Turns     []storedTurn `json:"turns"`
 }
 

@@ -60,10 +60,14 @@ func (m *Module) decideStoredAuthorization(ctx context.Context, auth Authorizati
 		return err
 	}
 	if affected, _ := result.RowsAffected(); affected != 1 {
-		if err := expireAuthorizationTx(ctx, tx, m.store, auth, now, "decision_expired"); err != nil {
-			if !errors.Is(err, ErrAuthorizationConsumed) {
-				return err
-			}
+		var currentStatus string
+		if err := tx.QueryRowContext(ctx, `SELECT status FROM authorizations WHERE id=? AND assistant_id=?`, auth.ID, auth.AssistantID).Scan(&currentStatus); err != nil {
+			return err
+		}
+		if currentStatus == "expired" {
+			return ErrAuthorizationExpired
+		}
+		if err := expireAuthorizationTx(ctx, tx, m.store, auth, now, ""); err != nil {
 			return err
 		}
 		if err := tx.Commit(); err != nil {
@@ -103,6 +107,9 @@ func (m *Module) decideStoredAuthorization(ctx context.Context, auth Authorizati
 	if auth.Kind == "execution" && status == "used" {
 		state = "used"
 	}
+	if status == "rejected" {
+		state = "rejected"
+	}
 	if err := finalizeCardTx(ctx, tx, auth.AssistantID, "authorization-card:"+auth.ID, state, map[string]any{"decision": decision, "decidedAt": now}); err != nil {
 		return err
 	}
@@ -115,6 +122,15 @@ func (m *Module) decideStoredAuthorization(ctx context.Context, auth Authorizati
 	m.store.markChanged()
 	m.rearmAuthorizationExpiry()
 	return nil
+}
+
+func (s *Store) recoverUnfinishedExecutionAuthorizations(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE conversation_messages
+		SET card_json=json_set(card_json,'$.notice','已批准，未执行','$.executionOutcome','interrupted')
+		WHERE kind='authorization' AND CASE WHEN json_valid(card_json)
+		THEN json_extract(card_json,'$.cardState')='used' AND json_extract(card_json,'$.executionOutcome') IS NULL ELSE FALSE END
+		AND id IN (SELECT 'authorization-card:'||id FROM authorizations WHERE kind='execution' AND status='used')`)
+	return err
 }
 
 func finalizeCardTx(ctx context.Context, tx *sql.Tx, assistantID, messageID, state string, extra map[string]any) error {
@@ -184,12 +200,12 @@ func authorizationEnvelope(assistant Assistant, auth Authorization) string {
 }
 
 func (m *Module) rearmAuthorizationExpiry() {
-	m.wakeMu.Lock()
-	defer m.wakeMu.Unlock()
 	m.rearmAuthorizationExpiryLocked()
 }
 
 func (m *Module) rearmAuthorizationExpiryLocked() {
+	m.authorizationMu.Lock()
+	defer m.authorizationMu.Unlock()
 	m.authorizationGeneration++
 	if m.authorizationTimer != nil {
 		m.authorizationTimer.Stop()

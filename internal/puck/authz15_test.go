@@ -2,7 +2,6 @@ package puck
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -151,6 +150,73 @@ func Test0152P2ConcurrentClaimForwardsOnce(t *testing.T) {
 }
 
 func Test0152P2ClaimConditions(t *testing.T) {
+	t.Run("tool_error_and_card_routing", func(t *testing.T) {
+		for _, condition := range []string{"used", "expired", "revoked", "other_bot", "action", "repo", "pr", "sha", "tag", "target"} {
+			t.Run(condition, func(t *testing.T) {
+				fixture := newPolicyFixture(t, "full")
+				now := fixture.clock.Now()
+				auth := approvedRepoAuthorization(t, fixture.module.store, &now, "condition-"+condition)
+				command := "gh pr merge 27 -R owner/repo --squash --match-head-commit " + fixtureSHA
+				want := "AUTHORIZATION_REQUIRED"
+				switch condition {
+				case "used":
+					if err := fixture.module.store.ClaimAuthorization(context.Background(), fixture.id, auth.ID, auth.RepoObject(), "already-used", "start_task"); err != nil {
+						t.Fatal(err)
+					}
+					want = "AUTHORIZATION_USED"
+				case "expired":
+					_, err := fixture.module.store.db.Exec(`UPDATE authorizations SET status='expired',decision='expired' WHERE id=?`, auth.ID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					want = "AUTHORIZATION_EXPIRED"
+				case "revoked":
+					if err := fixture.module.store.RevokeAuthorizationRule(context.Background(), fixture.id, auth.RuleID); err != nil {
+						t.Fatal(err)
+					}
+					want = "AUTHORIZATION_REVOKED"
+				case "other_bot":
+					if err := fixture.module.store.CreateAssistant(context.Background(), Assistant{ID: "other-bot", Name: "Other", BrainDeviceID: "brain-a", BrainCWD: "fixture", Status: "ready", ToolsetVersion: 15}); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := fixture.module.store.db.Exec(`UPDATE authorizations SET assistant_id='other-bot' WHERE id=?`, auth.ID); err != nil {
+						t.Fatal(err)
+					}
+				case "action":
+					command = "gh release create v1 -R owner/repo --target " + fixtureSHA
+				case "repo":
+					command = "gh pr merge 27 -R owner/other --squash --match-head-commit " + fixtureSHA
+				case "pr":
+					command = "gh pr merge 28 -R owner/repo --squash --match-head-commit " + fixtureSHA
+				case "sha":
+					command = "gh pr merge 27 -R owner/repo --squash --match-head-commit ffffffffffffffffffffffffffffffffffffffff"
+				case "tag", "target":
+					if _, err := fixture.module.store.db.Exec(`UPDATE authorizations SET action_type='repo:create_tag',pull_request=0,head_sha='',tag='v1',target=? WHERE id=?`, fixtureSHA, auth.ID); err != nil {
+						t.Fatal(err)
+					}
+					command = "gh release create v2 -R owner/repo --target " + fixtureSHA
+					if condition == "target" {
+						command = "gh release create v1 -R owner/repo --target ffffffffffffffffffffffffffffffffffffffff"
+					}
+				}
+				result := fixture.execute(t, "start_task", mustJSON(map[string]any{"deviceId": "exec-a", "cwd": "/work", "goal": "g", "prompt": command, "repoAuthorization": auth.ID}))
+				if result.Code != want || len(fixture.bridge.callsTo("thread.bootstrap")) != 0 || len(fixture.bridge.callsTo("turn.start")) != 0 {
+					t.Fatalf("condition=%s code=%s want=%s", condition, result.Code, want)
+				}
+				var cards int
+				if err := fixture.module.store.db.QueryRow(`SELECT COUNT(*) FROM authorizations WHERE b7=1`).Scan(&cards); err != nil {
+					t.Fatal(err)
+				}
+				if want == "AUTHORIZATION_REQUIRED" {
+					if cards != 1 || result.AuthorizationID == "" || result.AuthorizationID == auth.ID {
+						t.Fatal("mismatch did not create exactly one independent B7 card")
+					}
+				} else if cards != 0 || result.AuthorizationID != auth.ID {
+					t.Fatal("terminal authorization created a card or lost the original id")
+				}
+			})
+		}
+	})
 	store, ctx := newAuthorizationFixture(t)
 	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
 	a := approvedRepoAuthorization(t, store, &now, "auth-conditions")
@@ -277,46 +343,53 @@ func Test0152P2ReleaseWhitelist(t *testing.T) {
 }
 
 func Test0152P2ExpiryBoundaryFakeClock(t *testing.T) {
-	fixture := newPolicyFixture(t, "ask")
-	fixture.module.setBrainReadyForTest(false)
-	store, ctx := fixture.module.store, context.Background()
-	now := fixture.clock.Now()
-	service := NewAuthorizationService(store)
-	service.now = func() time.Time { return now }
-	a, err := service.Request(ctx, "assistant-a", FrozenAction{Tool: "request_authorization", ActionType: "request_authorization:deploy", Arguments: []byte(`{}`)}, []string{"B5"}, 30*time.Minute)
-	if err != nil {
-		t.Fatal(err)
-	}
-	now = a.ExpiresAt.Add(-time.Millisecond)
-	if err := service.Decide(ctx, "assistant-a", a.ID, "approve_once", a.ActionHash); err != nil {
-		t.Fatal(err)
-	}
-	now = a.ExpiresAt.Add(30 * time.Minute)
-	store.now = func() time.Time { return now }
-	if err := store.ClaimAuthorization(ctx, "assistant-a", a.ID, RepoObject{}, "claim-expiry-boundary", "start_task"); !errors.Is(err, ErrAuthorizationExpired) {
-		t.Fatalf("equal expiry claim=%v", err)
-	}
-	now = fixture.clock.Now()
-	store.now = func() time.Time { return now }
-	b, err := service.Request(ctx, "assistant-a", FrozenAction{Tool: "request_authorization", ActionType: "request_authorization:deploy", Arguments: []byte(`{}`)}, []string{"B5"}, 30*time.Minute)
-	if err != nil {
-		t.Fatal(err)
-	}
-	now = b.ExpiresAt
-	store.now = func() time.Time { return now }
-	fixture.module.now = func() time.Time { return now }
-	if err := fixture.module.store.UpsertMessage(ctx, Message{ID: "authorization-card:" + b.ID, AssistantID: "assistant-a", Role: "assistant", Kind: "authorization", CardJSON: `{"cardState":"pending"}`}); err != nil {
-		t.Fatal(err)
-	}
-	migrated, err := store.Authorization(ctx, "assistant-a", b.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := fixture.module.decideStoredAuthorization(ctx, migrated, "approve_once", "brain-a"); !errors.Is(err, ErrAuthorizationExpired) {
-		t.Fatalf("equal expiry approval=%v", err)
-	}
-	if _, err := store.BrainWakeByTask(ctx, "assistant-a", "authorization:"+b.ID+":expired"); err != nil {
-		t.Fatalf("approval boundary did not expire in place: %v", err)
+	t.Run("claim", func(t *testing.T) {
+		fixture := newPolicyFixture(t, "ask")
+		now := fixture.clock.Now()
+		auth := approvedRepoAuthorization(t, fixture.module.store, &now, "claim-boundary")
+		fixture.module.wakeMu.Lock()
+		defer fixture.module.wakeMu.Unlock()
+		fixture.clock.advance(auth.ExpiresAt.Add(-time.Millisecond))
+		if err := fixture.module.store.ClaimAuthorization(context.Background(), fixture.id, auth.ID, auth.RepoObject(), "claim-before", "start_task"); err != nil {
+			t.Fatalf("1ms before expiry claim=%v", err)
+		}
+		if err := fixture.module.store.ReleaseAuthorization(context.Background(), fixture.id, auth.ID, "claim-before", fixture.clock.Now()); err != nil {
+			t.Fatal(err)
+		}
+		fixture.clock.advance(auth.ExpiresAt)
+		if err := fixture.module.store.ClaimAuthorization(context.Background(), fixture.id, auth.ID, auth.RepoObject(), "claim-equal", "start_task"); !errors.Is(err, ErrAuthorizationExpired) {
+			t.Fatalf("equal expiry claim=%v", err)
+		}
+	})
+	for _, offset := range []time.Duration{-time.Millisecond, 0} {
+		t.Run(fmt.Sprint(offset), func(t *testing.T) {
+			fixture := newPolicyFixture(t, "ask")
+			id := fixture.pendingDecision(t, "request_authorization:deploy")
+			auth, _ := fixture.module.store.Authorization(context.Background(), fixture.id, id)
+			fixture.clock.advance(auth.ExpiresAt.Add(offset))
+			err := fixture.decideJSON(mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": id, "decision": "approve_once"}))
+			if offset < 0 {
+				stored, _ := fixture.module.store.Authorization(context.Background(), fixture.id, id)
+				if err != nil || stored.Status != "approved" || stored.ExpiresAtMS != fixture.clock.Now().Add(authorizationUseTTL).UnixMilli() {
+					t.Fatalf("1ms before expiry approve err=%v status=%s", err, stored.Status)
+				}
+			} else {
+				if err == nil || err.Error() != "AUTHORIZATION_EXPIRED" || fixture.wakeCount(t, "expired") != 1 {
+					t.Fatalf("equal expiry approval=%v", err)
+				}
+				stored, readErr := fixture.module.store.Authorization(context.Background(), fixture.id, id)
+				if readErr != nil || stored.Status != "expired" || stored.Decision != "expired" {
+					t.Fatalf("expiry was not persisted: authorization=%+v err=%v", stored, readErr)
+				}
+				var cardState string
+				if readErr := fixture.module.store.db.QueryRow(`SELECT json_extract(card_json,'$.cardState') FROM conversation_messages WHERE id=?`, "authorization-card:"+id).Scan(&cardState); readErr != nil || cardState != "expired" {
+					t.Fatalf("expiry card was not finalized: state=%q err=%v", cardState, readErr)
+				}
+				if err := fixture.decideJSON(mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": id, "decision": "approve_once"})); err == nil || err.Error() != "AUTHORIZATION_EXPIRED" {
+					t.Fatalf("already expired approval=%v", err)
+				}
+			}
+		})
 	}
 }
 
@@ -383,5 +456,3 @@ func Test0152P2ReleaseOwnTokenOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 }
-
-var _ = sql.ErrNoRows

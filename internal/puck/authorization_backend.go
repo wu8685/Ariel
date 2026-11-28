@@ -156,6 +156,14 @@ func (b toolBackend) ReclassifyAuthorizationError(ctx context.Context, assistant
 	return err
 }
 
+func (b toolBackend) TerminalExecutionAuthorizationError(ctx context.Context, assistantID, authorizationID string) error {
+	auth, err := b.module.store.Authorization(ctx, assistantID, authorizationID)
+	if err != nil {
+		return nil
+	}
+	return authorizationTerminalError(ctx, b.module.store, auth)
+}
+
 func (b toolBackend) GuardExecutionAuthorization(ctx context.Context, assistantID, authorizationID, prompt string) error {
 	scan := ScanB7Prompt(prompt)
 	if !scan.Detected {
