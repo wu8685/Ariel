@@ -110,6 +110,8 @@ export type Request = {
     | "puck.group.create"
     | "puck.group.history"
     | "puck.group.message.send"
+    | "puck.group.update"
+    | "puck.group.relay.setEnabled"
     | "puck.memory.list"
     | "puck.memory.delete";
   params: {
@@ -396,6 +398,7 @@ export interface PuckBrainToolCall {
   deviceId: Id;
   threadId: Id;
   callId: Id;
+  turnId?: Id;
   tool: string;
   arguments: {
     [k: string]: unknown;

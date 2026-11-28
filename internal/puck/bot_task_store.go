@@ -53,12 +53,12 @@ func validBotTaskStatus(status string) bool {
 }
 
 func (s *Store) AddInbox(ctx context.Context, assistantID, messageID string, at time.Time) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO bot_inbox(assistant_id, message_id, created_at) VALUES(?,?,?) ON CONFLICT(assistant_id, message_id) DO NOTHING`, assistantID, messageID, nowText(at))
+	_, err := s.db.ExecContext(ctx, `INSERT INTO bot_inbox(assistant_id, source, message_id, created_at) VALUES(?,'conversation',?,?) ON CONFLICT(assistant_id, source, message_id) DO NOTHING`, assistantID, messageID, nowText(at))
 	return s.changed(err)
 }
 
 func (s *Store) Inbox(ctx context.Context, assistantID string) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT message_id FROM bot_inbox WHERE assistant_id=? ORDER BY created_at, message_id`, assistantID)
+	rows, err := s.db.QueryContext(ctx, `SELECT message_id FROM bot_inbox WHERE assistant_id=? AND source='conversation' ORDER BY created_at, message_id`, assistantID)
 	if err != nil {
 		return nil, err
 	}
@@ -76,7 +76,7 @@ func (s *Store) Inbox(ctx context.Context, assistantID string) ([]string, error)
 
 func (s *Store) OldestInbox(ctx context.Context, assistantID, skipMessageID string) (string, error) {
 	var id string
-	err := s.db.QueryRowContext(ctx, `SELECT message_id FROM bot_inbox WHERE assistant_id=? AND message_id<>? ORDER BY created_at, message_id LIMIT 1`, assistantID, skipMessageID).Scan(&id)
+	err := s.db.QueryRowContext(ctx, `SELECT message_id FROM bot_inbox WHERE assistant_id=? AND source='conversation' AND message_id<>? ORDER BY created_at, message_id LIMIT 1`, assistantID, skipMessageID).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -170,7 +170,7 @@ func (s *Store) BotTask(ctx context.Context, assistantID, id string) (BotTask, e
 
 func (s *Store) InboxAssignment(ctx context.Context, assistantID, messageID string) (inInbox, attached bool, err error) {
 	var inbox int
-	if err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM bot_inbox WHERE assistant_id=? AND message_id=?`, assistantID, messageID).Scan(&inbox); err != nil {
+	if err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM bot_inbox WHERE assistant_id=? AND source='conversation' AND message_id=?`, assistantID, messageID).Scan(&inbox); err != nil {
 		return false, false, err
 	}
 	var links int
@@ -337,7 +337,7 @@ func (s *Store) AttachBotTask(ctx context.Context, assistantID, taskID string, m
 		if _, err := tx.ExecContext(ctx, `INSERT INTO bot_task_messages(bot_task_id, assistant_id, message_id, created_at) VALUES(?,?,?,?) ON CONFLICT(bot_task_id, message_id) DO NOTHING`, taskID, assistantID, messageID, now); err != nil {
 			return BotTask{}, err
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM bot_inbox WHERE assistant_id=? AND message_id=?`, assistantID, messageID); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM bot_inbox WHERE assistant_id=? AND source='conversation' AND message_id=?`, assistantID, messageID); err != nil {
 			return BotTask{}, err
 		}
 	}

@@ -14,6 +14,7 @@ import (
 
 type handoffCandidate struct {
 	taskID, deviceID, threadID, cwd, title string
+	foreign                                bool
 }
 
 func (b toolBackend) DeviceHint(ctx context.Context, assistantID, threadID string) (string, []string, error) {
@@ -72,19 +73,28 @@ func (b toolBackend) HandoffContext(ctx context.Context, query pucktools.Handoff
 		blobs = append(blobs, query.Instruction)
 	}
 	if query.SourceMessageID != "" {
-		message, messageErr := b.module.store.Message(ctx, query.AssistantID, query.SourceMessageID)
-		if messageErr != nil && !errors.Is(messageErr, sql.ErrNoRows) {
-			return pucktools.Handoff{}, messageErr
-		}
-		if messageErr == nil && message.Role == "user" {
-			blobs = append(blobs, message.Text, message.CardJSON)
-			if message.ReplyTo != "" {
-				reply, replyErr := b.module.store.Message(ctx, query.AssistantID, message.ReplyTo)
-				if replyErr != nil && !errors.Is(replyErr, sql.ErrNoRows) {
-					return pucktools.Handoff{}, replyErr
-				}
-				if replyErr == nil {
-					blobs = append(blobs, reply.Text, reply.CardJSON)
+		pending := b.module.pendingTurn(query.AssistantID)
+		if pending.groupID != "" && pending.messageID == query.SourceMessageID {
+			message, err := b.module.store.GroupMessage(ctx, pending.groupID, query.SourceMessageID)
+			if err != nil {
+				return pucktools.Handoff{}, err
+			}
+			blobs = append(blobs, message.Text)
+		} else {
+			message, messageErr := b.module.store.Message(ctx, query.AssistantID, query.SourceMessageID)
+			if messageErr != nil && !errors.Is(messageErr, sql.ErrNoRows) {
+				return pucktools.Handoff{}, messageErr
+			}
+			if messageErr == nil && message.Role == "user" {
+				blobs = append(blobs, message.Text, message.CardJSON)
+				if message.ReplyTo != "" {
+					reply, replyErr := b.module.store.Message(ctx, query.AssistantID, message.ReplyTo)
+					if replyErr != nil && !errors.Is(replyErr, sql.ErrNoRows) {
+						return pucktools.Handoff{}, replyErr
+					}
+					if replyErr == nil {
+						blobs = append(blobs, reply.Text, reply.CardJSON)
+					}
 				}
 			}
 		}
@@ -116,7 +126,7 @@ func (b toolBackend) HandoffContext(ctx context.Context, query pucktools.Handoff
 			if strings.TrimSpace(task.Goal) != "" {
 				blobs = append(blobs, task.Goal)
 			}
-			if task.SourceMessageID == "" || task.SourceMessageID == query.SourceMessageID {
+			if task.Source == "group" || task.SourceMessageID == "" || task.SourceMessageID == query.SourceMessageID {
 				continue
 			}
 			message, messageErr := b.module.store.Message(ctx, query.AssistantID, task.SourceMessageID)
@@ -132,13 +142,19 @@ func (b toolBackend) HandoffContext(ctx context.Context, query pucktools.Handoff
 	if err != nil {
 		return pucktools.Handoff{}, err
 	}
-	keys, _ := selectHandoffKeys(candidates, query, strings.Join(blobs, "\n"))
+	blob := strings.Join(blobs, "\n")
+	if err := b.checkHandoffAccess(ctx, query, blob); err != nil {
+		return pucktools.Handoff{}, err
+	}
+	keys, _ := selectHandoffKeys(candidates, query, blob)
 	sessions := make([]pucktools.HandoffSession, 0, len(keys))
 	for _, key := range keys {
 		candidate := candidates[key]
 		facts := b.readSessionFacts(ctx, query.AssistantID, candidate.deviceID, candidate.threadID)
 		title := candidate.title
-		if facts.Title != "" {
+		if candidate.foreign {
+			title = ""
+		} else if facts.Title != "" {
 			title = facts.Title
 		}
 		sessions = append(sessions, pucktools.HandoffSession{
@@ -147,6 +163,43 @@ func (b toolBackend) HandoffContext(ctx context.Context, query pucktools.Handoff
 		})
 	}
 	return pucktools.Handoff{Sessions: sessions}, nil
+}
+
+func (b toolBackend) checkHandoffAccess(ctx context.Context, query pucktools.HandoffQuery, blob string) error {
+	rows, err := b.module.store.db.QueryContext(ctx, `SELECT assistant_id,task_id,native_thread_id FROM tasks WHERE assistant_id<>?`, query.AssistantID)
+	if err != nil {
+		return err
+	}
+	owners := map[string]bool{}
+	for rows.Next() {
+		var owner, task, thread string
+		if err := rows.Scan(&owner, &task, &thread); err != nil {
+			rows.Close()
+			return err
+		}
+		matched := mentionAt(blob, task) >= 0 || mentionAt(blob, thread) >= 0
+		for _, ref := range query.ReferenceThreads {
+			matched = matched || ref == task || ref == thread
+		}
+		if matched {
+			owners[owner] = true
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	for owner := range owners {
+		shared, err := b.sameGroup(ctx, query.AssistantID, owner)
+		if err != nil {
+			return err
+		}
+		if !shared {
+			return pucktools.FinishError{Code: "UNAUTHORIZED"}
+		}
+	}
+	return nil
 }
 
 func (b toolBackend) handoffCandidates(ctx context.Context, assistant Assistant) (map[string]handoffCandidate, error) {
@@ -158,6 +211,35 @@ func (b toolBackend) handoffCandidates(ctx context.Context, assistant Assistant)
 	tasks, err := b.module.store.Tasks(ctx, assistant.ID)
 	if err != nil {
 		return nil, err
+	}
+	rows, err := b.module.store.db.QueryContext(ctx, `SELECT DISTINCT other.assistant_id FROM group_members own
+		JOIN group_members other ON other.group_id=own.group_id
+		JOIN groups ON groups.id=own.group_id
+		JOIN assistants ON assistants.id=other.assistant_id
+		WHERE own.assistant_id=? AND other.assistant_id<>? AND groups.deleted_at IS NULL AND assistants.deleted_at IS NULL`, assistant.ID, assistant.ID)
+	if err != nil {
+		return nil, err
+	}
+	var peers []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		peers = append(peers, id)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	for _, peer := range peers {
+		peerTasks, err := b.module.store.Tasks(ctx, peer)
+		if err != nil {
+			return nil, err
+		}
+		tasks = append(tasks, peerTasks...)
 	}
 	candidates := map[string]handoffCandidate{}
 	for _, watch := range watches {
@@ -184,6 +266,7 @@ func (b toolBackend) handoffCandidates(ctx context.Context, assistant Assistant)
 		current.taskID = task.ID
 		current.deviceID = task.DeviceID
 		current.threadID = task.NativeThreadID
+		current.foreign = task.AssistantID != assistant.ID
 		if task.CWD != "" {
 			current.cwd = task.CWD
 		}
@@ -193,6 +276,38 @@ func (b toolBackend) handoffCandidates(ctx context.Context, assistant Assistant)
 		candidates[key] = current
 	}
 	return candidates, nil
+}
+
+func (b toolBackend) sameGroup(ctx context.Context, caller, other string) (bool, error) {
+	var count int
+	err := b.module.store.db.QueryRowContext(ctx, `SELECT count(*) FROM group_members own JOIN group_members other ON other.group_id=own.group_id
+		JOIN groups ON groups.id=own.group_id
+		JOIN assistants ON assistants.id=other.assistant_id
+		WHERE own.assistant_id=? AND other.assistant_id=? AND groups.deleted_at IS NULL AND assistants.deleted_at IS NULL`, caller, other).Scan(&count)
+	return count > 0, err
+}
+
+func (b toolBackend) ReadThreadAccess(ctx context.Context, assistantID, deviceID, threadID string) (string, error) {
+	if code, err := b.ThreadAccess(ctx, assistantID, deviceID, threadID); code != "" || err != nil {
+		return code, err
+	}
+	tasks, err := b.module.store.TasksForThread(ctx, deviceID, threadID)
+	if err != nil {
+		return "", err
+	}
+	for _, task := range tasks {
+		if task.AssistantID == assistantID {
+			continue
+		}
+		shared, err := b.sameGroup(ctx, assistantID, task.AssistantID)
+		if err != nil {
+			return "", err
+		}
+		if !shared {
+			return "UNAUTHORIZED", nil
+		}
+	}
+	return "", nil
 }
 
 func threadBlocked(ctx context.Context, b toolBackend, blocked map[string]struct{}, threadID string) (bool, error) {

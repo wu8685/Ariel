@@ -14,7 +14,7 @@ import (
 	"unicode/utf8"
 )
 
-const Version = 13
+const Version = 14
 const canonicalMutationToolVersion = 2
 
 const (
@@ -137,6 +137,11 @@ func DefinitionFor(version int, name string) (Definition, bool) {
 			return Definition{}, false
 		}
 		return Definition{Name: name, Description: "把一句你决定要告诉用户的话写进这个 Bot 的 Ariel 对话，并触发页内通知。只用于被唤醒、定时、automation 或你自己发起的工作。回答带 PUCK_ENVELOPE 的用户消息时直接写回复，不要为同一句话再调用本工具。不能指定别的助理。", InputSchema: sendMessageSchema()}, true
+	case "post_group":
+		if version < 14 {
+			return Definition{}, false
+		}
+		return groupDefinition(), true
 	case "get_bot_task":
 		if version < 13 {
 			return Definition{}, false
@@ -170,6 +175,9 @@ func DynamicTools(version int) []map[string]any {
 	}
 	if version >= 13 {
 		names = append(names, "get_bot_task", "update_memory", "recall_memory")
+	}
+	if version >= 14 {
+		names = append(names, "post_group")
 	}
 	tools := make([]map[string]any, 0, len(names))
 	for _, name := range names {

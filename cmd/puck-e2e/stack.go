@@ -30,6 +30,7 @@ type stack struct {
 	webDist  string
 
 	module       *puck.Module
+	groupBridge  *groupBridge
 	relay        *relay.Server
 	server       *http.Server
 	listener     net.Listener
@@ -75,7 +76,8 @@ func (s *stack) startRelay(ctx context.Context) error {
 		listener.Close()
 		return err
 	}
-	module, err := puck.NewModule(s.iso.PuckDir, r.PuckBridge())
+	observed := observeGroupBridge(ctx, r.PuckBridge())
+	module, err := puck.NewModule(s.iso.PuckDir, observed)
 	if err != nil {
 		listener.Close()
 		return err
@@ -105,6 +107,7 @@ func (s *stack) startRelay(ctx context.Context) error {
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() { _ = server.Serve(listener) }()
 	s.module, s.relay, s.server, s.listener = module, r, server, listener
+	s.groupBridge = observed
 	s.listen = listener.Addr().String()
 	return s.waitHealth(ctx)
 }
@@ -181,6 +184,10 @@ func (s *stack) stopRelay() {
 	if s.module != nil {
 		_ = s.module.Close()
 		s.module = nil
+	}
+	if s.groupBridge != nil {
+		s.groupBridge.cancel()
+		s.groupBridge = nil
 	}
 	s.relay = nil
 }

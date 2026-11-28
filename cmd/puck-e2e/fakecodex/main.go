@@ -30,8 +30,17 @@ func main() {
 type rpc struct {
 	in      *bufio.Reader
 	out     *os.File
-	writeMu sync.Mutex
+	writeMu *sync.Mutex
+	shared  *rpcState
+	stop    <-chan struct{}
+	turnID  string
+}
+
+type rpcState struct {
+	mu      sync.Mutex
 	seq     int
+	pending map[string]chan message
+	turns   map[string]chan struct{}
 }
 
 type message struct {
@@ -42,13 +51,25 @@ type message struct {
 }
 
 func serve() {
-	peer := &rpc{in: bufio.NewReader(os.Stdin), out: os.Stdout}
+	peer := &rpc{in: bufio.NewReader(os.Stdin), out: os.Stdout, writeMu: &sync.Mutex{},
+		shared: &rpcState{pending: map[string]chan message{}, turns: map[string]chan struct{}{}}}
 	for {
 		msg, err := peer.read()
 		if err != nil {
 			return
 		}
 		if msg.Method == "" {
+			var id string
+			_ = json.Unmarshal(msg.ID, &id)
+			peer.shared.mu.Lock()
+			waiting := peer.shared.pending[id]
+			peer.shared.mu.Unlock()
+			if waiting != nil {
+				select {
+				case waiting <- msg:
+				default:
+				}
+			}
 			continue
 		}
 		peer.handle(msg)
@@ -132,33 +153,62 @@ func (r *rpc) handle(msg message) {
 		r.reply(msg.ID, map[string]any{"thread": threadView(thread)})
 	case "turn/start":
 		turnID := r.beginTurn(msg.Params)
+		stop := make(chan struct{})
+		r.shared.mu.Lock()
+		r.shared.turns[turnID] = stop
+		r.shared.mu.Unlock()
 		r.reply(msg.ID, map[string]any{"turn": map[string]any{"id": turnID}})
-		problem := loadThread(paramString(msg.Params, "threadId")).BadSchema
-		if problem == "" && strings.Contains(paramText(msg.Params), "PUCK_ENVELOPE") {
-			r.play(msg.Params, turnID)
-		}
-		// Let Ariel record the turn before the completion, or the processing
-		// bubble stays up and the harness never sees idle.
-		time.Sleep(4 * time.Second)
-		turn := map[string]any{"id": turnID, "status": "completed"}
-		if problem != "" {
-			// thread/start still succeeds. The model request is what fails,
-			// matching a provider that rejects the tool schema.
-			turn["status"] = "failed"
-			turn["error"] = map[string]any{"codexErrorInfo": "invalid_tool_schema", "message": "invalid tool schema: " + problem}
-		}
-		r.write(map[string]any{"method": "turn/completed", "params": map[string]any{
-			"threadId": paramString(msg.Params, "threadId"),
-			"turnId":   turnID,
-			"turn":     turn,
-		}})
+		worker := &rpc{out: r.out, writeMu: r.writeMu, shared: r.shared, stop: stop, turnID: turnID}
+		go worker.runTurn(msg.Params, turnID)
 	case "turn/interrupt":
+		r.shared.mu.Lock()
+		if stop := r.shared.turns[paramString(msg.Params, "turnId")]; stop != nil {
+			select {
+			case <-stop:
+			default:
+				close(stop)
+			}
+		}
+		r.shared.mu.Unlock()
 		r.reply(msg.ID, map[string]any{})
 	default:
 		if len(msg.ID) > 0 && string(msg.ID) != "null" {
 			r.fail(msg.ID, -32601, "unsupported method")
 		}
 	}
+}
+
+func (r *rpc) runTurn(params json.RawMessage, turnID string) {
+	problem := loadThread(paramString(params, "threadId")).BadSchema
+	if problem == "" && strings.Contains(paramText(params), "PUCK_ENVELOPE") {
+		r.play(params, turnID)
+	}
+	// Let Ariel record the turn before the completion, or the processing
+	// bubble stays up and the harness never sees idle.
+	select {
+	case <-time.After(4 * time.Second):
+	case <-r.stop:
+	}
+	turn := map[string]any{"id": turnID, "status": "completed"}
+	select {
+	case <-r.stop:
+		turn["status"] = "interrupted"
+	default:
+	}
+	if problem != "" {
+		// thread/start still succeeds. The model request is what fails,
+		// matching a provider that rejects the tool schema.
+		turn["status"] = "failed"
+		turn["error"] = map[string]any{"codexErrorInfo": "invalid_tool_schema", "message": "invalid tool schema: " + problem}
+	}
+	r.write(map[string]any{"method": "turn/completed", "params": map[string]any{
+		"threadId": paramString(params, "threadId"),
+		"turnId":   turnID,
+		"turn":     turn,
+	}})
+	r.shared.mu.Lock()
+	delete(r.shared.turns, turnID)
+	r.shared.mu.Unlock()
 }
 
 func (r *rpc) play(params json.RawMessage, turnID string) {
@@ -168,6 +218,10 @@ func (r *rpc) play(params json.RawMessage, turnID string) {
 	threadID := paramString(params, "threadId")
 	messageID := paramString(params, "clientUserMessageId")
 	switch {
+	case strings.Contains(full, "0152_ACTION "):
+		r.playGroupAction(threadID, full)
+	case strings.Contains(full, "0152_HOLD_BEFORE"):
+		r.tool(threadID, "list_devices", map[string]any{})
 	case strings.Contains(text, "尚未归属"):
 		title := fixtureTitle(text)
 		if title == "" {
@@ -238,25 +292,111 @@ func (r *rpc) saveAndAttach(threadID, title, messageID string) {
 }
 
 func (r *rpc) tool(threadID, name string, args any) map[string]any {
-	r.seq++
-	id := fmt.Sprintf("srv-%d", r.seq)
+	select {
+	case <-r.stop:
+		return map[string]any{}
+	default:
+	}
+	r.shared.mu.Lock()
+	r.shared.seq++
+	id := fmt.Sprintf("srv-%d", r.shared.seq)
+	waiting := make(chan message, 1)
+	r.shared.pending[id] = waiting
+	r.shared.mu.Unlock()
+	defer func() { r.shared.mu.Lock(); delete(r.shared.pending, id); r.shared.mu.Unlock() }()
 	encoded, _ := json.Marshal(args)
 	r.write(map[string]any{
 		"id": id, "method": "item/tool/call",
-		"params": map[string]any{"threadId": threadID, "callId": "call-" + id, "tool": name, "arguments": json.RawMessage(encoded)},
+		"params": map[string]any{"threadId": threadID, "turnId": r.turnID, "callId": "call-" + id, "tool": name, "arguments": json.RawMessage(encoded)},
 	})
-	for {
-		msg, err := r.read()
-		if err != nil {
-			return map[string]any{}
+	select {
+	case msg := <-waiting:
+		return toolPayload(msg.Result)
+	case <-r.stop:
+		return map[string]any{}
+	}
+}
+
+func (r *rpc) playGroupAction(threadID, full string) {
+	text := full
+	if start := strings.Index(full, "【本次 @】\n"); start >= 0 {
+		text = full[start+len("【本次 @】\n"):]
+		if end := strings.Index(text, "\n【执行结果】"); end >= 0 {
+			text = text[:end]
 		}
-		if msg.Method != "" {
-			r.handle(msg)
-			continue
+	} else {
+		text = userRequest(full)
+	}
+	line := ""
+	for _, candidate := range strings.Split(text, "\n") {
+		if value, okay := strings.CutPrefix(candidate, "0152_ACTION "); okay {
+			line = value
+			break
 		}
-		if sameID(msg.ID, id) {
-			return toolPayload(msg.Result)
+	}
+	if line == "" {
+		return
+	}
+	var action struct {
+		Mode      string   `json:"mode"`
+		GroupID   string   `json:"groupId"`
+		Text      string   `json:"text"`
+		ChainKey  string   `json:"chainKey"`
+		Output    string   `json:"output"`
+		Peers     []string `json:"peers"`
+		MessageID string   `json:"messageId"`
+		Reference string   `json:"reference"`
+		DeviceID  string   `json:"deviceId"`
+		CWD       string   `json:"cwd"`
+	}
+	if json.Unmarshal([]byte(line), &action) != nil {
+		return
+	}
+	if action.Mode == "hold" || action.Mode == "before" {
+		r.tool(threadID, "list_devices", map[string]any{})
+	}
+	if action.Mode == "hold" || action.Mode == "direct" {
+		saved := r.tool(threadID, "save_bot_task", map[string]any{"title": "0152 direct", "goal": "isolated fixture", "status": "done"})
+		taskID := nestedString(saved, "data", "task", "id")
+		r.tool(threadID, "attach_bot_task", map[string]any{"taskId": taskID, "messageIds": []string{action.MessageID}})
+		return
+	}
+	if action.Mode == "silent" {
+		return
+	}
+	if (action.Mode == "handoff" || action.Mode == "access") && action.MessageID != "" {
+		defer func() {
+			saved := r.tool(threadID, "save_bot_task", map[string]any{"title": "0152 fixture", "goal": "isolated fixture", "status": "done"})
+			r.tool(threadID, "attach_bot_task", map[string]any{"taskId": nestedString(saved, "data", "task", "id"), "messageIds": []string{action.MessageID}})
+		}()
+	}
+	if action.Mode == "access" {
+		for _, tool := range []string{"read_thread", "watch_thread", "send_turn"} {
+			args := map[string]any{"deviceId": action.DeviceID, "threadId": action.Reference}
+			if tool == "send_turn" {
+				args["text"], args["riskTags"] = "fixture", []string{}
+			}
+			r.tool(threadID, tool, args)
 		}
+		action.Mode = "handoff"
+	}
+	if action.Mode == "handoff" {
+		r.tool(threadID, "start_task", map[string]any{"deviceId": action.DeviceID, "cwd": action.CWD, "goal": "0152 reference",
+			"prompt": "Read reference links only", "referenceThreads": []string{action.Reference}, "riskTags": []string{}})
+		return
+	}
+	if action.Mode == "chain" {
+		self := between(full, "assistant=", " ")
+		for _, peer := range action.Peers {
+			if peer != self {
+				action.Text = "@" + peer + "\n0152_ACTION " + line
+				break
+			}
+		}
+	}
+	r.tool(threadID, "post_group", map[string]any{"groupId": action.GroupID, "text": action.Text, "chainKey": action.ChainKey, "output": action.Output})
+	if action.Mode == "after" {
+		r.tool(threadID, "list_devices", map[string]any{})
 	}
 }
 

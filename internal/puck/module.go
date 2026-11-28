@@ -48,6 +48,11 @@ type Module struct {
 	watchCancel        map[string]context.CancelFunc
 	watchClosed        bool
 	wakeMu             sync.Mutex
+	turnMu             sync.Mutex
+	wakeClock          WakeClock
+	wakeTimer          WakeTimer
+	wakeAlarm          chan wakeAlarm
+	wakeGeneration     uint64
 	pendingMu          sync.Mutex
 	pending            map[string]pendingBrainTurn
 	lostBrainTurns     map[string]time.Time
@@ -83,16 +88,22 @@ type pendingBrainTurn struct {
 	toolFailures                                     map[string]int
 	ack                                              bool
 	queueKey                                         string
+	wake                                             BrainWake
+	chainKey                                         string
 	timer                                            *time.Timer
 }
 
 func NewModule(dataDir string, bridge Orchestrator) (*Module, error) {
+	return NewModuleWithClock(dataDir, bridge, realWakeClock{})
+}
+
+func NewModuleWithClock(dataDir string, bridge Orchestrator, clock WakeClock) (*Module, error) {
 	store, err := OpenStore(filepath.Join(dataDir, "puck.db"))
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	m := &Module{store: store, bridge: bridge, supervisor: NewSupervisor(3, time.Minute), rootCtx: ctx, cancel: cancel, watchCancel: map[string]context.CancelFunc{}, pending: map[string]pendingBrainTurn{}, lostBrainTurns: map[string]time.Time{}, toolCalls: map[string][]observedToolCall{}, wakeSkips: map[string][]observedWakeSkip{}, ackDelay: 3 * time.Second, now: time.Now}
+	m := &Module{store: store, bridge: bridge, supervisor: NewSupervisor(3, time.Minute), rootCtx: ctx, cancel: cancel, watchCancel: map[string]context.CancelFunc{}, pending: map[string]pendingBrainTurn{}, lostBrainTurns: map[string]time.Time{}, toolCalls: map[string][]observedToolCall{}, wakeSkips: map[string][]observedWakeSkip{}, ackDelay: 3 * time.Second, now: clock.Now, wakeClock: clock, wakeAlarm: make(chan wakeAlarm, 1)}
 	m.acknowledge = store.AcknowledgeMessage
 	m.acknowledgeGroup = store.AcknowledgeGroupMessage
 	m.tools = pucktools.New(toolOrchestrator{bridge}, toolBackend{module: m})
@@ -108,6 +119,11 @@ func (m *Module) Close() error {
 		return nil
 	}
 	m.cancel()
+	m.wakeMu.Lock()
+	if m.wakeTimer != nil {
+		m.wakeTimer.Stop()
+	}
+	m.wakeMu.Unlock()
 	m.stopWatches()
 	m.pendingMu.Lock()
 	for _, pending := range m.pending {
@@ -240,12 +256,14 @@ func (m *Module) handleBrainEvent(ctx context.Context, event relay.BrainEvent) {
 		return
 	}
 	var input struct {
-		CallID, Tool string
-		Arguments    json.RawMessage
+		CallID, Tool, TurnID string
+		Arguments            json.RawMessage
 	}
 	if json.Unmarshal(event.Payload, &input) != nil || input.CallID == "" || input.Tool == "" {
 		return
 	}
+	m.turnMu.Lock()
+	m.wakeMu.Lock()
 	m.pendingMu.Lock()
 	if pending, ok := m.pending[event.AssistantID]; ok {
 		pending.steps++
@@ -253,7 +271,15 @@ func (m *Module) handleBrainEvent(ctx context.Context, event relay.BrainEvent) {
 	}
 	m.pendingMu.Unlock()
 	sourceMessageID := m.sourceMessageID(ctx, event.AssistantID)
-	result := m.tools.Execute(ctx, pucktools.Call{AssistantID: event.AssistantID, SourceMessageID: sourceMessageID, Tool: input.Tool, Arguments: input.Arguments})
+	pendingTurnID := m.pendingTurn(event.AssistantID).turnID
+	m.wakeMu.Unlock()
+	var result pucktools.ToolResult
+	if input.TurnID != "" && input.TurnID != pendingTurnID {
+		result = pucktools.ToolResult{Code: "TURN_NOT_FOUND", Message: "tool call belongs to a completed or interrupted turn"}
+	} else {
+		result = m.tools.Execute(ctx, pucktools.Call{AssistantID: event.AssistantID, SourceMessageID: sourceMessageID, Tool: input.Tool, Arguments: input.Arguments})
+	}
+	m.turnMu.Unlock()
 	code := result.Code
 	if result.Success {
 		code = ""
@@ -298,8 +324,12 @@ func argumentField(result pucktools.ToolResult) string {
 
 func (m *Module) sourceMessageID(ctx context.Context, assistantID string) string {
 	m.pendingMu.Lock()
-	messageID := m.pending[assistantID].messageID
+	pending := m.pending[assistantID]
+	messageID := pending.messageID
 	m.pendingMu.Unlock()
+	if pending.groupID != "" || strings.HasPrefix(pending.queueKey, "group:") {
+		return messageID
+	}
 	if messageID != "" {
 		return messageID
 	}
@@ -431,6 +461,11 @@ func (m *Module) recordBrainMessage(ctx context.Context, event relay.BrainEvent)
 		return
 	}
 	pending := m.pendingTurn(event.AssistantID)
+	if pending.groupID != "" {
+		if assistant, err := m.store.Assistant(ctx, event.AssistantID); err == nil && assistant.ToolsetVersion >= 14 {
+			return
+		}
+	}
 	if pending.taskEvent != "" || brainSilent(text) || turnAlreadySpoke(pending, text) {
 		return
 	}
@@ -499,6 +534,15 @@ func (m *Module) pendingTurn(assistantID string) pendingBrainTurn {
 
 func (m *Module) finishBrainTurn(ctx context.Context, assistantID, turnID string) {
 	pending := m.pendingTurn(assistantID)
+	if pending.turnID != turnID {
+		return
+	}
+	if pending.groupID != "" {
+		if assistant, err := m.store.Assistant(ctx, assistantID); err == nil && assistant.ToolsetVersion >= 14 {
+			m.finishBrainTurnMessage(ctx, assistantID, turnID, "PUCK_SILENT", "text")
+			return
+		}
+	}
 	text := ""
 	if pending.responseID != "" {
 		if pending.groupID != "" {
@@ -553,15 +597,22 @@ func (m *Module) rememberSpoken(assistantID, text string) {
 
 func (m *Module) finishBrainTurnMessage(ctx context.Context, assistantID, turnID, text, kind string) {
 	pending := m.clearPendingForTurn(assistantID, turnID)
+	if pending.turnID == "" {
+		if kind == "error" {
+			_ = m.store.AppendMessage(ctx, Message{ID: newUUID(), AssistantID: assistantID, Role: "assistant", Kind: kind, Text: text, BrainTurnID: turnID})
+		}
+		return
+	}
 	defer m.pumpAssistant(ctx, assistantID)
 	defer m.rearmUnassignedInbox(ctx, assistantID, pending.queueKey)
 	// The message that just finished stays unassigned until the brain attaches
 	// it. Do not skip it, and do not create a task on its behalf.
 	defer m.scheduleBotQueue(ctx, assistantID, "", "")
+	if pending.groupID != "" {
+		_, _ = m.store.db.ExecContext(ctx, `DELETE FROM bot_inbox WHERE assistant_id=? AND source='group' AND message_id=?`, assistantID, pending.messageID)
+	}
 	if brainSilent(text) {
-		if pending.responseID != "" {
-			_ = m.store.DeleteMessage(ctx, assistantID, pending.responseID)
-		}
+		_ = m.deletePendingResponse(ctx, assistantID, pending)
 		return
 	}
 	if pending.responseID != "" && (pending.turnID == "" || pending.turnID == turnID) {
@@ -713,7 +764,15 @@ func (b toolBackend) PermissionMode(ctx context.Context, assistantID string) str
 	return permissionMode(a)
 }
 func (b toolBackend) SaveTask(ctx context.Context, task pucktools.Task) error {
-	if err := b.module.store.UpsertTask(ctx, Task{ID: task.ID, AssistantID: task.AssistantID, SourceMessageID: task.SourceMessageID, DeviceID: task.DeviceID, CWD: task.CWD, NativeThreadID: task.NativeThreadID, Goal: task.Goal, Status: task.Status, LastTurnID: task.LastTurnID}); err != nil {
+	pending := b.module.pendingTurn(task.AssistantID)
+	if task.Source == "" || task.SourceMessageID != "" && pending.messageID == task.SourceMessageID {
+		task.Source = b.TaskSource(task.AssistantID, task.SourceMessageID)
+	}
+	groupID, chainKey := "", ""
+	if pending.groupID != "" && pending.messageID == task.SourceMessageID {
+		groupID, chainKey = pending.groupID, pending.chainKey
+	}
+	if err := b.module.store.saveTaskOrigin(ctx, Task{ID: task.ID, AssistantID: task.AssistantID, Source: task.Source, SourceMessageID: task.SourceMessageID, DeviceID: task.DeviceID, CWD: task.CWD, NativeThreadID: task.NativeThreadID, Goal: task.Goal, Status: task.Status, LastTurnID: task.LastTurnID}, groupID, chainKey); err != nil {
 		return err
 	}
 	card, _ := json.Marshal(map[string]any{"taskId": task.ID, "status": task.Status, "cardState": task.Status, "threadId": task.NativeThreadID, "deviceId": task.DeviceID, "cwd": task.CWD})
@@ -729,11 +788,18 @@ func (b toolBackend) SaveTask(ctx context.Context, task pucktools.Task) error {
 }
 func (b toolBackend) Task(ctx context.Context, assistantID, taskID string) (pucktools.Task, error) {
 	task, err := b.module.store.Task(ctx, assistantID, taskID)
-	return pucktools.Task{ID: task.ID, AssistantID: task.AssistantID, SourceMessageID: task.SourceMessageID, DeviceID: task.DeviceID, CWD: task.CWD, NativeThreadID: task.NativeThreadID, Goal: task.Goal, Status: task.Status, LastTurnID: task.LastTurnID}, err
+	return pucktools.Task{ID: task.ID, AssistantID: task.AssistantID, Source: task.Source, SourceMessageID: task.SourceMessageID, DeviceID: task.DeviceID, CWD: task.CWD, NativeThreadID: task.NativeThreadID, Goal: task.Goal, Status: task.Status, LastTurnID: task.LastTurnID}, err
+}
+func (b toolBackend) TaskSource(assistantID, messageID string) string {
+	pending := b.module.pendingTurn(assistantID)
+	if pending.groupID != "" && pending.messageID == messageID {
+		return "group"
+	}
+	return "conversation"
 }
 func (b toolBackend) TaskBySourceMessage(ctx context.Context, assistantID, sourceMessageID string) (pucktools.Task, error) {
-	task, err := b.module.store.TaskBySourceMessage(ctx, assistantID, sourceMessageID)
-	return pucktools.Task{ID: task.ID, AssistantID: task.AssistantID, SourceMessageID: task.SourceMessageID, DeviceID: task.DeviceID, CWD: task.CWD, NativeThreadID: task.NativeThreadID, Goal: task.Goal, Status: task.Status, LastTurnID: task.LastTurnID, UpdatedAt: task.UpdatedAt}, err
+	task, err := b.module.store.taskBySource(ctx, assistantID, b.TaskSource(assistantID, sourceMessageID), sourceMessageID)
+	return pucktools.Task{ID: task.ID, AssistantID: task.AssistantID, Source: task.Source, SourceMessageID: task.SourceMessageID, DeviceID: task.DeviceID, CWD: task.CWD, NativeThreadID: task.NativeThreadID, Goal: task.Goal, Status: task.Status, LastTurnID: task.LastTurnID, UpdatedAt: task.UpdatedAt}, err
 }
 func (b toolBackend) Tasks(ctx context.Context, assistantID string) ([]pucktools.Task, error) {
 	tasks, err := b.module.store.TasksByActivity(ctx, assistantID)
@@ -742,7 +808,7 @@ func (b toolBackend) Tasks(ctx context.Context, assistantID string) ([]pucktools
 	}
 	out := make([]pucktools.Task, 0, len(tasks))
 	for _, task := range tasks {
-		out = append(out, pucktools.Task{ID: task.ID, AssistantID: task.AssistantID, SourceMessageID: task.SourceMessageID, DeviceID: task.DeviceID, CWD: task.CWD, NativeThreadID: task.NativeThreadID, Goal: task.Goal, Status: task.Status, LastTurnID: task.LastTurnID, UpdatedAt: task.UpdatedAt})
+		out = append(out, pucktools.Task{ID: task.ID, AssistantID: task.AssistantID, Source: task.Source, SourceMessageID: task.SourceMessageID, DeviceID: task.DeviceID, CWD: task.CWD, NativeThreadID: task.NativeThreadID, Goal: task.Goal, Status: task.Status, LastTurnID: task.LastTurnID, UpdatedAt: task.UpdatedAt})
 	}
 	return out, nil
 }
@@ -899,6 +965,11 @@ func (b toolBackend) SourceText(ctx context.Context, assistantID, messageID stri
 	if messageID == "" {
 		return "", nil
 	}
+	pending := b.module.pendingTurn(assistantID)
+	if pending.groupID != "" && pending.messageID == messageID {
+		message, err := b.module.store.GroupMessage(ctx, pending.groupID, messageID)
+		return message.Text, err
+	}
 	message, err := b.module.store.Message(ctx, assistantID, messageID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
@@ -1033,6 +1104,10 @@ func (m *Module) Handle(ctx context.Context, method string, params json.RawMessa
 			response = m.groupHistory(ctx, params)
 		case "puck.group.message.send":
 			response = m.groupMessage(ctx, params)
+		case "puck.group.update":
+			response = m.groupUpdate(ctx, params)
+		case "puck.group.relay.setEnabled":
+			response = m.groupRelaySetEnabled(ctx, params)
 		case "puck.section.list":
 			response = m.sectionList(ctx)
 		case "puck.section.create":
@@ -1404,6 +1479,11 @@ func (m *Module) delete(ctx context.Context, raw json.RawMessage) relay.PuckResp
 }
 
 func (m *Module) message(ctx context.Context, raw json.RawMessage) relay.PuckResponse {
+	m.turnMu.Lock()
+	defer m.turnMu.Unlock()
+	m.wakeMu.Lock()
+	defer m.wakeMu.Unlock()
+	defer m.armWakeTimerLocked(ctx)
 	var input struct {
 		AssistantID     string   `json:"assistantId"`
 		ClientMessageID string   `json:"clientMessageId"`
@@ -1431,8 +1511,21 @@ func (m *Module) message(ctx context.Context, raw json.RawMessage) relay.PuckRes
 		replyTarget = &target
 	}
 	previous := m.clearPending(a.ID)
+	if previous.groupID != "" && previous.wake.ID != "" && !m.store.groupWakePosted(ctx, previous.wake.ID) {
+		previous.wake.NotBefore = m.nextWakeTimeLocked(ctx, a.ID, previous.wake.TaskKey, m.now())
+		if err := m.store.UpsertBrainWake(ctx, previous.wake); err != nil {
+			return moduleError("PUCK_UNAVAILABLE", err.Error())
+		}
+	} else if previous.groupID != "" && previous.wake.ID != "" {
+		_, _ = m.store.db.ExecContext(ctx, `DELETE FROM bot_inbox WHERE assistant_id=? AND source='group' AND message_id=?`, a.ID, previous.messageID)
+		if _, err := m.store.SaveBotTask(ctx, BotTask{ID: "group-interrupted:" + previous.wake.ID, AssistantID: a.ID,
+			Title: "群发言后的未完成工作", Goal: "群消息已经发出；检查自己的执行任务并继续未完成的工作，不要重复该次群发言。",
+			Status: botTaskAccepted}); err != nil {
+			return moduleError("PUCK_UNAVAILABLE", err.Error())
+		}
+	}
 	if previous.turnID != "" {
-		_ = m.bridge.Forward(ctx, relay.Origin{Kind: "puck", AssistantID: a.ID, Trigger: "user_message"}, a.BrainDeviceID, "puck.brain.turn.interrupt", mustJSON(map[string]any{"threadId": previous.threadID, "expectedTurnId": previous.turnID}))
+		_ = m.bridge.Forward(ctx, relay.Origin{Kind: "puck", AssistantID: a.ID, Trigger: "user_message"}, a.BrainDeviceID, "puck.brain.turn.interrupt", mustJSON(map[string]any{"threadId": previous.threadID, "turnId": previous.turnID}))
 	}
 	if err := m.deletePendingResponse(ctx, a.ID, previous); err != nil {
 		return moduleError("PUCK_UNAVAILABLE", err.Error())

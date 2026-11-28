@@ -42,20 +42,21 @@ type metrics struct {
 }
 
 type runner struct {
-	ctx           context.Context
-	stack         *stack
-	client        *client
-	assistantID   string
-	brainThread   string
-	fixtureThread string
-	childThread   string
-	marker        string
-	metrics       metrics
-	seen          map[string]struct{}
-	retries       int
-	step          time.Duration
-	fake          bool
-	brainTurns    map[string]struct{}
+	ctx             context.Context
+	stack           *stack
+	client          *client
+	assistantID     string
+	brainThread     string
+	fixtureThread   string
+	childThread     string
+	marker          string
+	metrics         metrics
+	seen            map[string]struct{}
+	retries         int
+	step            time.Duration
+	fake            bool
+	brainTurns      map[string]struct{}
+	groupAssistants []string
 }
 
 func execute(ctx context.Context, opt options) (Report, error) {
@@ -133,6 +134,15 @@ func execute(ctx context.Context, opt options) (Report, error) {
 		{"G", "ux metrics", true, run.scenarioG},
 		{"H", "memory tools", true, run.scenarioH},
 		{"I", "memory recall", true, run.scenarioI},
+		{"0152-A", "group waits for conversation", true, run.scenario0152A},
+		{"0152-B", "interrupted group retries", true, func() ScenarioResult { return run.scenario0152B(false) }},
+		{"0152-C", "posted group never retries", true, func() ScenarioResult { return run.scenario0152B(true) }},
+		{"0152-P", "conversation inbox priority", true, run.scenario0152Priority},
+		{"0152-D", "mention boundaries", true, run.scenario0152D},
+		{"0152-E", "chain budgets", true, run.scenario0152E},
+		{"0152-F", "cross-bot handoff", true, run.scenario0152Handoff},
+		{"0152-G", "process restart", true, run.scenario0152Restart},
+		{"0152-R", "schema rollback", true, run.scenario0152Rollback},
 		{"UI", "headless browser", true, func() ScenarioResult {
 			if !opt.UI {
 				return ScenarioResult{ID: "UI", Name: "headless browser", Status: "skipped"}
@@ -149,10 +159,14 @@ func execute(ctx context.Context, opt options) (Report, error) {
 			continue
 		}
 		result := scenario.fn()
+		if strings.HasPrefix(scenario.id, "0152-") {
+			run.cleanupRelayFixtures()
+		}
 		if !scenario.hard && result.Status == "fail" {
 			result.Status = "soft_fail"
 		}
 		report.add(result)
+		writeReportFiles(root, opt.JSONPath, report)
 		fmt.Fprintf(os.Stderr, "scenario=%s status=%s\n", result.ID, result.Status)
 	}
 	_ = run.client.reconnect(ctx)
@@ -817,7 +831,9 @@ func (r *runner) archiveCreated() {
 		}
 	}
 	for id := range seen {
-		_, _ = r.client.call(r.ctx, "thread.archive.update", r.stack.deviceID, map[string]any{"threadId": id, "archived": true}, 20*time.Second)
+		ctx, cancel := context.WithTimeout(r.ctx, 20*time.Second)
+		_, _ = r.client.callOnce(ctx, "thread.archive.update", r.stack.deviceID, map[string]any{"threadId": id, "archived": true}, 20*time.Second)
+		cancel()
 	}
 }
 

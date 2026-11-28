@@ -59,6 +59,7 @@ type Action struct {
 
 type Task struct {
 	ID, AssistantID, SourceMessageID, DeviceID, CWD, NativeThreadID, Goal, Status, LastTurnID string
+	Source                                                                                    string
 	UpdatedAt                                                                                 time.Time `json:"-"`
 }
 
@@ -198,6 +199,8 @@ func (h *Handler) execute(ctx context.Context, call Call, authorized bool) ToolR
 		result = h.finishTask(ctx, call)
 	case "send_message":
 		result = h.sendMessage(ctx, call)
+	case "post_group":
+		result = h.postGroup(ctx, call)
 	case "list_bot_tasks":
 		result = h.listBotTasks(ctx, call)
 	case "get_bot_task":
@@ -229,6 +232,20 @@ func (h *Handler) forward(ctx context.Context, call Call, method string) ToolRes
 	if target == "" {
 		return toolError("INVALID_ARGUMENT", "deviceId is required")
 	}
+	if method == "thread.read" {
+		if backend, ok := h.backend.(interface {
+			ReadThreadAccess(context.Context, string, string, string) (string, error)
+		}); ok {
+			threadID, _ := arguments["threadId"].(string)
+			code, err := backend.ReadThreadAccess(ctx, call.AssistantID, target, threadID)
+			if err != nil {
+				return toolError("PUCK_UNAVAILABLE", err.Error())
+			}
+			if code != "" {
+				return toolError(code, code)
+			}
+		}
+	}
 	delete(arguments, "deviceId")
 	params := mustJSON(arguments)
 	result := h.orchestrator.Forward(ctx, origin(call.AssistantID), target, method, params)
@@ -240,15 +257,22 @@ func (h *Handler) forward(ctx context.Context, call Call, method string) ToolRes
 
 func (h *Handler) startTask(ctx context.Context, call Call, authorized bool) ToolResult {
 	arguments := call.Arguments
+	source, sourceKey := "conversation", call.SourceMessageID
+	if scoped, okay := h.backend.(interface{ TaskSource(string, string) string }); okay {
+		source = scoped.TaskSource(call.AssistantID, call.SourceMessageID)
+	}
+	if source == "group" {
+		sourceKey = "group\x00" + sourceKey
+	}
 	if call.SourceMessageID != "" {
-		arguments = withTrustedStartTaskID(arguments, stableTaskID(call.AssistantID, call.SourceMessageID))
+		arguments = withTrustedStartTaskID(arguments, stableTaskID(call.AssistantID, sourceKey))
 	}
 	input, details := toolcontract.DecodeStartTask(arguments)
 	if len(details) != 0 {
 		return invalidArguments("invalid start_task arguments", details)
 	}
 	if call.SourceMessageID != "" {
-		input.ClientTaskID = stableTaskID(call.AssistantID, call.SourceMessageID)
+		input.ClientTaskID = stableTaskID(call.AssistantID, sourceKey)
 	} else if input.ClientTaskID == "" {
 		input.ClientTaskID = toolcontract.FillUUID("")
 	}
@@ -299,7 +323,7 @@ func (h *Handler) startTask(ctx context.Context, call Call, authorized bool) Too
 	if threadID == "" || turnID == "" {
 		return toolError("OUTCOME_UNKNOWN", "thread bootstrap response lacks authoritative identities")
 	}
-	task := Task{ID: input.ClientTaskID, AssistantID: call.AssistantID, SourceMessageID: call.SourceMessageID, DeviceID: input.DeviceID, CWD: input.CWD, NativeThreadID: threadID, Goal: input.Goal, Status: "running", LastTurnID: turnID}
+	task := Task{ID: input.ClientTaskID, AssistantID: call.AssistantID, Source: source, SourceMessageID: call.SourceMessageID, DeviceID: input.DeviceID, CWD: input.CWD, NativeThreadID: threadID, Goal: input.Goal, Status: "running", LastTurnID: turnID}
 	if err := h.backend.SaveTask(ctx, task); err != nil {
 		return toolError("PUCK_UNAVAILABLE", err.Error())
 	}
@@ -387,6 +411,10 @@ func (h *Handler) handoffText(ctx context.Context, call Call, instruction, devic
 		IncludeMessages: includeMessages, ReferenceThreads: referenceThreads,
 	})
 	if err != nil {
+		var coded FinishError
+		if errors.As(err, &coded) {
+			return "", toolError(coded.Code, coded.Code)
+		}
 		return "", toolError("PUCK_UNAVAILABLE", err.Error())
 	}
 	return AppendHandoff(instruction, handoff), ToolResult{}
@@ -661,6 +689,20 @@ func (h *Handler) sendTurn(ctx context.Context, call Call, authorized bool) Tool
 	}
 	input.ClientMessageID = toolcontract.FillUUID(input.ClientMessageID)
 	deviceID, threadID := input.DeviceID, input.ThreadID
+	if deviceID != "" && threadID != "" {
+		foreign, err := h.backend.ForeignThread(ctx, call.AssistantID, deviceID, threadID)
+		if err != nil {
+			return toolError("PUCK_UNAVAILABLE", err.Error())
+		}
+		if foreign {
+			return toolError("UNAUTHORIZED", "thread belongs to another assistant")
+		}
+		if code, err := h.backend.ThreadAccess(ctx, call.AssistantID, deviceID, threadID); err != nil {
+			return toolError("PUCK_UNAVAILABLE", err.Error())
+		} else if code != "" {
+			return toolError(code, code)
+		}
+	}
 	if input.TaskID != "" {
 		task, err := h.backend.Task(ctx, call.AssistantID, input.TaskID)
 		if err != nil {

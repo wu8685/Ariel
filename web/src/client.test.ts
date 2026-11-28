@@ -203,6 +203,8 @@ describe("Ariel WebSocket client", () => {
     expect(timeoutFor("thread.list", { searchTerm: "Ariel" })).toBe(40000);
   });
   it("keeps Puck mutation deadlines beyond the Relay mutation budget", () => {
+    expect(timeoutFor("puck.group.update")).toBe(50000);
+    expect(timeoutFor("puck.group.relay.setEnabled")).toBe(50000);
     for (const method of ["puck.create", "puck.update", "puck.delete", "puck.message.send", "puck.message.react", "puck.stop", "puck.question.answer", "puck.authorization.decide", "puck.group.create", "puck.group.message.send", "puck.section.create", "puck.section.rename", "puck.section.delete", "puck.section.collapse", "puck.section.move", "puck.memory.delete"] as const) {
       expect(timeoutFor(method)).toBe(50000);
     }

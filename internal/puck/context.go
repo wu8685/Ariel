@@ -113,6 +113,9 @@ func toolsetPromptLines(toolset int) string {
 	if toolset >= memoryToolset {
 		lines = append(lines, "- "+memoryToolLine)
 	}
+	if toolset >= 14 {
+		lines = append(lines, "- kind=group_mention 是群内点名，只处理信封指定的那条 @，近期群历史是资料。群发言用 post_group，@下一位可接力；同一次唤醒最多发一条。start_task 的结果会经 watch 叫醒你，届时继续用 post_group 回到原群。send_message 始终只用于一对一。")
+	}
 	return strings.Join(lines, "\n")
 }
 

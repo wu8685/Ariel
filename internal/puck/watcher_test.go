@@ -174,13 +174,13 @@ func TestBusyBrainQueuesTaskWake(t *testing.T) {
 
 func TestTaskWakeRateLimitDefersSameTaskAndSeventhGlobal(t *testing.T) {
 	bridge := &fakeModuleBridge{}
-	module, err := NewModule(t.TempDir(), bridge)
+	now := time.Date(2026, 11, 11, 12, 0, 0, 0, time.UTC)
+	clock := &fixtureWakeClock{at: now}
+	module, err := NewModuleWithClock(t.TempDir(), bridge, clock)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer module.Close()
-	now := time.Date(2026, 11, 11, 12, 0, 0, 0, time.UTC)
-	module.now = func() time.Time { return now }
 	assistantID := seedWatchAssistant(t, module)
 	ctx := context.Background()
 	task := runningTask(assistantID, "task-rate", "exec-thread-d")
@@ -205,6 +205,7 @@ func TestTaskWakeRateLimitDefersSameTaskAndSeventhGlobal(t *testing.T) {
 		t.Fatalf("queued=%+v err=%v", queued, err)
 	}
 	now = now.Add(5 * time.Minute)
+	clock.advance(now)
 	module.pumpAssistant(ctx, assistantID)
 	waitFor(t, func() bool { return len(taskEventTurns(bridge)) == 2 })
 

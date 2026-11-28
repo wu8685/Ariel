@@ -1686,8 +1686,8 @@ func TestLostBrainTurnTerminatesResponseAndSchedulesNextMessage(t *testing.T) {
 	if err != nil || response.Kind != "error" {
 		t.Fatalf("lost response was not terminated as an error: kind=%s err=%v", response.Kind, err)
 	}
-	if pending := module.pendingTurn(id); pending.turnID == "" || pending.messageID == "message-a" {
-		t.Fatalf("next queued message did not get its own pending turn: %+v", pending)
+	if pending := module.pendingTurn(id); pending.turnID != "brain-turn-next" || pending.messageID != "message-a" || pending.queueKey != "queue:inbox:message-a" {
+		t.Fatalf("oldest unassigned message did not retain its source in the new turn: %+v", pending)
 	}
 	bridge.mu.Lock()
 	starts := 0
@@ -2057,7 +2057,7 @@ func TestFreshMissingCwdToolResultJSONIsFileNotFound(t *testing.T) {
 	}
 }
 
-func TestGroupConversationFansOutToMembersWithoutWritingDirectHistory(t *testing.T) {
+func TestGroupConversationMentionsMembersWithoutWritingDirectHistory(t *testing.T) {
 	bridge := &fakeModuleBridge{}
 	module, err := NewModule(t.TempDir(), bridge)
 	if err != nil {
@@ -2070,6 +2070,8 @@ func TestGroupConversationFansOutToMembersWithoutWritingDirectHistory(t *testing
 	firstID := first.Data["assistant"].(map[string]any)["assistantId"].(string)
 	secondID := second.Data["assistant"].(map[string]any)["assistantId"].(string)
 	threadID := first.Data["assistant"].(map[string]any)["brainThreadId"].(string)
+	module.clearPending(firstID)
+	module.clearPending(secondID)
 	created := module.Handle(ctx, "puck.group.create", mustJSON(map[string]any{"name": "研究组", "memberIds": []string{firstID, secondID}}))
 	if created.Error != nil {
 		t.Fatalf("create=%+v", created)
@@ -2078,7 +2080,7 @@ func TestGroupConversationFansOutToMembersWithoutWritingDirectHistory(t *testing
 	bridge.mu.Lock()
 	bridge.calls, bridge.params = nil, nil
 	bridge.mu.Unlock()
-	sent := module.Handle(ctx, "puck.group.message.send", mustJSON(map[string]any{"groupId": groupID, "clientMessageId": "00000000-0000-4000-8000-000000000191", "text": "一起看一下结论"}))
+	sent := module.Handle(ctx, "puck.group.message.send", mustJSON(map[string]any{"groupId": groupID, "clientMessageId": "00000000-0000-4000-8000-000000000191", "text": "@小帕 @罗宾 一起看一下结论"}))
 	if sent.Error != nil {
 		t.Fatalf("send=%+v", sent)
 	}
@@ -2089,7 +2091,7 @@ func TestGroupConversationFansOutToMembersWithoutWritingDirectHistory(t *testing
 			continue
 		}
 		starts++
-		if !strings.Contains(string(bridge.params[index]), "不要调用工具") || !strings.Contains(string(bridge.params[index]), "研究组") {
+		if strings.Contains(string(bridge.params[index]), "不要调用工具") || !strings.Contains(string(bridge.params[index]), "kind=group_mention") || !strings.Contains(string(bridge.params[index]), "研究组") {
 			t.Fatalf("group prompt=%s", bridge.params[index])
 		}
 	}
@@ -2106,11 +2108,15 @@ func TestGroupConversationFansOutToMembersWithoutWritingDirectHistory(t *testing
 		}
 	}
 	module.handleBrainEvent(ctx, relay.BrainEvent{AssistantID: firstID, DeviceID: "brain-a", ThreadID: threadID, Name: "puck.brain.event", Payload: json.RawMessage(`{"kind":"item/agentMessage/completed","payload":{"method":"item/agentMessage/completed","params":{"turnId":"brain-turn-a","item":{"id":"item-a","type":"agentMessage","text":"小组结论先看范围。"}}}}`)})
+	posted := module.tools.Execute(ctx, pucktools.Call{AssistantID: firstID, Tool: "post_group", Arguments: mustJSON(map[string]any{"groupId": groupID, "text": "小组结论先看范围。"})})
+	if !posted.Success {
+		t.Fatalf("post_group=%s", posted.Code)
+	}
 	module.handleBrainEvent(ctx, relay.BrainEvent{AssistantID: firstID, DeviceID: "brain-a", ThreadID: threadID, Name: "puck.brain.event", Payload: json.RawMessage(`{"kind":"turn/completed","payload":{"method":"turn/completed","params":{"turnId":"brain-turn-a"}}}`)})
 	history := module.Handle(ctx, "puck.group.history", mustJSON(map[string]any{"groupId": groupID})).Data["messages"].([]GroupMessage)
 	var sawUser, sawReply bool
 	for _, message := range history {
-		if message.Role == "user" && message.Text == "一起看一下结论" {
+		if message.Role == "user" && message.Text == "@小帕 @罗宾 一起看一下结论" {
 			sawUser = true
 		}
 		if message.AuthorAssistantID == firstID && message.Text == "小组结论先看范围。" && message.Kind == "text" && message.AuthorName == "小帕" {
