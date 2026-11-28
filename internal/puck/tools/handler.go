@@ -106,8 +106,8 @@ type AuthorizationClaim struct {
 type AuthorizationGuardBackend interface {
 	ReleaseAuthorization(context.Context, string, string, string) error
 	AuthorizationToolsetVersion(context.Context, string) int
+	TerminalExecutionAuthorizationError(context.Context, string, string) error
 	ClaimExecutionAuthorization(context.Context, string, string, string) (string, string, error)
-	GuardExecutionAuthorization(context.Context, string, string, string) error
 	ReclassifyAuthorizationError(context.Context, string, string, error) error
 }
 
@@ -301,6 +301,9 @@ func (h *Handler) startTask(ctx context.Context, call Call, authorized bool) Too
 		input.ClientTaskID = stableTaskID(call.AssistantID, sourceKey)
 	} else if input.ClientTaskID == "" {
 		input.ClientTaskID = toolcontract.FillUUID("")
+	}
+	if result, blocked := h.terminalExecutionAuthorization(ctx, call.AssistantID, input.RepoAuthorization); blocked {
+		return result
 	}
 	if call.SourceMessageID != "" {
 		if existing, err := h.backend.TaskBySourceMessage(ctx, call.AssistantID, call.SourceMessageID); err == nil {
@@ -782,6 +785,9 @@ func (h *Handler) sendTurn(ctx context.Context, call Call, authorized bool) Tool
 		return codedInvalidArguments("send_turn", call.Arguments, details)
 	}
 	input.ClientMessageID = toolcontract.FillUUID(input.ClientMessageID)
+	if result, blocked := h.terminalExecutionAuthorization(ctx, call.AssistantID, input.RepoAuthorization); blocked {
+		return result
+	}
 	deviceID, threadID := input.DeviceID, input.ThreadID
 	if deviceID != "" && threadID != "" {
 		foreign, err := h.backend.ForeignThread(ctx, call.AssistantID, deviceID, threadID)
@@ -851,6 +857,27 @@ func (h *Handler) sendTurn(ctx context.Context, call Call, authorized bool) Tool
 		_ = h.backend.NoteThreadGone(ctx, call.AssistantID, deviceID, threadID)
 	}
 	return result
+}
+
+func (h *Handler) terminalExecutionAuthorization(ctx context.Context, assistantID, authorizationID string) (ToolResult, bool) {
+	if authorizationID == "" {
+		return ToolResult{}, false
+	}
+	backend, ok := h.backend.(AuthorizationGuardBackend)
+	if !ok {
+		return ToolResult{}, false
+	}
+	err := backend.TerminalExecutionAuthorizationError(ctx, assistantID, authorizationID)
+	if err == nil {
+		return ToolResult{}, false
+	}
+	err = backend.ReclassifyAuthorizationError(ctx, assistantID, authorizationID, err)
+	for _, code := range []string{"AUTHORIZATION_USED", "AUTHORIZATION_EXPIRED", "AUTHORIZATION_REVOKED"} {
+		if authorizationErrorCode(err) == code {
+			return ToolResult{Code: code, Message: err.Error(), AuthorizationID: authorizationID}, true
+		}
+	}
+	return ToolResult{}, false
 }
 
 func (h *Handler) deviceCapability(deviceID, capability string) (bool, bool) {

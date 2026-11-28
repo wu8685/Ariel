@@ -118,6 +118,42 @@ func Test0152P2ExecutionGuardRequiresRepoAuthorization(t *testing.T) {
 			}
 		}
 	})
+	t.Run("terminal_status_before_same_target_idempotency", func(t *testing.T) {
+		for _, tool := range []string{"start_task", "send_turn"} {
+			fixture := newPolicyFixture(t, "full")
+			now := fixture.clock.Now()
+			auth := approvedRepoAuthorization(t, fixture.module.store, &now, randomID("auth"))
+			task := Task{ID: "task-a", AssistantID: fixture.id, SourceMessageID: "message-a", DeviceID: "exec-a", CWD: "/work", NativeThreadID: "thread-a", Goal: "merge fixture", Status: "review"}
+			if err := fixture.module.store.UpsertTask(context.Background(), task); err != nil {
+				t.Fatal(err)
+			}
+			arguments := map[string]any{
+				"deviceId": "exec-a", "cwd": "/work", "goal": "merge fixture",
+				"prompt":            "gh pr merge 27 -R owner/repo --squash --match-head-commit " + fixtureSHA,
+				"repoAuthorization": auth.ID,
+			}
+			call := pucktools.Call{AssistantID: fixture.id, Tool: tool, Arguments: mustJSON(arguments)}
+			if tool == "start_task" {
+				call.SourceMessageID = task.SourceMessageID
+			} else {
+				delete(arguments, "deviceId")
+				delete(arguments, "cwd")
+				delete(arguments, "goal")
+				arguments["text"] = arguments["prompt"]
+				delete(arguments, "prompt")
+				arguments["taskId"] = task.ID
+				call.Arguments = mustJSON(arguments)
+			}
+			var authID string
+			if err := fixture.module.store.db.QueryRow(`UPDATE authorizations SET status='used' WHERE id=? RETURNING id`, auth.ID).Scan(&authID); err != nil || authID != auth.ID {
+				t.Fatal(err)
+			}
+			result := fixture.module.tools.Execute(context.Background(), call)
+			if result.Code != "AUTHORIZATION_USED" || result.AuthorizationID != auth.ID || len(fixture.bridge.callsTo("thread.bootstrap")) != 0 || len(fixture.bridge.callsTo("turn.start")) != 0 {
+				t.Fatalf("tool=%s result=%+v bootstrap=%d turn=%d", tool, result, len(fixture.bridge.callsTo("thread.bootstrap")), len(fixture.bridge.callsTo("turn.start")))
+			}
+		}
+	})
 	t.Run("mismatch", func(t *testing.T) {
 		fixture := newPolicyFixture(t, "full")
 		now := fixture.clock.Now()

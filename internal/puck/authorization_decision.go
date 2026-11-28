@@ -107,6 +107,9 @@ func (m *Module) decideStoredAuthorization(ctx context.Context, auth Authorizati
 	if auth.Kind == "execution" && status == "used" {
 		state = "used"
 	}
+	if status == "rejected" {
+		state = "rejected"
+	}
 	if err := finalizeCardTx(ctx, tx, auth.AssistantID, "authorization-card:"+auth.ID, state, map[string]any{"decision": decision, "decidedAt": now}); err != nil {
 		return err
 	}
@@ -197,12 +200,12 @@ func authorizationEnvelope(assistant Assistant, auth Authorization) string {
 }
 
 func (m *Module) rearmAuthorizationExpiry() {
-	m.wakeMu.Lock()
-	defer m.wakeMu.Unlock()
 	m.rearmAuthorizationExpiryLocked()
 }
 
 func (m *Module) rearmAuthorizationExpiryLocked() {
+	m.authorizationMu.Lock()
+	defer m.authorizationMu.Unlock()
 	m.authorizationGeneration++
 	if m.authorizationTimer != nil {
 		m.authorizationTimer.Stop()

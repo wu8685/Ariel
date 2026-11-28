@@ -377,6 +377,14 @@ func Test0152P2ExpiryBoundaryFakeClock(t *testing.T) {
 				if err == nil || err.Error() != "AUTHORIZATION_EXPIRED" || fixture.wakeCount(t, "expired") != 1 {
 					t.Fatalf("equal expiry approval=%v", err)
 				}
+				stored, readErr := fixture.module.store.Authorization(context.Background(), fixture.id, id)
+				if readErr != nil || stored.Status != "expired" || stored.Decision != "expired" {
+					t.Fatalf("expiry was not persisted: authorization=%+v err=%v", stored, readErr)
+				}
+				var cardState string
+				if readErr := fixture.module.store.db.QueryRow(`SELECT json_extract(card_json,'$.cardState') FROM conversation_messages WHERE id=?`, "authorization-card:"+id).Scan(&cardState); readErr != nil || cardState != "expired" {
+					t.Fatalf("expiry card was not finalized: state=%q err=%v", cardState, readErr)
+				}
 				if err := fixture.decideJSON(mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": id, "decision": "approve_once"})); err == nil || err.Error() != "AUTHORIZATION_EXPIRED" {
 					t.Fatalf("already expired approval=%v", err)
 				}

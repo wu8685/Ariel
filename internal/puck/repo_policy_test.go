@@ -381,3 +381,17 @@ func Test0152P2RepoActionErrorsPreserveContractCodes(t *testing.T) {
 		}
 	}
 }
+
+func Test0152P2RejectedExecutionAuthorizationNeverForwards(t *testing.T) {
+	fixture := newPolicyFixture(t, "full")
+	result := fixture.startMerge("")
+	if result.AuthorizationID == "" {
+		t.Fatal("missing B7 card")
+	}
+	if err := fixture.decideJSON(mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": result.AuthorizationID, "decision": "reject"})); err != nil {
+		t.Fatal(err)
+	}
+	if len(fixture.bridge.callsTo("thread.bootstrap")) != 0 {
+		t.Fatal("rejected B7 authorization was forwarded")
+	}
+}

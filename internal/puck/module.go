@@ -68,6 +68,7 @@ type Module struct {
 	acknowledgeGroup                     func(context.Context, string, string, string) error
 	now                                  func() time.Time
 	watchSnapshotReads                   atomic.Uint64
+	authorizationMu                      sync.Mutex
 	brainReadyOverrideForTest            *bool
 	holdAuthorizationWakeDeletionForTest bool
 	expireBeforeAuthorizationRequeue     bool
@@ -146,7 +147,9 @@ func (m *Module) Close() error {
 		m.wakeTimer.Stop()
 	}
 	if m.authorizationTimer != nil {
+		m.authorizationMu.Lock()
 		m.authorizationTimer.Stop()
+		m.authorizationMu.Unlock()
 	}
 	m.wakeMu.Unlock()
 	m.stopWatches()
@@ -2022,7 +2025,10 @@ func (m *Module) decideAuthorization(ctx context.Context, raw json.RawMessage) r
 	if err := json.Unmarshal([]byte(auth.ActionJSON), &action); err != nil {
 		return moduleError("AUTHORIZATION_INVALID", err.Error())
 	}
-	result := m.tools.ExecuteAuthorized(ctx, pucktools.Call{AssistantID: input.AssistantID, SourceMessageID: action.SourceMessageID, Tool: action.Tool, Arguments: action.Arguments})
+	result := pucktools.ToolResult{Success: true, Code: "REJECTED"}
+	if input.Decision != "reject" {
+		result = m.tools.ExecuteAuthorized(ctx, pucktools.Call{AssistantID: input.AssistantID, SourceMessageID: action.SourceMessageID, Tool: action.Tool, Arguments: action.Arguments})
+	}
 	if !result.Success {
 		_ = m.finalizeCard(ctx, input.AssistantID, "authorization-card:"+input.AuthorizationID, "failed", map[string]any{"error": result.Message})
 		return moduleError(result.Code, result.Message)
