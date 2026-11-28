@@ -44,7 +44,7 @@ type BrainHostConfig struct {
 	Start          func(context.Context, string, string) (brainProcess, error)
 	Emit           func(BrainHostEvent)
 	TurnStarted    func(string)
-	TurnObserved   func(string, string)
+	TurnObserved   func(string, string, string)
 }
 
 type BrainEnsure struct {
@@ -236,9 +236,26 @@ func (h *BrainHost) Turn(ctx context.Context, threadID, clientMessageID, text st
 		h.cfg.TurnStarted(clientMessageID)
 	}
 	if h.cfg.TurnObserved != nil {
-		h.cfg.TurnObserved(known, clientMessageID)
+		h.cfg.TurnObserved(known, clientMessageID, authorizationTurnObservationKey(text))
 	}
 	return started.Turn.ID, nil
+}
+
+func authorizationTurnObservationKey(text string) string {
+	header, payload, ok := strings.Cut(text, "\n")
+	if !ok || !strings.HasPrefix(header, "PUCK_ENVELOPE ") || !strings.HasSuffix(header, " kind=authorization") {
+		return ""
+	}
+	payload, _, _ = strings.Cut(payload, "\n")
+	var envelope struct {
+		Source          string `json:"source"`
+		AuthorizationID string `json:"authorizationId"`
+		Decision        string `json:"decision"`
+	}
+	if json.Unmarshal([]byte(payload), &envelope) != nil || envelope.Source != "authorization" || envelope.AuthorizationID == "" || envelope.Decision == "" {
+		return ""
+	}
+	return "authorization:" + envelope.AuthorizationID + ":" + envelope.Decision
 }
 
 func (h *BrainHost) Interrupt(ctx context.Context, threadID, turnID string) error {

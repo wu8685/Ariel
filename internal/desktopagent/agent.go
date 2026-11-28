@@ -50,7 +50,7 @@ type Config struct {
 	PuckBrain                                                          bool
 	PuckRoot                                                           string
 	BrainTurnStarted                                                   func(string)
-	BrainTurnObserved                                                  func(string, string)
+	BrainTurnObserved                                                  func(string, string, string)
 	// Headless uses a private codex app-server stdio process. It never dials
 	// the Desktop IPC socket and never activates the Desktop GUI.
 	Headless bool

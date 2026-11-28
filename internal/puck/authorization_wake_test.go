@@ -100,6 +100,87 @@ func Test0152P2CrashAfterDecideRedelivers(t *testing.T) {
 	}
 }
 
+func Test0152P2AuthorizationDeliveryUsesFrozenPendingWake(t *testing.T) {
+	fixture, id := pendingDecisionFixture(t, "approve_once")
+	if err := fixture.decideJSON(mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": id, "decision": "approve_once"})); err != nil {
+		t.Fatal(err)
+	}
+	calls := fixture.bridge.callsTo("puck.brain.turn.start")
+	if len(calls) != 1 {
+		waitFor(t, func() bool { return len(fixture.bridge.callsTo("puck.brain.turn.start")) == 1 })
+		calls = fixture.bridge.callsTo("puck.brain.turn.start")
+	}
+	if len(calls) != 1 {
+		t.Fatalf("turn starts=%d", len(calls))
+	}
+	var request struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal([]byte(calls[0]), &request); err != nil || !strings.Contains(request.Text, `"authorizationId":"`+id+`"`) || !strings.Contains(request.Text, `"decision":"approve_once"`) {
+		t.Fatalf("pending wake was not preserved: err=%v", err)
+	}
+}
+
+func Test0152P2StartupWakeAlarmSurvivesDeviceReconciliation(t *testing.T) {
+	root := t.TempDir()
+	clock := &fixtureWakeClock{at: time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)}
+	bridge := &fakeModuleBridge{}
+	module, err := NewModuleWithClock(root, bridge, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer module.Close()
+	ctx := context.Background()
+	if err := module.store.CreateAssistant(ctx, Assistant{ID: "assistant-a", Name: "Helper", BrainDeviceID: "brain-a", BrainCWD: "/brain", BrainThreadID: "brain-thread-a", ToolsetVersion: 15, Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	expires := clock.Now().Add(time.Hour)
+	if err := module.store.InsertAuthorization(ctx, Authorization{ID: "auth-restart", AssistantID: "assistant-a", ActionJSON: `{"tool":"request_authorization"}`, ActionHash: "hash-restart", RulesHit: "[]", Status: "rejected", Kind: "decision", IssuedBy: "card", Decision: "reject", ActionType: "request_authorization:deploy", ExpiresAt: expires, ExpiresAtMS: expires.UnixMilli()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := module.store.UpsertBrainWake(ctx, BrainWake{ID: "wake-restart", AssistantID: "assistant-a", TaskKey: "authorization:auth-restart:reject", DedupeKey: "authorization:auth-restart:reject", Status: "reject", NotBefore: clock.Now().Add(time.Minute), CreatedAt: clock.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := module.Close(); err != nil {
+		t.Fatal(err)
+	}
+	module, err = NewModuleWithClock(root, bridge, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	module.wakeMu.Lock()
+	startupTimer := module.wakeTimer != nil
+	module.wakeMu.Unlock()
+	if !startupTimer {
+		t.Fatal("startup did not restore the persisted wake alarm")
+	}
+	module.setBrainReadyForTest(false)
+	clock.advance(clock.Now().Add(time.Minute))
+	waitFor(t, func() bool {
+		module.wakeMu.Lock()
+		defer module.wakeMu.Unlock()
+		return module.wakeTimer == nil
+	})
+	if len(bridge.callsTo("puck.brain.turn.start")) != 0 {
+		t.Fatal("offline wake unexpectedly started a turn")
+	}
+	module.setBrainReadyForTest(true)
+	module.reconcileDevice(ctx, "brain-a")
+	waitFor(t, func() bool { return len(bridge.callsTo("puck.brain.turn.start")) == 1 })
+	if len(bridge.callsTo("puck.brain.turn.start")) != 1 {
+		t.Fatal("startup wake was not delivered")
+	}
+}
+
+func fixtureWakeCount(t *testing.T, module *Module, suffix string) int {
+	t.Helper()
+	var count int
+	if err := module.store.db.QueryRow(`SELECT COUNT(*) FROM brain_wakes WHERE task_key LIKE ?`, "authorization:%:"+suffix).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	return count
+}
+
 func Test0152P2DecisionPumpDoesNotDeadlockOnRunningBrain(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -167,8 +248,19 @@ func Test0152P2BrainTurnRejectedKeepsWake(t *testing.T) {
 		t.Fatal(err)
 	}
 	wake, err := fixture.module.store.BrainWakeByTask(context.Background(), fixture.id, "authorization:"+id+":approve_once")
+	waitFor(t, func() bool {
+		current, readErr := fixture.module.store.BrainWakeByTask(context.Background(), fixture.id, "authorization:"+id+":approve_once")
+		if readErr != nil || !current.NotBefore.After(fixture.clock.Now()) {
+			return false
+		}
+		wake, err = current, readErr
+		return true
+	})
 	if err != nil || !wake.NotBefore.After(fixture.clock.Now()) {
 		t.Fatalf("wake=%+v err=%v", wake, err)
+	}
+	if got := len(fixture.bridge.callsTo("puck.brain.turn.start")); got != 1 {
+		t.Fatalf("rejection attempts=%d", got)
 	}
 	var messages int
 	if err := fixture.module.store.db.QueryRow(`SELECT COUNT(*) FROM conversation_messages WHERE kind='text' AND card_json LIKE '%task_event%'`).Scan(&messages); err != nil || messages != 0 {
@@ -379,6 +471,8 @@ func Test0152P2ExpiryAfterAcceptedTurnBeforeWakeDelete(t *testing.T) {
 	if err := fixture.decideJSON(mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": id, "decision": "approve_once"})); err != nil {
 		t.Fatal(err)
 	}
+	waitFor(t, func() bool { return len(fixture.bridge.callsTo("puck.brain.turn.start")) == 1 })
+	waitFor(t, func() bool { return fixture.wakeCount(t, "approve_once") == 0 && fixture.wakeCount(t, "expired") == 1 })
 	if err := fixture.module.expireDueAuthorizations(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -412,6 +506,9 @@ func Test0152P2ExpiryDuringInFlightRejectedTurn(t *testing.T) {
 	fixture.bridge.turnFailures = 1
 	fixture.bridge.turnFailureCode = "PUCK_UNAVAILABLE"
 	fixture.module.expireBeforeAuthorizationRequeue = true
+	delivered := make(chan struct{})
+	var deliveredOnce sync.Once
+	fixture.module.authorizationDecisionPumpFinishedForTest = func() { deliveredOnce.Do(func() { close(delivered) }) }
 	fixture.module.advanceAuthorizationClockForTest = func() {
 		fixture.clock.advance(fixture.clock.Now().Add(authorizationUseTTL + time.Millisecond))
 		if err := fixture.module.expireDueAuthorizations(context.Background()); err != nil {
@@ -421,13 +518,16 @@ func Test0152P2ExpiryDuringInFlightRejectedTurn(t *testing.T) {
 	if err := fixture.decideJSON(mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": id, "decision": "approve_once"})); err != nil {
 		t.Fatal(err)
 	}
+	select {
+	case <-delivered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("rejected in-flight delivery did not finish")
+	}
 	if fixture.wakeCount(t, "approve_once") != 0 || fixture.wakeCount(t, "expired") != 1 {
 		t.Fatal("rejected in-flight approval was reinserted")
 	}
-	if got := len(fixture.bridge.callsTo("puck.brain.turn.start")); got != 1 {
-		t.Fatalf("rejected approval starts=%d want=1", got)
-	}
 	fixture.module.pumpAssistant(context.Background(), fixture.id)
+	waitFor(t, func() bool { return len(fixture.bridge.callsTo("puck.brain.turn.start")) == 2 })
 	starts := fixture.bridge.callsTo("puck.brain.turn.start")
 	var request struct {
 		Text string `json:"text"`

@@ -14,18 +14,19 @@ import (
 )
 
 type options struct {
-	Root     string
-	Binary   string
-	Socket   string
-	Only     map[string]bool
-	Retries  int
-	Timeout  time.Duration
-	Keep     bool
-	UI       bool
-	Fake     bool
-	WebRoot  string
-	WebDist  string
-	JSONPath string
+	Root              string
+	Binary            string
+	Socket            string
+	Only              map[string]bool
+	Retries           int
+	Timeout           time.Duration
+	Keep              bool
+	UI                bool
+	Fake              bool
+	RealGitHubSandbox bool
+	WebRoot           string
+	WebDist           string
+	JSONPath          string
 }
 
 type metrics struct {
@@ -79,6 +80,9 @@ func execute(ctx context.Context, opt options) (Report, error) {
 			_ = os.RemoveAll(root)
 		}
 	}()
+	if opt.RealGitHubSandbox {
+		return Report{}, fmt.Errorf("real GitHub sandbox is unavailable until Walk provisions an isolated repository and token")
+	}
 	if opt.Socket != "" {
 		return Report{}, fmt.Errorf("refusing Desktop IPC: puck-e2e is headless and will not attach to Codex Desktop")
 	}
@@ -108,6 +112,9 @@ func execute(ctx context.Context, opt options) (Report, error) {
 		return Report{}, err
 	}
 	stack.iso.CodexBinary = launcher
+	if err := prepareLocalRepositoryRemotes(iso); err != nil {
+		return Report{}, err
+	}
 	if err := stack.startRelay(ctx); err != nil {
 		return Report{}, err
 	}
@@ -123,6 +130,10 @@ func execute(ctx context.Context, opt options) (Report, error) {
 	report = Report{OK: true, Listen: stack.listen, Isolation: iso}
 	if err := run.boot(); err != nil {
 		report.add(ScenarioResult{ID: "boot", Name: "owner and brain", Status: "fail", Checks: []Check{{Name: "boot", Detail: err.Error()}}})
+		return report, nil
+	}
+	if err := run.repositoryPreflight(); err != nil {
+		report.add(ScenarioResult{ID: "repository-preflight", Name: "isolated command environment", Status: "fail", Checks: []Check{{Name: "repository-preflight", Detail: err.Error()}}})
 		return report, nil
 	}
 	order := []struct {

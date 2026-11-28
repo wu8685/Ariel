@@ -1,6 +1,8 @@
 package main
 
-import "testing"
+import (
+	"testing"
+)
 
 func TestP2WakeRestartCountsOnlyTargetBrain(t *testing.T) {
 	stack := &stack{}

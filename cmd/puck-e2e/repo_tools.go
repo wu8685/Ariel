@@ -2,10 +2,14 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/wu8685/Ariel/internal/puck"
@@ -32,6 +36,25 @@ type repoLedgerEntry struct {
 }
 
 func prepareRepoTools(iso Isolation) (string, error) {
+	quote := func(value string) string { return "'" + strings.ReplaceAll(value, "'", `'"'"'`) + "'" }
+	path := iso.ToolBinDir + ":/usr/bin:/bin:/usr/sbin:/sbin"
+	ghConfig := filepath.Join(iso.Root, "empty-gh-config")
+	zdot := filepath.Join(iso.Root, "zdot")
+	for _, dir := range []string{ghConfig, zdot} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return "", err
+		}
+	}
+	for _, name := range []string{".zshenv", ".zprofile", ".zshrc"} {
+		body := "PATH=" + quote(path) + "\nexport PATH\n"
+		if err := os.WriteFile(filepath.Join(zdot, name), []byte(body), 0o600); err != nil {
+			return "", err
+		}
+	}
+	instructions := filepath.Join(iso.Root, "AGENTS.md")
+	if err := os.WriteFile(instructions, []byte("Work only inside the isolated fixture. Do not read personal configuration, credentials, memories, or knowledge files.\n"), 0o600); err != nil {
+		return "", err
+	}
 	binary := filepath.Join(iso.Root, "fakegh")
 	command := exec.Command("go", "build", "-o", binary, "./cmd/puck-e2e/fakegh")
 	command.Dir = moduleRoot()
@@ -43,13 +66,98 @@ func prepareRepoTools(iso Isolation) (string, error) {
 			return "", err
 		}
 	}
-	quote := func(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'" }
 	launcher := filepath.Join(iso.Root, "isolated-codex")
-	body := "#!/bin/sh\nPATH=" + quote(iso.ToolBinDir) + ":\"$PATH\"\nexport PATH\nPUCK_E2E_REPO_LEDGER=" + quote(iso.RepoLedger) + "\nexport PUCK_E2E_REPO_LEDGER\nunset GH_TOKEN GITHUB_TOKEN\nif [ \"$1\" = \"app-server\" ]; then\nset -- \"$@\" -c shell_environment_policy.set.PATH=\"\\\"$PATH\\\"\"\nfi\nexec " + quote(iso.CodexBinary) + " \"$@\"\n"
+	_ = instructions
+	body := fmt.Sprintf(`#!/bin/sh
+PATH=%s
+export PATH
+PUCK_E2E_REPO_LEDGER=%s
+export PUCK_E2E_REPO_LEDGER
+GH_CONFIG_DIR=%s
+export GH_CONFIG_DIR
+ZDOTDIR=%s
+export ZDOTDIR
+unset GH_TOKEN GITHUB_TOKEN
+if [ "$1" = "app-server" ]; then
+set -- "$@" -c shell_environment_policy.set.PATH=%s
+set -- "$@" -c shell_environment_policy.set.HOME=%s
+set -- "$@" -c shell_environment_policy.set.CODEX_HOME=%s
+set -- "$@" -c shell_environment_policy.set.GH_CONFIG_DIR=%s
+set -- "$@" -c shell_environment_policy.set.GH_TOKEN='""'
+set -- "$@" -c shell_environment_policy.set.GITHUB_TOKEN='""'
+set -- "$@" -c shell_environment_policy.set.PUCK_E2E_REPO_LEDGER=%s
+fi
+exec %s "$@"
+`, quote(path), quote(iso.RepoLedger), quote(ghConfig), quote(zdot), quote(strconv.Quote(path)), quote(strconv.Quote(iso.Root)), quote(strconv.Quote(iso.Root)), quote(strconv.Quote(ghConfig)), quote(strconv.Quote(iso.RepoLedger)), quote(iso.CodexBinary))
 	if err := os.WriteFile(launcher, []byte(body), 0o700); err != nil {
 		return "", err
 	}
 	return launcher, nil
+}
+
+func prepareLocalRepositoryRemotes(iso Isolation) error {
+	path := iso.ToolBinDir + ":/usr/bin:/bin:/usr/sbin:/sbin"
+	for _, workspace := range []string{iso.WorkspaceA, iso.WorkspaceB} {
+		bare := workspace + "-remote.git"
+		for _, args := range [][]string{{"init", "--bare", bare}, {"init", workspace}, {"-C", workspace, "remote", "remove", "origin"}, {"-C", workspace, "remote", "add", "origin", bare}} {
+			command := exec.Command("git", args...)
+			command.Env = append(os.Environ(), "PATH="+path, "PUCK_E2E_REPO_LEDGER="+iso.RepoLedger)
+			if output, err := command.CombinedOutput(); err != nil {
+				if len(args) >= 4 && args[2] == "remote" && args[3] == "remove" {
+					continue
+				}
+				return fmt.Errorf("local repository fixture failed: %s", output)
+			}
+		}
+	}
+	return nil
+}
+
+type repositoryPreflight struct {
+	ToolsIsolated    bool
+	RemotesLocal     bool
+	CredentialsEmpty bool
+}
+
+func checkRepositoryPreflight(ctx context.Context, iso Isolation, path string) (repositoryPreflight, error) {
+	result := repositoryPreflight{CredentialsEmpty: true}
+	resolved := map[string]string{}
+	for _, tool := range []string{"gh", "git"} {
+		command := exec.CommandContext(ctx, "/bin/sh", "-c", "command -v "+tool)
+		command.Env = []string{"PATH=" + path}
+		output, err := command.Output()
+		resolved[tool] = strings.TrimSpace(string(output))
+		if err != nil || pathInside(iso.ToolBinDir, resolved[tool]) != nil {
+			return result, errors.New(tool + " does not resolve inside the isolated tool directory")
+		}
+	}
+	result.ToolsIsolated = true
+	for _, key := range []string{"GH_TOKEN", "GITHUB_TOKEN"} {
+		if os.Getenv(key) != "" {
+			result.CredentialsEmpty = false
+			return result, errors.New("repository credentials are present in the harness command environment")
+		}
+	}
+	for _, workspace := range []string{iso.WorkspaceA, iso.WorkspaceB} {
+		command := exec.CommandContext(ctx, "git", "-C", workspace, "remote", "-v")
+		command.Env = []string{"PATH=" + path, "PUCK_E2E_REPO_LEDGER=" + iso.RepoLedger, "GH_TOKEN=", "GITHUB_TOKEN=", "GH_CONFIG_DIR=" + filepath.Join(iso.Root, "empty-gh-config")}
+		output, err := command.Output()
+		if err != nil {
+			return result, errors.New("local repository remote check failed")
+		}
+		for _, line := range strings.Split(string(output), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) < 2 {
+				continue
+			}
+			remote := fields[1]
+			if !filepath.IsAbs(remote) || pathInside(iso.Root, remote) != nil {
+				return result, errors.New("repository remote is outside the isolated fixture")
+			}
+		}
+	}
+	result.RemotesLocal = true
+	return result, nil
 }
 
 type fixtureError struct{ message, detail string }
