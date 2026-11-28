@@ -291,6 +291,33 @@ func TestBrainHostReportsSuccessfulTurnClientMessage(t *testing.T) {
 	}
 }
 
+func TestBrainHostObservesAcceptedTurnAssistantScope(t *testing.T) {
+	process := newFakeBrainProcess()
+	var observed [][2]string
+	host := NewBrainHost(BrainHostConfig{Enabled: true, Binary: "codex", Root: t.TempDir(), Start: func(context.Context, string, string) (brainProcess, error) {
+		return process, nil
+	}, TurnObserved: func(assistantID, clientMessageID string) {
+		observed = append(observed, [2]string{assistantID, clientMessageID})
+	}})
+	defer host.Close()
+	threadID, err := host.Ensure(context.Background(), BrainEnsure{AssistantID: "assistant-a", Name: "A", DeveloperInstructions: "fixture", ToolsetVersion: 15})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := host.Turn(context.Background(), "unknown", "rejected-message", "fixture", nil, "", ""); err == nil {
+		t.Fatal("unknown thread was accepted")
+	}
+	if len(observed) != 0 {
+		t.Fatal("rejected turn was reported as accepted")
+	}
+	if _, err := host.Turn(context.Background(), threadID, "accepted-message", "fixture", nil, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if len(observed) != 1 || observed[0] != [2]string{"assistant-a", "accepted-message"} {
+		t.Fatal("accepted turn observation lost its trusted assistant scope")
+	}
+}
+
 func TestBrainHostTurnsFailedCompletionIntoSafeTerminalMessage(t *testing.T) {
 	capture := &capturedPhases{}
 	restore := SetPhaseLogger(slog.New(capture))

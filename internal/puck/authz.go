@@ -183,9 +183,11 @@ func (s *AuthorizationService) Decide(ctx context.Context, assistantID, authoriz
 		if json.Unmarshal([]byte(actionJSON), &action) != nil || !validAuthorizationScope(action) || b7 != 0 {
 			return ErrAuthorizationScopeInvalid
 		}
-		deviceID, cwd := action.DeviceID, filepath.Clean(action.CWD)
+		deviceID, cwd := action.DeviceID, action.CWD
 		if strings.HasPrefix(action.ActionType, "repo:") {
 			deviceID, cwd = "", ""
+		} else {
+			cwd = filepath.Clean(cwd)
 		}
 		var brainHost string
 		_ = tx.QueryRowContext(ctx, `SELECT brain_device_id FROM assistants WHERE id=?`, assistantID).Scan(&brainHost)

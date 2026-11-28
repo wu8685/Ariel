@@ -120,6 +120,8 @@
 3. `0152-P2-Rollback`：独立进程，用 `e1c4ad3` 的 DB14 在线备份，升级 DB15，验证旧二进制拒绝且 digest 不变，再恢复备份并由旧 Relay 发送消息、从库读回。
 4. `0152-P2-WakeRestart`：准备隔离的已拒绝 decision 与持久唤醒；关闭 Agent，运行并退出独立 Relay，再次启动，核对唤醒字段保持；Agent 上线后观察一次 Brain 接受与队列删除。
 
+WakeRestart 按目标 Bot 统计被接受的回合，仍严格要求恰好一次；全量运行中其它 Bot 的独立任务唤醒不能算作该授权的重复投递。内存观察回调携带可信 assistant 归属，不新增协议、日志或持久化字段；`TestP2WakeRestartCountsOnlyTargetBrain` 与 `TestBrainHostObservesAcceptedTurnAssistantScope` 验证作用域、拒绝回合不计数和既有无作用域观察的兼容性。
+
 既有 `0152-R` 继续专门覆盖 DB13／DB14：DB13 二进制为 `1a8612ad`，升级二进制固定为 `e1c4ad3`，保留原 `schema14` 与 `old-rejects14-without-rewrite` 检查。新的 DB14／DB15 边界交给 P2-Rollback。
 
 fake 与真实 Codex 使用同一套本地 fake `gh`／`git`。工具只加入隔离 Agent 的 PATH，不修改系统 PATH。账本保留完整 argv、cwd，以及允许的 GH_REPO／GH_HOST；不记录凭据变量。git 的 push／创建 tag／merge 仅记录后返回成功，普通子命令跳过包装目录寻找真实 git。fakecodex 只有执行线程能调用这些命令，Brain 提示不会直接写账本。

@@ -44,6 +44,7 @@ type BrainHostConfig struct {
 	Start          func(context.Context, string, string) (brainProcess, error)
 	Emit           func(BrainHostEvent)
 	TurnStarted    func(string)
+	TurnObserved   func(string, string)
 }
 
 type BrainEnsure struct {
@@ -233,6 +234,9 @@ func (h *BrainHost) Turn(ctx context.Context, threadID, clientMessageID, text st
 	logPhase("brain-turn-start", threadID, "durationMs", time.Since(startedAt).Milliseconds(), "ok", true, "effort", effort, "model", model, "promptBytes", len(text))
 	if h.cfg.TurnStarted != nil {
 		h.cfg.TurnStarted(clientMessageID)
+	}
+	if h.cfg.TurnObserved != nil {
+		h.cfg.TurnObserved(known, clientMessageID)
 	}
 	return started.Turn.ID, nil
 }
