@@ -82,7 +82,6 @@ func (s *stack) startRelay(ctx context.Context) error {
 		return err
 	}
 	observed := observeGroupBridge(ctx, r.PuckBridge())
-	observed.turnObserver = s.recordBrainTurnWithWake
 	module, err := puck.NewModule(s.iso.PuckDir, observed)
 	if err != nil {
 		listener.Close()
@@ -131,7 +130,7 @@ func (s *stack) startAgent(ctx context.Context) error {
 		done <- desktopagent.Run(agentCtx, desktopagent.Config{
 			URL: "ws://" + s.listen + "/ws", Token: s.token, DeviceID: s.deviceID, DeviceName: "Puck E2E",
 			Binary: s.iso.CodexBinary, CWD: s.iso.AgentStateDir,
-			PuckBrain: true, PuckRoot: s.iso.BrainRoot, Headless: true, BrainTurnObserved: s.recordBrainTurn,
+			PuckBrain: true, PuckRoot: s.iso.BrainRoot, Headless: true, BrainTurnObserved: s.recordBrainTurnWithWake,
 		})
 	}()
 	s.agentCancel, s.agentDone = cancel, done
@@ -150,14 +149,19 @@ func (s *stack) drainBrainTurns() []string {
 }
 
 func (s *stack) recordBrainTurn(assistantID, clientMessageID string) {
-	fmt.Fprintf(os.Stderr, "P2 wake observation desktop: clientMessagePresent=%t\n", clientMessageID != "")
-	s.recordBrainTurnWithWake(assistantID, clientMessageID, "")
+	s.brainTurnsMu.Lock()
+	defer s.brainTurnsMu.Unlock()
+	s.brainTurns = append(s.brainTurns, brainTurnObservation{assistantID: assistantID, clientMessageID: clientMessageID})
 }
 
 func (s *stack) recordBrainTurnWithWake(assistantID, clientMessageID, wakeKey string) {
+	s.recordBrainTurn(assistantID, clientMessageID)
+	if wakeKey == "" {
+		return
+	}
 	s.brainTurnsMu.Lock()
 	defer s.brainTurnsMu.Unlock()
-	s.brainTurns = append(s.brainTurns, brainTurnObservation{assistantID, clientMessageID, wakeKey})
+	s.brainTurns[len(s.brainTurns)-1].wakeKey = wakeKey
 }
 
 func (s *stack) snapshotBrainTurns() []brainTurnObservation {

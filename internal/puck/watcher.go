@@ -535,26 +535,6 @@ func (m *Module) pumpAssistant(ctx context.Context, assistantID string) {
 	defer m.wakeMu.Unlock()
 	m.pumpLocked(ctx, assistantID)
 	m.armWakeTimerLocked(ctx)
-	m.redeliverWakeAlarmLocked(assistantID)
-}
-
-func (m *Module) redeliverWakeAlarmLocked(assistantID string) {
-	generation := m.wakeGeneration
-	for len(m.wakeAlarm) > 0 {
-		alarm := <-m.wakeAlarm
-		if alarm.assistantID == assistantID && alarm.generation != generation {
-			select {
-			case m.wakeAlarm <- wakeAlarm{assistantID: assistantID, generation: generation}:
-			default:
-			}
-			continue
-		}
-		select {
-		case m.wakeAlarm <- alarm:
-		default:
-		}
-		return
-	}
 }
 
 func (m *Module) pumpLocked(ctx context.Context, assistantID string) {
@@ -676,7 +656,7 @@ func (m *Module) deliverAuthorizationWakeLocked(ctx context.Context, wake BrainW
 	if !m.brainReady(assistant.BrainDeviceID) || assistant.BrainThreadID == "" {
 		return false
 	}
-	request := mustJSON(map[string]any{"assistantId": assistant.ID, "threadId": assistant.BrainThreadID, "clientMessageId": newUUID(), "text": authorizationEnvelope(assistant, auth), "model": assistant.BrainModel, "effort": assistant.BrainReasoning, "wakeKey": wake.TaskKey})
+	request := mustJSON(map[string]any{"assistantId": assistant.ID, "threadId": assistant.BrainThreadID, "clientMessageId": newUUID(), "text": authorizationEnvelope(assistant, auth), "model": assistant.BrainModel, "effort": assistant.BrainReasoning})
 	result := m.startBrainTurnTriggered(ctx, assistant, request, "event")
 	if result.Error != nil || result.Outcome != "accepted" {
 		if m.expireBeforeAuthorizationRequeue {

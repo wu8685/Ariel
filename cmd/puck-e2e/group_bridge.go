@@ -28,21 +28,18 @@ func (gate *resultGate) open() { gate.once.Do(func() { close(gate.release) }) }
 
 type groupBridge struct {
 	*relay.PuckBridge
-	mu           sync.Mutex
-	starts       []groupTrace
-	interrupts   map[string]int
-	busy         map[string]string
-	wakeKeys     map[string]string
-	gate         *resultGate
-	events       chan relay.BrainEvent
-	cancel       context.CancelFunc
-	turnObserver func(string, string, string)
-	wakeObserved bool
+	mu         sync.Mutex
+	starts     []groupTrace
+	interrupts map[string]int
+	busy       map[string]string
+	gate       *resultGate
+	events     chan relay.BrainEvent
+	cancel     context.CancelFunc
 }
 
 func observeGroupBridge(ctx context.Context, base *relay.PuckBridge) *groupBridge {
 	ctx, cancel := context.WithCancel(ctx)
-	bridge := &groupBridge{PuckBridge: base, interrupts: map[string]int{}, busy: map[string]string{}, wakeKeys: map[string]string{}, events: make(chan relay.BrainEvent, 128), cancel: cancel}
+	bridge := &groupBridge{PuckBridge: base, interrupts: map[string]int{}, busy: map[string]string{}, events: make(chan relay.BrainEvent, 128), cancel: cancel}
 	go func() {
 		defer close(bridge.events)
 		for {
@@ -140,21 +137,6 @@ func (bridge *groupBridge) Forward(ctx context.Context, origin relay.Origin, dev
 			}
 		}
 	}
-	if method == "puck.brain.turn.start" {
-		var request struct {
-			AssistantID string `json:"assistantId"`
-			WakeKey     string `json:"wakeKey"`
-		}
-		if json.Unmarshal(raw, &request) == nil {
-			fmt.Fprintf(os.Stderr, "P2 wake observation request: hasKey=%t assistantMatches=%t\n", request.WakeKey != "", request.AssistantID == origin.AssistantID)
-		}
-		if json.Unmarshal(raw, &request) == nil && request.WakeKey != "" {
-			bridge.mu.Lock()
-			bridge.wakeKeys[request.AssistantID] = request.WakeKey
-			bridge.wakeObserved = true
-			bridge.mu.Unlock()
-		}
-	}
 	result := bridge.PuckBridge.Forward(ctx, origin, device, method, raw)
 	bridge.mu.Lock()
 	defer bridge.mu.Unlock()
@@ -164,12 +146,6 @@ func (bridge *groupBridge) Forward(ctx context.Context, origin relay.Origin, dev
 	if method == "puck.brain.turn.start" && result.Outcome == "accepted" && result.Error == nil {
 		var params struct{ Text, ClientMessageID string }
 		_ = json.Unmarshal(raw, &params)
-		wakeKey := bridge.wakeKeys[origin.AssistantID]
-		delete(bridge.wakeKeys, origin.AssistantID)
-		fmt.Fprintf(os.Stderr, "P2 wake observation response: targetKey=%t hasPending=%t\n", wakeKey == "authorization:p2-restart-auth:reject", wakeKey != "")
-		if bridge.turnObserver != nil {
-			bridge.turnObserver(origin.AssistantID, params.ClientMessageID, wakeKey)
-		}
 		trace := groupTrace{assistant: origin.AssistantID, group: strings.Contains(params.Text, "kind=group_mention")}
 		trace.queue = strings.Contains(params.Text, "kind=bot_queue")
 		trace.turn, _ = result.Data["turnId"].(string)

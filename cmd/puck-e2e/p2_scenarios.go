@@ -479,7 +479,6 @@ func (r *runner) scenarioP2WakeRestart() ScenarioResult {
 	seenTurns := map[string]int{}
 	for _, observation := range r.stack.snapshotBrainTurns() {
 		seenTurns[observation.assistantID]++
-		fmt.Fprintf(os.Stderr, "P2 wake observation accepted: target=%t keyMatches=%t hasKey=%t\n", observation.assistantID == bot, observation.wakeKey == "authorization:p2-restart-auth:reject", observation.wakeKey != "")
 		if observation.assistantID == bot && observation.wakeKey == "authorization:p2-restart-auth:reject" {
 			brainDeliveries++
 		}
