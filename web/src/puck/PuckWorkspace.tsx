@@ -799,10 +799,11 @@ export function PuckWorkspace({ request, subscribeEvents, state, reason, devices
 			? await request("puck.authorization.decide","relay",{assistantId:assistantID,authorizationId:String(data.authorizationId||""),decision:String(value)})
 			: await request("puck.question.answer","relay",{assistantId:assistantID,questionId:String(data.questionId||""),answers:value});
 		if (response.outcome === "accepted") {
+			const authorizationState = value === "reject" ? "rejected" : response.data?.state === "approved" ? "approved" : response.data?.state === "used" ? "used" : "consumed";
 			updateScopedMessages(assistantID, current => current.map(message => {
 			const card = kind === "question" ? normalizeQuestionData(message) : cardData(message);
 			if (String(card.authorizationId || card.questionId || "") !== identity) return message;
-			return {...message, cardJSON: JSON.stringify({...card, cardState: kind === "question" ? "answered" : value === "reject" ? "rejected" : "consumed", ...(kind === "question" ? {answers:value} : {decision:value})})};
+			return {...message, cardJSON: JSON.stringify({...card, cardState: kind === "question" ? "answered" : authorizationState, ...(kind === "question" ? {answers:value} : {decision:value})})};
 			}));
 			if (kind === "authorization" && value === "approve_always") void request("puck.authorization.rule.list", "relay", { assistantId: assistantID }).then(listed => {
 				if (selectedRef.current === assistantID && listed.outcome === "accepted") setAuthorizationRules(arrayData<AuthorizationRule>(listed.data?.rules));

@@ -79,6 +79,9 @@ func TestB7CommandParserTable(t *testing.T) {
 		"gh pr merge 27 --hostname github.com -R owner/repo --squash --match-head-commit " + sha,
 		"gh api -X POST repos/owner/repo/git/refs -f ref=refs/heads/main -f sha=" + sha,
 		"gh pr merge 27 -R owner/repo --repo owner/other --squash --match-head-commit " + sha,
+		"gh api repos/owner/repo/pulls/27/merge -X PUT -f merge_method=squash -f sha=" + sha + " -f sha=" + strings.Repeat("a", 40),
+		"gh api repos/owner/repo/pulls/27/merge -X PUT --method DELETE -f merge_method=squash -f sha=" + sha,
+		"gh api --hostname github.com repos/owner/repo/pulls/27/merge -X PUT -f merge_method=squash -f sha=" + sha,
 	}
 	for _, prompt := range cardOnly {
 		t.Run("card_"+prompt, func(t *testing.T) {
@@ -115,6 +118,16 @@ func TestB7CommandParserTable(t *testing.T) {
 	}
 	if snippet := B7CommandSnippet("gh api -H 'Authorization: token abc'"); !strings.Contains(snippet, "[redacted]") || strings.Contains(snippet, "token abc") {
 		t.Fatalf("secret was not redacted: %q", snippet)
+	}
+	for _, prompt := range []string{
+		"gh api -H 'Authorization: Bearer fixture-credential'",
+		"GH_TOKEN=fixture-credential gh pr merge 27",
+		"gh api --token 'fixture-credential'",
+		"gh pr merge https://user:fixture-credential@github.com/owner/repo/pull/27",
+	} {
+		if snippet := B7CommandSnippet(prompt); strings.Contains(snippet, "fixture-credential") || !strings.Contains(snippet, "[redacted]") {
+			t.Error("credential-like argument was not redacted")
+		}
 	}
 	if got := len([]rune(B7CommandSnippet(strings.Repeat("x", 240)))); got != 200 {
 		t.Fatalf("snippet rune count=%d", got)

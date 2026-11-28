@@ -553,6 +553,20 @@ describe("PuckWorkspace", () => {
 		expect(screen.queryByRole("button", { name: "仅这一次允许" })).toBeNull();
 	});
 
+	it("keeps the approved response state after deciding a repository card", async () => {
+		const request = vi.fn(async (method: string) => {
+			if (method === "puck.list") return accepted({ assistants: [{ assistantId: "a-1", name: "小帕", brainDeviceId: "brain-a", status: "ready" }] });
+			if (method === "puck.history") return accepted({ messages: [{ id: "repo-pending", role: "assistant", kind: "authorization", text: "合并请求", cardJSON: JSON.stringify({ authorizationId: "repo-auth", actionType: "repo:squash_merge", repo: "owner/repo", cardState: "pending" }) }] });
+			if (method === "puck.authorization.decide") return accepted({ state: "approved", decision: "approve_once" });
+			return accepted({});
+		});
+		render(<PuckWorkspace request={request} state="ready" devices={[]} />);
+		const allow = await screen.findByRole("button", { name: "仅这一次允许" });
+		fireEvent.click(allow);
+		await screen.findByText("已批准，等待执行");
+		expect(screen.queryByRole("button", { name: "仅这一次允许" })).toBeNull();
+	});
+
 	it("renders repository rule host, timestamp and legacy-rule warning", async () => {
 		const rules = [
 			{ id: "repo-rule", assistantId: "a-1", actionType: "repo:squash_merge", deviceId: "", cwd: "", repo: "owner/repo", host: "brain-a", createdAt: "2026-11-28T10:00:00Z" },

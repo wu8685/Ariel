@@ -97,12 +97,6 @@ type Backend interface {
 	HandoffContext(context.Context, HandoffQuery) (Handoff, error)
 }
 
-type AuthorizationClaim struct {
-	ActionType, Repo, Tag, HeadSHA, Target string
-	PullRequest                            int
-	Satisfiable                            bool
-}
-
 type AuthorizationGuardBackend interface {
 	ReleaseAuthorization(context.Context, string, string, string) error
 	AuthorizationToolsetVersion(context.Context, string) int
@@ -456,9 +450,13 @@ func (h *Handler) forwardExecution(ctx context.Context, call Call, authorized bo
 		}
 	}
 	result := h.orchestrator.Forward(ctx, h.requestOrigin(ctx, call, authorized), deviceID, method, params)
-	if claimToken != "" && result.Outcome != "accepted" && ReleaseAllowed(result.Code) {
-		if backend, ok := h.backend.(AuthorizationGuardBackend); ok {
-			_ = backend.ReleaseAuthorization(ctx, call.AssistantID, claimID, claimToken)
+	if claimToken != "" && result.Outcome != "accepted" {
+		released := false
+		if backend, ok := h.backend.(AuthorizationGuardBackend); ok && ReleaseAllowed(result.Code) {
+			released = backend.ReleaseAuthorization(ctx, call.AssistantID, claimID, claimToken) == nil
+		}
+		if !released {
+			result.Message = strings.TrimSpace(result.Message + " 请先在 GitHub 核实操作状态，再决定是否重新申请授权。")
 		}
 	}
 	return result

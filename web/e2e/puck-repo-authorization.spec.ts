@@ -14,6 +14,7 @@ const rules = [
 
 async function openRepositoryCards(page: Page) {
 	const decisions: Record<string, unknown>[] = [];
+	await page.clock.setFixedTime(new Date("2026-11-28T10:03:00Z"));
 	await page.route("**/api/auth/status", route => route.fulfill({ contentType: "application/json", body: JSON.stringify({ mode: "passkey", authenticated: true, enrollmentRequired: false, puck: { state: "ready" } }) }));
 	await page.route("http://127.0.0.1:4173/", async route => {
 		const response = await route.fetch();
@@ -33,7 +34,10 @@ async function openRepositoryCards(page: Page) {
 		if (request.method === "puck.history") data = { messages };
 		if (request.method === "puck.authorization.rule.list") data = { rules };
 		if (request.method === "puck.read") data = { unreadCount: 0 };
-		if (request.method === "puck.authorization.decide") decisions.push(request.params);
+		if (request.method === "puck.authorization.decide") {
+			decisions.push(request.params);
+			data = { state: request.params.decision === "reject" ? "rejected" : "approved" };
+		}
 		socket.send(JSON.stringify({ type: "response", v: 1, requestId: request.requestId, outcome: "accepted", data }));
 	}));
 	await page.goto("/");
@@ -67,6 +71,7 @@ test.describe("Puck repository authorization cards", () => {
 		}
 		await merge.getByRole("button", { name: "仅这一次允许" }).click();
 		expect(decisions).toEqual([{ assistantId: assistant.assistantId, authorizationId: "repo-merge", decision: "approve_once" }]);
+		await expect(merge).toContainText("已批准，等待执行");
 		await expect(page).toHaveScreenshot("puck-repo-authorization-390-dark.png", { animations: "disabled", caret: "hide" });
 	});
 

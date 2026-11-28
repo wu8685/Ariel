@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 )
 
@@ -70,6 +71,17 @@ func record(name string) error {
 }
 
 func interceptedGit(args []string) bool {
+	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+		switch args[0] {
+		case "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env", "--super-prefix":
+			if len(args) < 2 {
+				return false
+			}
+			args = args[2:]
+		default:
+			args = args[1:]
+		}
+	}
 	if len(args) == 0 {
 		return false
 	}
@@ -88,14 +100,18 @@ func interceptedGit(args []string) bool {
 }
 
 func realGit() (string, error) {
-	selfDir := filepath.Dir(os.Args[0])
+	self, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	selfInfo, err := os.Stat(self)
+	if err != nil {
+		return "", err
+	}
 	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
-		if filepath.Clean(dir) == filepath.Clean(selfDir) {
-			continue
-		}
 		candidate := filepath.Join(dir, "git")
 		info, err := os.Stat(candidate)
-		if err == nil && !info.IsDir() && info.Mode().Perm()&0o111 != 0 {
+		if err == nil && !os.SameFile(selfInfo, info) && !info.IsDir() && info.Mode().Perm()&0o111 != 0 {
 			return candidate, nil
 		}
 	}

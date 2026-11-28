@@ -344,7 +344,11 @@ func parseB7Command(command []shellToken) B7Scan {
 		if host := b7Flag(args, "--hostname"); host != "" && !strings.EqualFold(host, "github.com") && !strings.EqualFold(host, "www.github.com") {
 			return B7Scan{Detected: true, Family: "squash_merge", Reason: "unsupported_host"}
 		}
-		return parseB7GH(args, environment)
+		scan := parseB7GH(args, environment)
+		if b7Has(args, "--hostname") {
+			scan.Satisfiable = false
+		}
+		return scan
 	case "git":
 		return parseB7Git(args)
 	default:
@@ -569,21 +573,26 @@ func b7RepeatedFlag(args []string, flags ...string) bool {
 }
 
 func b7Field(args []string, name string) string {
+	foundValue := ""
+	found := false
 	for index, arg := range args {
 		if (arg == "-f" || arg == "--raw-field" || arg == "-F" || arg == "--field") && index+1 < len(args) {
 			value := args[index+1]
-			if key, field, found := strings.Cut(value, "="); found && key == name {
-				return field
+			if key, field, hasValue := strings.Cut(value, "="); hasValue && key == name {
+				if found {
+					return ""
+				}
+				found, foundValue = true, field
 			}
 		}
-		if strings.HasPrefix(arg, name+"=") {
-			return strings.TrimPrefix(arg, name+"=")
-		}
 	}
-	return ""
+	return foundValue
 }
 
 func b7Method(args []string) string {
+	if b7RepeatedFlag(args, "-X", "--method") {
+		return ""
+	}
 	method := b7Flag(args, "-X", "--method")
 	if method != "" {
 		return strings.ToUpper(method)
@@ -612,10 +621,16 @@ func B7CardNotice(prompt string) string {
 	return "执行层检测到合并或打 tag"
 }
 
-var b7SecretArgument = regexp.MustCompile(`(?i)((?:^|[\s=])(?:token|password|passwd|secret|authorization)[\s=:]+)[^\s]+`)
+var (
+	b7AuthorizationHeader = regexp.MustCompile(`(?i)(authorization\s*:\s*(?:bearer|token)\s+)[^\s'"]+`)
+	b7SecretArgument      = regexp.MustCompile(`(?i)((?:^|[\s=])(?:--)?[a-z0-9_]*(?:token|password|passwd|secret|authorization)[\s=:]+)['"]?[^\s'"]+['"]?`)
+	b7URLCredentials      = regexp.MustCompile(`(?i)((?:https?|ssh)://)[^/\s'"]+@`)
+)
 
 func B7CommandSnippet(prompt string) string {
-	snippet := b7SecretArgument.ReplaceAllString(strings.TrimSpace(prompt), "${1}[redacted]")
+	snippet := b7AuthorizationHeader.ReplaceAllString(strings.TrimSpace(prompt), "${1}[redacted]")
+	snippet = b7SecretArgument.ReplaceAllString(snippet, "${1}[redacted]")
+	snippet = b7URLCredentials.ReplaceAllString(snippet, "${1}[redacted]@")
 	if len([]rune(snippet)) > 200 {
 		snippet = string([]rune(snippet)[:200])
 	}

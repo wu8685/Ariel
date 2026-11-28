@@ -92,6 +92,21 @@ func (f policyFixture) wakeCount(t *testing.T, suffix string) int {
 	return count
 }
 
+func Test0152P2FrozenActionHashChecked(t *testing.T) {
+	fixture := newPolicyFixture(t, "full")
+	id, _ := fixture.authorize(t, `{"action":"squash_merge","reason":"fixture","repo":"owner/repo","pullRequest":27,"headSha":"`+fixtureSHA+`"}`)
+	if _, err := fixture.module.store.db.Exec(`UPDATE authorizations SET action_json=json_set(action_json,'$.repo','owner/changed') WHERE id=?`, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.decideJSON(mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": id, "decision": "approve_once"})); err == nil {
+		t.Fatal("modified frozen action was approved")
+	}
+	stored, err := fixture.module.store.Authorization(context.Background(), fixture.id, id)
+	if err != nil || stored.Status != "pending" || fixture.wakeCount(t, "approve_once") != 0 {
+		t.Fatal("failed hash validation changed authorization state")
+	}
+}
+
 func Test0152P2RepoActionAlwaysCardsWithoutRule(t *testing.T) {
 	for _, permission := range []string{"ask", "full"} {
 		t.Run(permission, func(t *testing.T) {

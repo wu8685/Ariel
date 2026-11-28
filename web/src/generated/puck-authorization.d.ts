@@ -21,6 +21,7 @@ export interface PuckAuthorizationRule {
 export interface PuckAuthorizationCard {
   authorizationId: Id;
   actionType?: string;
+  commandFamily?: "" | "squash_merge" | "create_tag";
   repo?: string;
   pullRequest?: number;
   headSha?: string;

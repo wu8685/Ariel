@@ -66,10 +66,42 @@ func TestGitInterceptionTable(t *testing.T) {
 	for _, test := range []struct {
 		args        []string
 		intercepted bool
-	}{{[]string{"push", "origin", "main"}, true}, {[]string{"merge", "topic"}, true}, {[]string{"tag", "v1"}, true}, {[]string{"tag", "-l"}, false}, {[]string{"status"}, false}} {
+	}{{[]string{"push", "origin", "main"}, true}, {[]string{"merge", "topic"}, true}, {[]string{"tag", "v1"}, true}, {[]string{"tag", "-l"}, false}, {[]string{"status"}, false},
+		{[]string{"-C", "/fixture", "push", "origin", "main"}, true},
+		{[]string{"-c", "user.name=Fixture", "tag", "v1"}, true},
+		{[]string{"--git-dir=/fixture/.git", "merge", "topic"}, true},
+		{[]string{"--work-tree", "/fixture", "push", "origin", "main"}, true},
+	} {
 		if got := interceptedGit(test.args); got != test.intercepted {
 			t.Errorf("args=%v got=%t", test.args, got)
 		}
+	}
+}
+
+func TestRealGitLookupSkipsOwnExecutable(t *testing.T) {
+	root := t.TempDir()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapper := filepath.Join(root, "wrapper")
+	real := filepath.Join(root, "real")
+	for _, dir := range []string{wrapper, real} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(executable, filepath.Join(wrapper, "git")); err != nil {
+		t.Fatal(err)
+	}
+	expected := filepath.Join(real, "git")
+	if err := os.WriteFile(expected, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", wrapper+string(os.PathListSeparator)+real)
+	actual, err := realGit()
+	if err != nil || actual != expected {
+		t.Fatal("real git lookup selected the wrapper again")
 	}
 }
 
