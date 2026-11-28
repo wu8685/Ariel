@@ -36,43 +36,44 @@ const (
 )
 
 type Module struct {
-	store                                *Store
-	bridge                               Orchestrator
-	supervisor                           *Supervisor
-	tools                                *pucktools.Handler
-	rootCtx                              context.Context
-	cancel                               context.CancelFunc
-	wg                                   sync.WaitGroup
-	watchWg                              sync.WaitGroup
-	watchMu                              sync.Mutex
-	watchCancel                          map[string]context.CancelFunc
-	watchClosed                          bool
-	wakeMu                               sync.Mutex
-	turnMu                               sync.Mutex
-	wakeClock                            WakeClock
-	wakeTimer                            WakeTimer
-	wakeAlarm                            chan wakeAlarm
-	wakeGeneration                       uint64
-	authorizationTimer                   WakeTimer
-	authorizationAlarm                   chan uint64
-	authorizationGeneration              uint64
-	authorizationWakeRetries             map[string]uint8
-	pendingMu                            sync.Mutex
-	pending                              map[string]pendingBrainTurn
-	lostBrainTurns                       map[string]time.Time
-	toolCalls                            map[string][]observedToolCall
-	wakeSkips                            map[string][]observedWakeSkip
-	lifecycle                            sync.RWMutex
-	ackDelay                             time.Duration
-	acknowledge                          func(context.Context, string, string, string, string, string) error
-	acknowledgeGroup                     func(context.Context, string, string, string) error
-	now                                  func() time.Time
-	watchSnapshotReads                   atomic.Uint64
-	authorizationMu                      sync.Mutex
-	brainReadyOverrideForTest            *bool
-	holdAuthorizationWakeDeletionForTest bool
-	expireBeforeAuthorizationRequeue     bool
-	advanceAuthorizationClockForTest     func()
+	store                                    *Store
+	bridge                                   Orchestrator
+	supervisor                               *Supervisor
+	tools                                    *pucktools.Handler
+	rootCtx                                  context.Context
+	cancel                                   context.CancelFunc
+	wg                                       sync.WaitGroup
+	watchWg                                  sync.WaitGroup
+	watchMu                                  sync.Mutex
+	watchCancel                              map[string]context.CancelFunc
+	watchClosed                              bool
+	wakeMu                                   sync.Mutex
+	turnMu                                   sync.Mutex
+	wakeClock                                WakeClock
+	wakeTimer                                WakeTimer
+	wakeAlarm                                chan wakeAlarm
+	wakeGeneration                           uint64
+	authorizationTimer                       WakeTimer
+	authorizationAlarm                       chan uint64
+	authorizationGeneration                  uint64
+	authorizationWakeRetries                 map[string]uint8
+	pendingMu                                sync.Mutex
+	pending                                  map[string]pendingBrainTurn
+	lostBrainTurns                           map[string]time.Time
+	toolCalls                                map[string][]observedToolCall
+	wakeSkips                                map[string][]observedWakeSkip
+	lifecycle                                sync.RWMutex
+	ackDelay                                 time.Duration
+	acknowledge                              func(context.Context, string, string, string, string, string) error
+	acknowledgeGroup                         func(context.Context, string, string, string) error
+	now                                      func() time.Time
+	watchSnapshotReads                       atomic.Uint64
+	authorizationMu                          sync.Mutex
+	brainReadyOverrideForTest                *bool
+	holdAuthorizationWakeDeletionForTest     bool
+	expireBeforeAuthorizationRequeue         bool
+	advanceAuthorizationClockForTest         func()
+	authorizationDecisionPumpFinishedForTest func()
 }
 
 type observedToolCall struct {
@@ -2054,6 +2055,9 @@ func (m *Module) pumpAuthorizationDecision(assistantID string) {
 	m.lifecycle.RUnlock()
 	go func() {
 		defer m.wg.Done()
+		if m.authorizationDecisionPumpFinishedForTest != nil {
+			defer m.authorizationDecisionPumpFinishedForTest()
+		}
 		m.lifecycle.RLock()
 		defer m.lifecycle.RUnlock()
 		m.pumpAssistant(m.rootCtx, assistantID)
