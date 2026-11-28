@@ -1,6 +1,6 @@
 # 0152 P2：仓库动作授权规则（合并与打 tag）详细设计
 
-- 状态：Draft rev 4，等待 Walk 批准（§10 的 D1–D6 保持此前约定；D7 已按 N5 的表述由 QA 同意）。QA 对 rev 3 的阻塞已在本稿消除，实现仍须等 Walk 批准后才开工。
+- 状态：Approved（rev 4）。Walk 于 2026-11-28 19:32（UTC+8）在群内批准 §10 的 D1–D7，均按推荐方案；D5 按 Indy 的方案：门禁用 fake gh，部署前另用一个真实 GitHub 沙箱仓库（不是 lauren）跑一次。Ariel QA 对 rev 4 已无阻塞。
 - 日期：2026-11-28
 - 基线：`main@e1c4ad3ac0b5c9c7ffda285f9ff261bf8bc12dae`（`storeSchemaVersion` 14，`toolcontract.Version` 14，生产已上线）。文中 `文件:行号` 一律指该提交，§13 有逐条核对表。
 - 上位文档：[0152 Puck 群聊多 Bot 接力](0152-puck-group-relay.md) §9、§12 第 2 项、§14.9、§15.1、§15.6；[0138 持久授权规则](0138-puck-persistent-authorization-rules.md)
