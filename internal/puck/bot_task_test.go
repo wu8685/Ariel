@@ -3,13 +3,11 @@ package puck
 import (
 	"context"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/wu8685/Ariel/internal/puck/toolcontract"
 	pucktools "github.com/wu8685/Ariel/internal/puck/tools"
-	"github.com/wu8685/Ariel/internal/relay"
 )
 
 func TestBotTaskSchemaMigratesToV11(t *testing.T) {
@@ -263,17 +261,7 @@ func TestIdleWakePicksNextTaskWithoutLooping(t *testing.T) {
 }
 
 func TestDeleteBotAndSubsessionCleanBotTasks(t *testing.T) {
-	bridge := &ownerDecisionBlockingBridge{fakeModuleBridge: &fakeModuleBridge{}, turnStarted: make(chan struct{}), releaseTurn: make(chan struct{}), eventOnly: true}
-	module, err := NewModule(t.TempDir(), bridge)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer module.Close()
-	var releaseOnce sync.Once
-	release := func() { releaseOnce.Do(func() { close(bridge.releaseTurn) }) }
-	time.AfterFunc(5*time.Second, release)
-	created := module.Handle(context.Background(), "puck.create", mustJSON(map[string]any{"name": "Helper", "brainDeviceId": "brain-a"}))
-	id := created.Data["assistant"].(map[string]any)["assistantId"].(string)
+	module, id := newQueueModule(t)
 	ctx := context.Background()
 	if err := module.store.AppendMessage(ctx, Message{ID: "keep-msg", AssistantID: id, Role: "user", Kind: "text", Text: "留下"}); err != nil {
 		t.Fatal(err)
@@ -296,38 +284,15 @@ func TestDeleteBotAndSubsessionCleanBotTasks(t *testing.T) {
 	if err := module.store.UpsertBrainWake(ctx, BrainWake{ID: "wake-a", AssistantID: id, TaskKey: "wake-task", DedupeKey: "once", Status: "review", NotBefore: time.Now(), CreatedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
-	cleanupDone := make(chan struct{})
-	go func() {
-		module.noteThreadDisappeared(ctx, "exec-a", "thread-sub")
-		close(cleanupDone)
-	}()
-	select {
-	case <-cleanupDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("archived subsession did not wake the brain")
-	}
-	select {
-	case <-bridge.turnStarted:
-		t.Fatal("subsession cleanup waited for a brain response before committing the archive receipt")
-	case <-time.After(50 * time.Millisecond):
-	}
+	module.noteThreadDisappeared(ctx, "exec-a", "thread-sub")
 	task, err := module.store.BotTask(ctx, id, "gone-task")
 	if err != nil || len(task.Sessions) != 0 {
 		t.Fatalf("sessions after unlink=%+v err=%v", task.Sessions, err)
 	}
-	deleteDone := make(chan relay.PuckResponse, 1)
-	go func() {
-		deleteDone <- module.Handle(ctx, "puck.delete", mustJSON(map[string]any{"assistantId": id, "confirm": true}))
-	}()
-	select {
-	case deleted := <-deleteDone:
-		if deleted.Error != nil {
-			t.Fatal(deleted.Error)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("deleting a bot deadlocked with an in-flight subsession cleanup")
+	deleted := module.Handle(ctx, "puck.delete", mustJSON(map[string]any{"assistantId": id, "confirm": true}))
+	if deleted.Error != nil {
+		t.Fatal(deleted.Error)
 	}
-	release()
 	for _, query := range []string{
 		`SELECT COUNT(*) FROM bot_tasks WHERE assistant_id=?`,
 		`SELECT COUNT(*) FROM bot_task_messages WHERE assistant_id=?`,

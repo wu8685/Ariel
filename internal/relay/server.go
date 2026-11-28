@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -1220,7 +1221,14 @@ func (s *Server) finishRoute(relayID string, agent *peer, response map[string]an
 		if cleaner, ok := handler.(interface {
 			NoteThreadDisappeared(context.Context, string, string)
 		}); ok {
-			cleaner.NoteThreadDisappeared(context.Background(), goneDevice, goneThread)
+			go func() {
+				defer func() {
+					if recovered := recover(); recovered != nil {
+						log.Printf("puck subsession cleanup panic recovered")
+					}
+				}()
+				cleaner.NoteThreadDisappeared(context.Background(), goneDevice, goneThread)
+			}()
 		}
 	}
 	if entry.internal != nil {
