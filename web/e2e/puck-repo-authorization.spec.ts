@@ -72,6 +72,7 @@ test.describe("Puck repository authorization cards", () => {
 		await merge.getByRole("button", { name: "仅这一次允许" }).click();
 		expect(decisions).toEqual([{ assistantId: assistant.assistantId, authorizationId: "repo-merge", decision: "approve_once" }]);
 		await expect(merge).toContainText("已批准，等待执行");
+		await merge.scrollIntoViewIfNeeded();
 		await expect(page).toHaveScreenshot("puck-repo-authorization-390-dark.png", { animations: "disabled", caret: "hide" });
 	});
 
@@ -84,6 +85,7 @@ test.describe("Puck repository authorization cards", () => {
 		await expect(panel.locator(".puck-authorization-rules")).toContainText("创建于主机 brain-fixture");
 		await expect(panel.locator(".puck-authorization-rules time").first()).toHaveAttribute("datetime", "2026-11-28T10:00:00Z");
 		await expect(panel.getByText("旧规则，不再放行合并")).toBeVisible();
+		await panel.getByText("旧规则，不再放行合并").scrollIntoViewIfNeeded();
 		expect(await panel.evaluate(element => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
 		await expect(panel).toHaveScreenshot("puck-repo-rules-390-dark.png", { animations: "disabled", caret: "hide" });
 	});
