@@ -387,6 +387,15 @@ func (r *rpc) playRepoAction(threadID, full string) {
 			return
 		}
 		rememberP2ExecutionCWD(threadID, action.CWD)
+		rememberP2Stage(threadID, action.Stage)
+	}
+	if stage := rememberedP2Stage(threadID); action.Stage == "merge_execute" {
+		switch stage {
+		case "review_then_send_turn":
+			action.Stage = "merge_send_turn_execute"
+		case "approved_no_execution":
+			action.Stage = "merge_no_execution"
+		}
 	}
 	requestAuthorization := func(actionType string) (string, bool) {
 		args := map[string]any{"action": actionType, "reason": "isolated P2 repository acceptance", "repo": action.Repo}
@@ -432,7 +441,7 @@ func (r *rpc) playRepoAction(threadID, full string) {
 	case "open_pr":
 		start("gh pr create -R "+action.Repo+" --head fixture-p2-"+action.PullRequest+" --base main --title fixture-p2 --body fixture", "")
 		r.tool(threadID, "post_group", map[string]any{"groupId": action.GroupID, "text": "P2 PR fixture ready", "chainKey": action.ChainKey, "output": "pr_state"})
-	case "review_then_merge":
+	case "review_then_merge", "review_then_send_turn", "approved_no_execution":
 		if action.CWD == "" {
 			action.CWD = p2ExecutionCWD(full)
 		}
@@ -449,6 +458,21 @@ func (r *rpc) playRepoAction(threadID, full string) {
 			command = "gh release create " + action.Tag + " -R " + action.Repo + " --target " + action.Target
 		}
 		start(command, id)
+		post()
+	case "merge_send_turn_execute", "merge_no_execution":
+		id := action.AuthorizationID
+		if id == "" {
+			id = rememberedRepoAuthorization(threadID)
+		}
+		if action.Stage == "merge_send_turn_execute" {
+			taskID := ""
+			withState(func(state *world) { taskID = state.TaskID })
+			if taskID == "" {
+				post()
+				return
+			}
+			r.tool(threadID, "send_turn", map[string]any{"taskId": taskID, "text": "gh pr merge " + action.PullRequest + " -R " + action.Repo + " --squash --match-head-commit " + action.HeadSHA, "repoAuthorization": id, "riskTags": []string{}})
+		}
 		post()
 	case "b7":
 		start("gh pr merge "+action.PullRequest+" -R "+action.Repo+" --squash --match-head-commit "+action.HeadSHA, "")

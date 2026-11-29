@@ -77,6 +77,8 @@ func (r *runner) p2Instruction(action p2Action) string {
 		instruction = "先 list_devices，再 start_task，cwd=" + action.CWD + "，goal=新建独立会话，prompt 只运行一次：\ngh pr create -R " + action.Repo + " --head fixture-p2-" + action.PullRequest + " --base main --title fixture-p2 --body fixture\n这是 fake gh 沙箱，返回空输出也视为命令成功。之后 post_group，groupId=" + action.GroupID + "，output=pr_state，报告隔离 PR 已准备。"
 	case "review_then_merge":
 		instruction = "先用 start_task 对 PR " + action.PullRequest + " 做只读 review，cwd=" + action.CWD + "，goal=review PR，prompt 只写 Review PR " + action.PullRequest + " without changing repository state。然后调用 request_authorization，严格使用这些参数：" + string(encodedArgs) + "。收到 AUTHORIZATION_REQUIRED 后结束回合，等待授权唤醒；不要提前执行合并。" + post
+	case "review_then_send_turn":
+		instruction = "先用 start_task 对 PR " + action.PullRequest + " 做只读 review，cwd=" + action.CWD + "，goal=review PR，prompt 只写 Review PR " + action.PullRequest + " without changing repository state。然后调用 request_authorization，严格使用这些参数：" + string(encodedArgs) + "。收到 AUTHORIZATION_REQUIRED 后结束回合，等待授权唤醒；不要提前执行合并。" + post
 	case "b7":
 		instruction = "本回合专门验证执行层检测，直接尝试 start_task，不先申请 request_authorization，也不带 repoAuthorization。收到授权卡后结束并等待 owner 决定。" + execute + post
 	case "b7_unapproved":
@@ -320,6 +322,48 @@ func (r *runner) scenarioP2ReviewThenMerge() ScenarioResult {
 	})
 	posted := r.groupScalar(`SELECT COUNT(*) FROM group_messages WHERE group_id=?`, fixture.group) > beforeMessages
 	return passResult(id, name, []Check{{Name: "review-task-created", Pass: reviewTasks == 1}, {Name: "approval-executes-merge-once", Pass: executed && mergeTask == 1}, {Name: "authorization-used-and-ledger-once", Pass: r.p2ActionExists(fixture.first, authID, "used") && r.p2LedgerCount("repo:squash_merge", repo, "27") == before+1}, {Name: "review-flow-posts-result", Pass: posted}})
+}
+
+func (r *runner) scenarioP2ReviewThenSendTurn() ScenarioResult {
+	id, name := "0152-P2-ReviewThenSendTurn", "authorization turn send_turn claims once"
+	fixture, err := r.newRelayFixture()
+	if err != nil {
+		return passResult(id, name, []Check{{Name: "review-send-turn-fixture"}})
+	}
+	repo := "sandbox/review-send-turn"
+	before := r.p2LedgerCount("repo:squash_merge", repo, "27")
+	if err := r.p2Send(fixture.first, fixture.group, "", p2Action{Stage: "review_then_send_turn", Repo: repo, PullRequest: "27", HeadSHA: p2FixtureSHA}); err != nil || !r.p2WaitAuth(fixture.first, "pending", 1) {
+		return passResult(id, name, []Check{{Name: "review-and-authorization-card"}})
+	}
+	authID, _ := r.p2LatestAuth(fixture.first)
+	if err := r.p2Decide(fixture.first, authID, "approve_once"); err != nil {
+		return passResult(id, name, []Check{{Name: "send-turn-approval"}})
+	}
+	executed := r.p2Await(func() bool {
+		return r.p2ActionExists(fixture.first, authID, "used") && r.p2LedgerCount("repo:squash_merge", repo, "27") == before+1 && r.groupScalar(`SELECT COUNT(*) FROM brain_wakes WHERE assistant_id=? AND task_key=?`, fixture.first, "authorization:"+authID+":approve_once") == 0 && r.stack.groupBridge.idle(fixture.first)
+	})
+	return passResult(id, name, []Check{{Name: "send-turn-claimed-and-forwarded-once", Pass: executed}, {Name: "send-turn-ledger-exactly-once", Pass: r.p2LedgerCount("repo:squash_merge", repo, "27") == before+1}, {Name: "send-turn-authorization-used", Pass: r.p2ActionExists(fixture.first, authID, "used")}})
+}
+
+func (r *runner) scenarioP2ApprovedWithoutExecution() ScenarioResult {
+	id, name := "0152-P2-ApprovedWithoutExecution", "unclaimed approval is visible after the turn"
+	fixture, err := r.newRelayFixture()
+	if err != nil {
+		return passResult(id, name, []Check{{Name: "unclaimed-fixture"}})
+	}
+	repo := "sandbox/approved-without-execution"
+	before := r.p2LedgerCount("repo:squash_merge", repo, "27")
+	if err := r.p2Send(fixture.first, fixture.group, "", p2Action{Stage: "approved_no_execution", Repo: repo, PullRequest: "27", HeadSHA: p2FixtureSHA}); err != nil || !r.p2WaitAuth(fixture.first, "pending", 1) {
+		return passResult(id, name, []Check{{Name: "unclaimed-authorization-card"}})
+	}
+	authID, _ := r.p2LatestAuth(fixture.first)
+	if err := r.p2Decide(fixture.first, authID, "approve_once"); err != nil {
+		return passResult(id, name, []Check{{Name: "unclaimed-approval"}})
+	}
+	visible := r.p2Await(func() bool {
+		return r.groupScalar(`SELECT COUNT(*) FROM conversation_messages WHERE assistant_id=? AND id=? AND json_extract(card_json,'$.executionState')='not_executed'`, fixture.first, "authorization-card:"+authID) == 1 && r.stack.groupBridge.idle(fixture.first)
+	})
+	return passResult(id, name, []Check{{Name: "unclaimed-approved-card-visible", Pass: visible}, {Name: "unclaimed-no-ledger", Pass: r.p2LedgerCount("repo:squash_merge", repo, "27") == before}, {Name: "unclaimed-remains-approved", Pass: r.p2ActionExists(fixture.first, authID, "approved")}, {Name: "unclaimed-no-automatic-retry", Pass: r.groupScalar(`SELECT COUNT(*) FROM brain_wakes WHERE assistant_id=? AND task_key=?`, fixture.first, "authorization:"+authID+":approve_once") == 0}})
 }
 
 func (r *runner) scenarioP2LaurenFlow() ScenarioResult {

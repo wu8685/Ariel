@@ -553,6 +553,16 @@ describe("PuckWorkspace", () => {
 		expect(screen.queryByRole("button", { name: "仅这一次允许" })).toBeNull();
 	});
 
+	it("shows when an approved repository turn ended without execution", async () => {
+		const request = vi.fn(async (method: string) => {
+			if (method === "puck.list") return accepted({ assistants: [{ assistantId: "a-1", name: "小帕", brainDeviceId: "brain-a", status: "ready" }] });
+			if (method === "puck.history") return accepted({ messages: [{ id: "repo-unclaimed", role: "assistant", kind: "authorization", text: "已批准，未执行", cardJSON: JSON.stringify({ authorizationId: "repo-auth", actionType: "repo:squash_merge", repo: "owner/repo", cardState: "approved", decision: "approve_once", executionState: "not_executed" }) }] });
+			return accepted({});
+		});
+		render(<PuckWorkspace request={request} state="ready" devices={[]} />);
+		expect(await screen.findByText("已批准，未执行；未收到匹配的仓库调用")).toBeTruthy();
+	});
+
 	it("keeps the approved response state after deciding a repository card", async () => {
 		const request = vi.fn(async (method: string) => {
 			if (method === "puck.list") return accepted({ assistants: [{ assistantId: "a-1", name: "小帕", brainDeviceId: "brain-a", status: "ready" }] });

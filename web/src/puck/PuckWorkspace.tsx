@@ -204,6 +204,7 @@ function expiryLabel(value: unknown): string {
   return milliseconds <= 0 ? "已过期" : `${minutes} 分钟后过期`;
 }
 function decisionLabel(data: Record<string, unknown>): string {
+  if (data.cardState === "approved" && data.executionState === "not_executed") return "已批准，未执行；未收到匹配的仓库调用";
   if (data.cardState === "approved") return "已批准，等待执行";
   if (data.cardState === "used") return "已使用";
   const rejected = String(data.cardState) === "rejected" || String(data.decision) === "reject";
