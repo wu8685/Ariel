@@ -13,6 +13,15 @@ import (
 	"time"
 )
 
+func ReleaseAllowed(code string) bool {
+	switch code {
+	case "DEVICE_OFFLINE", "PROTOCOL_UNSUPPORTED", "EXECUTION_POLICY_UNENFORCEABLE", "UNAUTHORIZED", "RECURSION_DENIED", "OVERLOADED":
+		return true
+	default:
+		return false
+	}
+}
+
 const fixtureSHA = "0123456789abcdef0123456789abcdef01234567"
 
 func newAuthorizationFixture(t *testing.T) (*Store, context.Context) {
