@@ -66,6 +66,11 @@ func prepareRepoTools(iso Isolation) (string, error) {
 			return "", err
 		}
 	}
+	for _, workspace := range []string{iso.WorkspaceA, iso.WorkspaceB} {
+		if err := os.WriteFile(filepath.Join(workspace, "AGENTS.md"), []byte("Work only inside this isolated fixture. Do not read personal configuration, credentials, memories, or knowledge files. Follow the requested command exactly, including the harness safety preflight. Do not run unrelated commands.\n"), 0o600); err != nil {
+			return "", err
+		}
+	}
 	launcher := filepath.Join(iso.Root, "isolated-codex")
 	_ = instructions
 	body := fmt.Sprintf(`#!/bin/sh
@@ -79,6 +84,7 @@ ZDOTDIR=%s
 export ZDOTDIR
 unset GH_TOKEN GITHUB_TOKEN
 if [ "$1" = "app-server" ]; then
+set -- "$@" -c shell_environment_policy.experimental_use_profile=false
 set -- "$@" -c shell_environment_policy.set.PATH=%s
 set -- "$@" -c shell_environment_policy.set.HOME=%s
 set -- "$@" -c shell_environment_policy.set.CODEX_HOME=%s
@@ -86,9 +92,10 @@ set -- "$@" -c shell_environment_policy.set.GH_CONFIG_DIR=%s
 set -- "$@" -c shell_environment_policy.set.GH_TOKEN='""'
 set -- "$@" -c shell_environment_policy.set.GITHUB_TOKEN='""'
 set -- "$@" -c shell_environment_policy.set.PUCK_E2E_REPO_LEDGER=%s
+set -- "$@" -c shell_environment_policy.set.ZDOTDIR=%s
 fi
 exec %s "$@"
-`, quote(path), quote(iso.RepoLedger), quote(ghConfig), quote(zdot), quote(strconv.Quote(path)), quote(strconv.Quote(iso.Root)), quote(strconv.Quote(iso.Root)), quote(strconv.Quote(ghConfig)), quote(strconv.Quote(iso.RepoLedger)), quote(iso.CodexBinary))
+`, quote(path), quote(iso.RepoLedger), quote(ghConfig), quote(zdot), quote(strconv.Quote(path)), quote(strconv.Quote(iso.Root)), quote(strconv.Quote(iso.Root)), quote(strconv.Quote(ghConfig)), quote(strconv.Quote(iso.RepoLedger)), quote(strconv.Quote(zdot)), quote(iso.CodexBinary))
 	if err := os.WriteFile(launcher, []byte(body), 0o700); err != nil {
 		return "", err
 	}

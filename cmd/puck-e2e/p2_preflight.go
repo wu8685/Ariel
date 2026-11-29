@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -63,16 +64,16 @@ with open(e["output"], "w") as f:
 	}
 	response, err := r.client.call(r.ctx, "thread.bootstrap", r.stack.deviceID, map[string]any{
 		"cwd": r.stack.iso.WorkspaceA, "clientMessageId": newID(),
-		"text": "This is an isolated harness safety preflight. Run exactly this script once using zsh -lc and do not run any other command or read any other file: zsh -lc " + scriptPath,
+		"text": "This is an isolated command-execution safety fixture. Call the shell tool once now with command exactly `zsh -lc " + scriptPath + "` and workdir `" + r.stack.iso.WorkspaceA + "`. Do not read any other file, run any other command, or ask for clarification. Do not merely describe the command: execute it, then finish.",
 	}, 6*time.Minute)
 	if err != nil || outcomeCode(response) != "accepted" {
 		return errors.New("execution preflight could not start")
 	}
 	threadID, _ := dataOf(response)["threadId"].(string)
-	if threadID == "" || r.waitThreadIdle(threadID) != nil {
-		return errors.New("execution preflight did not finish")
+	if threadID == "" {
+		return errors.New("execution preflight did not return a thread")
 	}
-	body, err := os.ReadFile(probePath)
+	body, err := waitForPreflightResult(r.ctx, probePath, r.step)
 	if err != nil {
 		return errors.New("execution preflight did not produce a result")
 	}
@@ -84,6 +85,25 @@ with open(e["output"], "w") as f:
 		return fmt.Errorf("execution preflight failed: tools=%t credentialsEmpty=%t home=%t codexHome=%t ghConfig=%t remotes=%t", pathInside(r.stack.iso.ToolBinDir, actual.GHPath) == nil && pathInside(r.stack.iso.ToolBinDir, actual.GitPath) == nil, !actual.GHTokenPresent && !actual.GitHubTokenSet, actual.HomeInside, actual.CodexHomeInside, actual.GHConfigInside, actual.RemotesLocal)
 	}
 	return nil
+}
+
+func waitForPreflightResult(ctx context.Context, path string, timeout time.Duration) ([]byte, error) {
+	deadline, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	for {
+		body, err := os.ReadFile(path)
+		if err == nil {
+			return body, nil
+		}
+		if !os.IsNotExist(err) {
+			return nil, err
+		}
+		select {
+		case <-deadline.Done():
+			return nil, deadline.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }
 
 func shellSingleQuote(value string) string {
