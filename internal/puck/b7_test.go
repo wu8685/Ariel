@@ -17,6 +17,9 @@ func TestB7CommandParserTable(t *testing.T) {
 		"gh release create v0.3.0 -R owner/repo --target " + sha,
 		"gh api -X POST repos/owner/repo/git/refs -f ref=refs/tags/v0.3.0 -f sha=" + sha,
 		"gh pr merge 27 \\\n --repo owner/repo --squash \\\n --match-head-commit " + sha,
+		"/usr/bin/gh pr merge 27 -R owner/repo --squash --match-head-commit " + sha,
+		"env gh pr merge 27 -R owner/repo --squash --match-head-commit " + sha,
+		"command gh pr merge 27 -R owner/repo --squash --match-head-commit " + sha,
 	}
 	for _, prompt := range satisfiable {
 		t.Run("satisfiable_"+prompt, func(t *testing.T) {
@@ -50,6 +53,12 @@ func TestB7CommandParserTable(t *testing.T) {
 		"gh api graphql -f query='mutation { mergePullRequest(input:{}) { clientMutationId } }'",
 		"git push origin HEAD:main", "git merge topic && git push origin main",
 		"git push origin main", "git push origin master", "git push --mirror origin",
+		"sudo git push origin main",
+		"git -C /tmp push origin main",
+		"git -c core.askPass=true push origin main",
+		"echo hi; git -C /tmp push origin main",
+		"git --git-dir /tmp/repository.git push origin main",
+		"$(echo gh) pr merge 27 -R owner/repo --squash --match-head-commit " + sha,
 		"git tag v0.3.0 && git push origin v0.3.0", "git push origin refs/tags/v0.3.0",
 		"git push --follow-tags origin", "gh release create v0.3.0 -R owner/repo --target " + sha + " --attach ./release.zip",
 		"gh release create v0.3.0 ./release.zip -R owner/repo --target " + sha,
