@@ -41,3 +41,35 @@ func TestAppServerBootstrapCanonicalizesSymlinkedWorkspace(t *testing.T) {
 		t.Fatalf("thread/start cwd is not canonical: %v", got)
 	}
 }
+
+func TestAppServerBootstrapRetainsOriginalDirectoryWhenCanonicalizationFails(t *testing.T) {
+	for _, name := range []string{"missing", "broken-symlink"} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			cwd := filepath.Join(root, "missing")
+			if name == "broken-symlink" {
+				cwd = filepath.Join(root, "broken")
+				if err := os.Symlink(filepath.Join(root, "absent"), cwd); err != nil {
+					t.Fatal(err)
+				}
+			}
+			process := newRecordingExecutionProcess()
+			starts := 0
+			bootstrapper := AppServerBootstrapper{Binary: "/fixture/codex"}
+			bootstrapper.startInteractive = func(_ context.Context, _ string, actual string) (executionProcess, error) {
+				starts++
+				if actual != cwd {
+					t.Errorf("process cwd = %q, want original directory", actual)
+				}
+				return process, nil
+			}
+			_, err := bootstrapper.Bootstrap(context.Background(), cwd, "message-fixture", "fixture", nil)
+			if !errors.Is(err, appserver.ErrOutcomeUnknown) {
+				t.Fatalf("bootstrap error = %v", err)
+			}
+			if starts != 1 || process.calls["thread/start"]["cwd"] != cwd {
+				t.Fatalf("startup rejected before the app-server: starts=%d", starts)
+			}
+		})
+	}
+}
