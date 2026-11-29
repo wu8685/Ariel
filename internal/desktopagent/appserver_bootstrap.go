@@ -55,11 +55,10 @@ func (b AppServerBootstrapper) bootstrap(ctx context.Context, cwd, messageID, te
 	if b.Binary == "" {
 		return BootstrapResult{}, appserver.ErrMethodUnavailable
 	}
-	canonical, err := canonicalProjectDirectory(cwd)
-	if err != nil {
-		return BootstrapResult{}, err
+	canonical, canonicalErr := canonicalProjectDirectory(cwd)
+	if canonicalErr == nil {
+		cwd = canonical
 	}
-	cwd = canonical
 	start := b.startInteractive
 	if start == nil {
 		start = func(ctx context.Context, binary, cwd string) (executionProcess, error) {

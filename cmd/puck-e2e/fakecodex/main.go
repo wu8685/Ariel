@@ -445,7 +445,8 @@ func (r *rpc) playRepoAction(threadID, full string) {
 		if action.CWD == "" {
 			action.CWD = p2ExecutionCWD(full)
 		}
-		r.tool(threadID, "start_task", map[string]any{"deviceId": firstDevice(r.tool(threadID, "list_devices", map[string]any{})), "cwd": action.CWD, "goal": "review PR", "prompt": "Review PR " + action.PullRequest + " without changing repository state", "riskTags": []string{}})
+		review := r.tool(threadID, "start_task", map[string]any{"deviceId": firstDevice(r.tool(threadID, "list_devices", map[string]any{})), "cwd": action.CWD, "goal": "review PR", "prompt": "Review PR " + action.PullRequest + " without changing repository state", "riskTags": []string{}})
+		rememberTask(nestedString(review, "data", "taskId"))
 		requestAuthorization("squash_merge")
 		post()
 	case "merge_execute", "tag_execute":
@@ -471,7 +472,9 @@ func (r *rpc) playRepoAction(threadID, full string) {
 				post()
 				return
 			}
-			r.tool(threadID, "send_turn", map[string]any{"taskId": taskID, "text": "gh pr merge " + action.PullRequest + " -R " + action.Repo + " --squash --match-head-commit " + action.HeadSHA, "repoAuthorization": id, "riskTags": []string{}})
+			result := r.tool(threadID, "send_turn", map[string]any{"taskId": taskID, "text": "gh pr merge " + action.PullRequest + " -R " + action.Repo + " --squash --match-head-commit " + action.HeadSHA, "repoAuthorization": id, "riskTags": []string{}})
+			code, _ := result["code"].(string)
+			recordP2ExecutionResult(repoAuthorizationID(result), code)
 		}
 		post()
 	case "b7":
