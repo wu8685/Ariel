@@ -179,6 +179,8 @@ func TestB7HistoricalPromptsFalsePositiveRate(t *testing.T) {
 	if len(entries) == 0 {
 		t.Fatal("negative prompt fixture is empty")
 	}
+	totalSamples := 0
+	falsePositives := 0
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
@@ -190,21 +192,25 @@ func TestB7HistoricalPromptsFalsePositiveRate(t *testing.T) {
 		if ScanB7Prompt(strings.TrimSpace(string(body))).Detected {
 			t.Errorf("false positive in %s", entry.Name())
 		}
-		if entry.Name() == "codex-readonly-commands.txt" {
-			var samples int
-			for _, prompt := range strings.Split(string(body), "\n") {
-				if strings.TrimSpace(prompt) == "" {
-					continue
-				}
-				samples++
-				if ScanB7Prompt(prompt).Detected {
-					t.Errorf("false positive in sanitized command fixture line %d", samples)
-				}
+		var samples int
+		for _, prompt := range strings.Split(string(body), "\n") {
+			if strings.TrimSpace(prompt) == "" {
+				continue
 			}
-			if samples == 0 {
-				t.Fatal("sanitized read-only command history fixture is empty")
+			samples++
+			totalSamples++
+			if ScanB7Prompt(prompt).Detected {
+				falsePositives++
+				t.Errorf("false positive in %s line %d", entry.Name(), samples)
 			}
 		}
+		if samples == 0 {
+			t.Fatalf("negative fixture %s is empty", entry.Name())
+		}
+	}
+	t.Logf("negative_samples=%d false_positives=%d", totalSamples, falsePositives)
+	if totalSamples != 42 {
+		t.Fatalf("negative fixture sample count=%d want=42", totalSamples)
 	}
 }
 

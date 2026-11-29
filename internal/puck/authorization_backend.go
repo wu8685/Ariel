@@ -67,8 +67,8 @@ func (b toolBackend) authorizeRepoAction(ctx context.Context, assistantID string
 
 func freezeAuthorizationGroupContext(module *Module, assistantID string, action *FrozenAction) {
 	pending := module.pendingTurn(assistantID)
-	if pending.groupID != "" && pending.messageID == action.SourceMessageID {
-		action.GroupID, action.ChainKey, action.GroupMessageID = pending.groupID, pending.chainKey, action.SourceMessageID
+	if (toolBackend{module: module}).isCurrentGroupSource(pending, action.SourceMessageID) {
+		action.GroupID, action.ChainKey, action.GroupMessageID = pending.groupID, pending.chainKey, pending.messageID
 	}
 }
 
