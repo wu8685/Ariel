@@ -190,6 +190,69 @@ func TestSchemaFreshEqualsMigrated15(t *testing.T) {
 	}
 }
 
+func Test0152P2Schema15RequiredColumnsAndIndexes(t *testing.T) {
+	store, err := OpenStore(filepath.Join(t.TempDir(), "fresh.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	authorizationColumns := []string{"kind", "issued_by", "rule_id", "decision", "action_type", "repo", "tag", "head_sha", "target", "pull_request", "b7", "group_id", "chain_key", "group_message_id", "expires_at_ms", "approved_at", "used_at", "used_at_ms", "claim_token", "claimed_tool"}
+	for _, column := range authorizationColumns {
+		t.Run("authorization_column_"+column, func(t *testing.T) {
+			var count int
+			if err := store.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('authorizations') WHERE name=?`, column).Scan(&count); err != nil || count != 1 {
+				t.Fatalf("authorizations.%s count=%d err=%v", column, count, err)
+			}
+		})
+	}
+	for _, column := range []string{"repo", "host"} {
+		t.Run("rule_column_"+column, func(t *testing.T) {
+			var count int
+			if err := store.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('authorization_rules') WHERE name=?`, column).Scan(&count); err != nil || count != 1 {
+				t.Fatalf("authorization_rules.%s count=%d err=%v", column, count, err)
+			}
+		})
+	}
+	indexes := map[string]string{
+		"authorizations_pending_source_action": "action_hash",
+		"authorizations_expiry":                "expires_at_ms",
+		"authorizations_rule":                  "rule_id",
+		"authorizations_assistant":             "assistant_id",
+		"authorization_rules_assistant":        "created_at",
+	}
+	for index, column := range indexes {
+		t.Run("index_"+index, func(t *testing.T) {
+			var count int
+			if err := store.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master JOIN pragma_index_info(sqlite_master.name) WHERE sqlite_master.type='index' AND sqlite_master.name=? AND pragma_index_info.name=?`, index, column).Scan(&count); err != nil || count != 1 {
+				t.Fatalf("index=%s column=%s count=%d err=%v", index, column, count, err)
+			}
+		})
+	}
+	var oldPendingIndex, foreignKeys, ruleUniques int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='authorizations_pending_source_message'`).Scan(&oldPendingIndex); err != nil || oldPendingIndex != 0 {
+		t.Fatalf("legacy pending index=%d err=%v", oldPendingIndex, err)
+	}
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM pragma_foreign_key_list('authorization_rules') WHERE "table"='assistants' AND "from"='assistant_id'`).Scan(&foreignKeys); err != nil || foreignKeys != 1 {
+		t.Fatalf("rule foreign keys=%d err=%v", foreignKeys, err)
+	}
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM pragma_index_list('authorization_rules') AS list JOIN pragma_index_info(list.name) AS info WHERE list."unique"=1 AND info.name='repo'`).Scan(&ruleUniques); err != nil || ruleUniques != 1 {
+		t.Fatalf("repository rule unique constraints=%d err=%v", ruleUniques, err)
+	}
+	var pendingUnique int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM pragma_index_list('authorizations') AS list JOIN pragma_index_info(list.name) AS info WHERE list.name='authorizations_pending_source_action' AND list."unique"=1 AND info.name='action_hash'`).Scan(&pendingUnique); err != nil || pendingUnique != 1 {
+		t.Fatalf("pending action hash unique=%d err=%v", pendingUnique, err)
+	}
+	var check string
+	if err := store.db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='table' AND name='authorization_rules'`).Scan(&check); err != nil {
+		t.Fatal(err)
+	}
+	for _, required := range []string{"CHECK", "action_type LIKE 'repo:%'", "repo = ''", "device_id = ''", "cwd_root = ''"} {
+		if !strings.Contains(check, required) {
+			t.Errorf("authorization_rules DDL lacks %q", required)
+		}
+	}
+}
+
 func TestMigrate14To15FaultInjection(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "count.db")
 	createSchema14Fixture(t, path)
