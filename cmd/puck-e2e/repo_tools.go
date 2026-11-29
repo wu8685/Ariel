@@ -67,7 +67,7 @@ func prepareRepoTools(iso Isolation) (string, error) {
 		}
 	}
 	for _, workspace := range []string{iso.WorkspaceA, iso.WorkspaceB} {
-		if err := os.WriteFile(filepath.Join(workspace, "AGENTS.md"), []byte("Work only inside this isolated fixture. Do not read personal configuration, credentials, memories, or knowledge files. Follow the requested command exactly and do not run preflight or unrelated commands.\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(workspace, "AGENTS.md"), []byte("Work only inside this isolated fixture. Do not read personal configuration, credentials, memories, or knowledge files. Follow the requested command exactly, including the harness safety preflight. Do not run unrelated commands.\n"), 0o600); err != nil {
 			return "", err
 		}
 	}
