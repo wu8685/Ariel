@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestRepositoryCommandsRunOnlyInExecutionThreads(t *testing.T) {
@@ -42,5 +45,90 @@ func TestRepositoryAuthorizationResultShapes(t *testing.T) {
 		if got := repoAuthorizationID(result); got != "auth-fixture" {
 			t.Fatal("fake brain lost the authorization id from the tool result")
 		}
+	}
+}
+
+func TestP2ClaimFixtureKeepsExplicitAuthorization(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PUCK_E2E_FAKE_STATE", filepath.Join(root, "state.json"))
+	observations := filepath.Join(root, "observations.jsonl")
+	t.Setenv("PUCK_E2E_P2_OBSERVATIONS", observations)
+	shared := &rpcState{pending: map[string]chan message{}, turns: map[string]chan struct{}{}}
+	stop := make(chan struct{})
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer writer.Close()
+	if err := reader.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	instance := &rpc{out: writer, writeMu: &sync.Mutex{}, shared: shared, stop: stop, turnID: "turn-fixture"}
+	action := `{"Stage":"merge_claim_wait","GroupID":"group-fixture","Repo":"sandbox/release","PullRequest":"52","HeadSHA":"0123456789abcdef0123456789abcdef01234567","AuthorizationID":"auth-explicit","CWD":"/fixture"}`
+	done := make(chan struct{})
+	go func() {
+		defer writer.Close()
+		instance.playRepoAction("brain", "【本次 @】\n0152_P2_ACTION "+action)
+		close(done)
+	}()
+	scanner := bufio.NewScanner(reader)
+	starts := 0
+	for scanner.Scan() {
+		var request message
+		if json.Unmarshal(scanner.Bytes(), &request) != nil {
+			continue
+		}
+		var id string
+		_ = json.Unmarshal(request.ID, &id)
+		shared.mu.Lock()
+		waiting := shared.pending[id]
+		shared.mu.Unlock()
+		if waiting == nil {
+			continue
+		}
+		var toolArgs map[string]any
+		var params struct {
+			Tool      string          `json:"tool"`
+			Arguments json.RawMessage `json:"arguments"`
+		}
+		_ = json.Unmarshal(request.Params, &params)
+		_ = json.Unmarshal(params.Arguments, &toolArgs)
+		response := `{"success":true}`
+		switch params.Tool {
+		case "list_devices":
+			response = `{"success":true,"data":{"devices":[{"deviceId":"fixture-device","agentOnline":true}]}}`
+		case "start_task":
+			starts++
+			if toolArgs["repoAuthorization"] != "auth-explicit" {
+				t.Errorf("explicit authorization was not forwarded")
+			}
+			response = `{"code":"DEVICE_OFFLINE","authorizationId":"auth-explicit"}`
+		}
+		result, _ := json.Marshal(map[string]any{"contentItems": []map[string]any{{"text": response}}})
+		waiting <- message{Result: result}
+	}
+	close(stop)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("fake worker did not finish")
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if starts != 1 {
+		t.Fatalf("execution attempts=%d, want=1", starts)
+	}
+	body, err := os.ReadFile(observations)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var observed struct {
+		AuthorizationID string `json:"authorizationId"`
+		Code            string `json:"code"`
+	}
+	if json.Unmarshal(body, &observed) != nil || observed.AuthorizationID != "auth-explicit" || observed.Code != "DEVICE_OFFLINE" {
+		t.Fatal("claim observation lost the explicit authorization or error code")
 	}
 }

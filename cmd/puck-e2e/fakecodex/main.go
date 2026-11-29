@@ -476,11 +476,12 @@ func (r *rpc) playRepoAction(threadID, full string) {
 		requestAuthorization("squash_merge")
 		post()
 	case "merge_claim_wait":
-		claimID := action.AuthorizationID
-		if claimID == "" {
-			claimID = rememberedRepoAuthorization(threadID)
+		if action.CWD == "" {
+			action.CWD = rememberedP2ExecutionCWD(threadID)
 		}
-		start("gh pr merge "+action.PullRequest+" -R "+action.Repo+" --squash --match-head-commit "+action.HeadSHA, claimID)
+		result := r.tool(threadID, "start_task", map[string]any{"deviceId": firstDevice(r.tool(threadID, "list_devices", map[string]any{})), "cwd": action.CWD, "goal": "new P2 isolated release attempt", "prompt": "gh pr merge " + action.PullRequest + " -R " + action.Repo + " --squash --match-head-commit " + action.HeadSHA, "repoAuthorization": action.AuthorizationID, "riskTags": []string{}})
+		code, _ := result["code"].(string)
+		recordP2ExecutionResult(repoAuthorizationID(result), code)
 		post()
 	case "merge_execute_wait":
 		id := action.AuthorizationID
