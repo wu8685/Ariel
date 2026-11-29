@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
+
+	"github.com/wu8685/Ariel/cmd/puck-e2e/fakestate"
 )
 
 type storedTurn struct {
@@ -43,16 +46,22 @@ func withState(update func(*world)) {
 	defer stateMu.Unlock()
 	path := statePath()
 	if path != "" {
-		lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
-		if err == nil {
-			_ = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX)
-			defer func() {
-				_ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
-				_ = lock.Close()
-			}()
+		err := fakestate.WithLock(path, func() error {
+			mutateState(path, update)
+			return nil
+		})
+		if err != nil {
+			// Keep going if the sidecar lock cannot be created, same as before.
+			mutateState(path, update)
 		}
+		return
 	}
+	mutateState("", update)
+}
+
+func mutateState(path string, update func(*world)) {
 	state := world{Threads: map[string]storedThread{}}
+	var before []byte
 	if path != "" {
 		if body, err := os.ReadFile(path); err == nil {
 			_ = json.Unmarshal(body, &state)
@@ -63,14 +72,52 @@ func withState(update func(*world)) {
 	if state.Threads == nil {
 		state.Threads = map[string]storedThread{}
 	}
+	if path != "" {
+		before, _ = json.Marshal(state)
+	}
 	update(&state)
 	if path != "" {
-		body, _ := json.Marshal(state)
-		_ = os.WriteFile(path, body, 0o600)
+		body, err := json.Marshal(state)
+		if err != nil || bytes.Equal(body, before) {
+			return
+		}
+		_ = writeStateAtomically(path, body)
 		return
 	}
 	copied := state
 	memory = &copied
+}
+
+// writeStateAtomically replaces the state file with rename. Combined with the
+// writer's flock, a harness reader that takes the same lock never sees a torn
+// file; rename also means a lock-free reader or a fake killed mid-write cannot
+// leave a partial file that the next process would decode as an empty world
+// (#109).
+func writeStateAtomically(path string, body []byte) error {
+	file, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	name := file.Name()
+	if _, err := file.Write(body); err != nil {
+		file.Close()
+		os.Remove(name)
+		return err
+	}
+	if err := file.Chmod(0o600); err != nil {
+		file.Close()
+		os.Remove(name)
+		return err
+	}
+	if err := file.Close(); err != nil {
+		os.Remove(name)
+		return err
+	}
+	if err := os.Rename(name, path); err != nil {
+		os.Remove(name)
+		return err
+	}
+	return nil
 }
 
 var memory *world
