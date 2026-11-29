@@ -49,6 +49,95 @@ func TestRepositoryAuthorizationResultShapes(t *testing.T) {
 	}
 }
 
+func TestP2RepositoryFixtureExecutesOnlyApprovedToolResults(t *testing.T) {
+	for _, stage := range []string{"merge_card", "tag_card", "merge_rule", "tag_rule"} {
+		for _, approved := range []bool{false, true} {
+			name := stage + "_pending"
+			if approved {
+				name = stage + "_approved"
+			}
+			t.Run(name, func(t *testing.T) {
+				root := t.TempDir()
+				t.Setenv("PUCK_E2E_FAKE_STATE", filepath.Join(root, "state.json"))
+				shared := &rpcState{pending: map[string]chan message{}, turns: map[string]chan struct{}{}}
+				stop := make(chan struct{})
+				reader, writer, err := os.Pipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer reader.Close()
+				if err := reader.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				instance := &rpc{out: writer, writeMu: &sync.Mutex{}, shared: shared, stop: stop, turnID: "turn-fixture"}
+				action, _ := json.Marshal(map[string]any{"Stage": stage, "GroupID": "group-fixture", "Repo": "owner/repo", "PullRequest": "27", "HeadSHA": strings.Repeat("a", 40), "Tag": "v1", "Target": strings.Repeat("a", 40), "CWD": "/fixture"})
+				done := make(chan struct{})
+				go func() {
+					defer writer.Close()
+					defer close(done)
+					instance.playRepoAction("brain", "【本次 @】\n0152_P2_ACTION "+string(action))
+				}()
+				starts := 0
+				scanner := bufio.NewScanner(reader)
+				for scanner.Scan() {
+					var request message
+					if json.Unmarshal(scanner.Bytes(), &request) != nil {
+						continue
+					}
+					var id string
+					_ = json.Unmarshal(request.ID, &id)
+					shared.mu.Lock()
+					waiting := shared.pending[id]
+					shared.mu.Unlock()
+					if waiting == nil {
+						continue
+					}
+					var params struct {
+						Tool      string          `json:"tool"`
+						Arguments json.RawMessage `json:"arguments"`
+					}
+					_ = json.Unmarshal(request.Params, &params)
+					response := `{"success":true}`
+					switch params.Tool {
+					case "request_authorization":
+						response = `{"code":"AUTHORIZATION_REQUIRED","authorizationId":"auth-fixture"}`
+						if approved {
+							response = `{"success":true,"data":{"approved":true,"decision":"rule","authorizationId":"auth-fixture"}}`
+						}
+					case "list_devices":
+						response = `{"success":true,"data":{"devices":[{"deviceId":"fixture-device","agentOnline":true}]}}`
+					case "start_task":
+						starts++
+						var arguments struct{ RepoAuthorization string }
+						_ = json.Unmarshal(params.Arguments, &arguments)
+						if arguments.RepoAuthorization != "auth-fixture" {
+							t.Error("execution did not carry the returned authorization")
+						}
+					}
+					result, _ := json.Marshal(map[string]any{"contentItems": []map[string]any{{"text": response}}})
+					waiting <- message{Result: result}
+				}
+				close(stop)
+				select {
+				case <-done:
+				case <-time.After(time.Second):
+					t.Fatal("fixture worker did not finish")
+				}
+				if err := scanner.Err(); err != nil {
+					t.Fatal(err)
+				}
+				want := 0
+				if approved {
+					want = 1
+				}
+				if starts != want {
+					t.Fatalf("execution attempts=%d want=%d", starts, want)
+				}
+			})
+		}
+	}
+}
+
 func TestP2ClaimFixtureKeepsExplicitAuthorization(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("PUCK_E2E_FAKE_STATE", filepath.Join(root, "state.json"))

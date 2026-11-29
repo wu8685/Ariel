@@ -51,6 +51,12 @@ func prepareRepoTools(iso Isolation) (string, error) {
 			return "", err
 		}
 	}
+	for _, name := range []string{".bash_profile", ".bashrc", ".profile"} {
+		body := "PATH=" + quote(path) + "\nexport PATH\n"
+		if err := os.WriteFile(filepath.Join(iso.Root, name), []byte(body), 0o600); err != nil {
+			return "", err
+		}
+	}
 	instructions := filepath.Join(iso.Root, "AGENTS.md")
 	if err := os.WriteFile(instructions, []byte("Work only inside the isolated fixture. Do not read personal configuration, credentials, memories, or knowledge files.\n"), 0o600); err != nil {
 		return "", err

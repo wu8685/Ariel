@@ -172,3 +172,37 @@ func TestHarnessGitCommandsIsolateCredentialEnvironment(t *testing.T) {
 		t.Fatal("command isolation changed the parent model environment")
 	}
 }
+
+func TestHarnessLoginShellsKeepFakeRepositoryTools(t *testing.T) {
+	iso := layout(t.TempDir(), "/bin/true", "not-used")
+	if err := prepareTree(iso); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prepareRepoTools(iso); err != nil {
+		t.Fatal(err)
+	}
+	for _, shell := range []string{"/bin/sh", "/bin/bash", "/bin/zsh"} {
+		t.Run(filepath.Base(shell), func(t *testing.T) {
+			if _, err := os.Stat(shell); os.IsNotExist(err) {
+				t.Skip("shell unavailable")
+			}
+			for _, script := range []string{"command -v gh; command -v git", "/bin/bash -lc 'command -v gh; command -v git'"} {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				command := exec.CommandContext(ctx, shell, "-lc", script)
+				if err := isolateRepositoryCommand(command, iso.Root, iso.ToolBinDir+":/usr/bin:/bin:/usr/sbin:/sbin", iso.RepoLedger); err != nil {
+					t.Fatal(err)
+				}
+				command.Env = append(command.Env, "ZDOTDIR="+filepath.Join(iso.Root, "zdot"))
+				output, err := command.Output()
+				if err != nil {
+					t.Fatalf("login shell resolution failed: %v", err)
+				}
+				got := strings.Fields(string(output))
+				if len(got) != 2 || got[0] != filepath.Join(iso.ToolBinDir, "gh") || got[1] != filepath.Join(iso.ToolBinDir, "git") {
+					t.Fatal("login shell escaped the isolated repository tools")
+				}
+			}
+		})
+	}
+}
