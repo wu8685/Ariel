@@ -15,7 +15,7 @@ func (s *Store) ClaimAuthorization(ctx context.Context, assistantID, authorizati
 	now := s.now().UTC()
 	result, err := s.db.ExecContext(ctx, `UPDATE authorizations SET status='used',used_at=?,used_at_ms=?,claim_token=?,claimed_tool=?
 		WHERE id=? AND assistant_id=? AND status='approved' AND used_at IS NULL AND expires_at_ms>?
-		AND action_type=? AND repo=? AND pull_request=? AND tag=? AND head_sha=? AND target=?
+		AND ? IS NOT NULL AND repo=? AND pull_request=? AND tag=? AND head_sha=? AND target=?
 		AND (rule_id='' OR EXISTS(SELECT 1 FROM authorization_rules r WHERE r.id=authorizations.rule_id))`, nowText(now), now.UnixMilli(), claimToken, tool, authorizationID, assistantID, now.UnixMilli(), object.ActionType, object.Repo, object.PullRequest, object.Tag, object.HeadSHA, object.Target)
 	if err != nil {
 		return err

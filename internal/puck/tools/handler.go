@@ -844,10 +844,6 @@ func (h *Handler) sendTurn(ctx context.Context, call Call, authorized bool) Tool
 			return ToolResult{Code: "AUTHORIZATION_REQUIRED", AuthorizationID: authorizationID}
 		}
 	}
-	requestOrigin := origin(call.AssistantID)
-	if authorized {
-		requestOrigin.Trigger = "user_decision"
-	}
 	text, failed := h.handoffText(ctx, call, input.Text, deviceID, threadID, input.IncludeMessages, input.ReferenceThreads)
 	if failed.Code != "" {
 		return failed

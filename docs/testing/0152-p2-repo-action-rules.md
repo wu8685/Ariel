@@ -107,6 +107,8 @@
 
 ## 工具契约与 Web
 
+QA 阶段 6 的群聊兜底由 `Test0152P2AuthorizationTurnGroupNoticeSurvivesBrainReply` 覆盖空正文、占位正文、普通正文和 `PUCK_SILENT`。提示使用 `authorization-notice:<id>` 独立消息，重复处理仍只有一条；`Test0152P2AuthorizationTurnGroupNoticeUsesFrozenOrigin` 验证只投到授权行冻结的群，不新开链、不产生唤醒。fake 场景 `0152-P2-ApprovedWithoutExecution` 的 `unclaimed-group-notice-visible-once` 检查回合结束后这条提示仍在群内。
+
 - `Test0152P2ToolsetDefinitionSnapshots` 固定每个版本完整动态工具定义的 SHA-256，包含描述与 schema。1–14 的值直接来自本地 Git 对象 `e1c4ad3` 的独立源码构建；15 为本实现的新快照。不是用 15 的定义覆盖旧版本。
 - `TestDecodeAuthorizationByToolsetVersion` 验证新字段与正式 repoAuthorization；14 的未知字段仍被严格拒绝。`Test0152P2Toolset14EnvelopeOmitsRepoAuthorization` 验证旧系统上下文与授权信封。
 - `web/src/puck/PuckWorkspace.test.tsx` 验证仓库与 B7 字段、固定说明、批准等待执行、附件按钮、规则主机／创建时间／旧规则标记。
