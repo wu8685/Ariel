@@ -559,6 +559,51 @@ func (r *runner) scenarioP2ExpiryWake() ScenarioResult {
 	return passResult("0152-P2-ExpiryWake", "authorization expires before execution", r.p2ExpiryAfterApprovalChecks())
 }
 
+func (r *runner) scenarioP2ExpiryTimer() ScenarioResult {
+	id, name := "0152-P2-ExpiryTimer", "in-process expiry blocks repository execution"
+	bot, err := r.newNamedP2Bot("QA-P2-Timer")
+	if err != nil {
+		return passResult(id, name, []Check{{Name: "timer-bot"}})
+	}
+	response, err := r.client.call(r.ctx, "puck.group.create", "relay", map[string]any{"name": "P2 isolated timer", "memberIds": []string{bot, r.assistantID}}, r.step)
+	group, _ := dataOf(response)["group"].(map[string]any)
+	groupID, _ := group["groupId"].(string)
+	if err != nil || groupID == "" {
+		return passResult(id, name, []Check{{Name: "timer-group"}})
+	}
+	action := p2Action{Stage: "merge_card_wait", Repo: "sandbox/timer", PullRequest: "49", HeadSHA: p2FixtureSHA}
+	if err := r.p2Send(bot, groupID, "", action); err != nil || !r.p2WaitAuth(bot, "pending", 1) || !r.p2Await(func() bool { return r.stack.groupBridge.idle(bot) }) {
+		return passResult(id, name, []Check{{Name: "timer-card"}})
+	}
+	authorizationID, _ := r.p2LatestAuth(bot)
+	db, err := openStateDB(r.stack.iso.DBPath)
+	if err != nil {
+		return passResult(id, name, []Check{{Name: "timer-db"}})
+	}
+	var expiresAtMS int64
+	err = db.QueryRow(`SELECT expires_at_ms FROM authorizations WHERE id=? AND assistant_id=? AND status='pending'`, authorizationID, bot).Scan(&expiresAtMS)
+	db.Close()
+	if err != nil {
+		return passResult(id, name, []Check{{Name: "timer-read-deadline"}})
+	}
+	advance := time.Until(time.UnixMilli(expiresAtMS)) + time.Millisecond
+	if advance <= 0 {
+		return passResult(id, name, []Check{{Name: "timer-fixture-deadline"}})
+	}
+	r.stack.clock.advance(advance)
+	if !r.p2Await(func() bool { return r.p2ActionExists(bot, authorizationID, "expired") }) || !r.p2WaitAuthorizationTurn(bot, authorizationID, "expired") {
+		return passResult(id, name, []Check{{Name: "timer-expired-wake"}})
+	}
+	if err := r.p2Send(bot, groupID, "", p2Action{Stage: "merge_execute_wait", Repo: "sandbox/timer", PullRequest: "49", HeadSHA: p2FixtureSHA, AuthorizationID: authorizationID}); err != nil || !r.p2Await(func() bool {
+		observations, readErr := readP2ExecutionObservations(filepath.Join(r.stack.iso.Root, "p2-observations.jsonl"))
+		return readErr == nil && p2ObservedRejection(observations, authorizationID, "AUTHORIZATION_EXPIRED")
+	}) {
+		return passResult(id, name, []Check{{Name: "timer-rejected-without-ledger"}})
+	}
+	entries, ledgerErr := readRepoLedger(r.stack.iso.RepoLedger)
+	return passResult(id, name, []Check{{Name: "timer-expired-wake", Pass: true}, {Name: "timer-rejected-without-ledger", Pass: ledgerErr == nil && r.p2LedgerCount("repo:squash_merge", "sandbox/timer", "49") == 0 && len(repoActionLedger(entries)) == 0}})
+}
+
 func rowsForP2Restart(path string) string {
 	db, err := openStateDB(path)
 	if err != nil {
@@ -633,17 +678,6 @@ func (r *runner) p2ExpiryAfterApprovalChecks() []Check {
 	}
 	entries, ledgerErr := readRepoLedger(r.stack.iso.RepoLedger)
 	return []Check{{Name: "expiry-approved-wake", Pass: decisionCommitted && approvedWakeCount == 0}, {Name: "expiry-persisted", Pass: expiredWakeRetained && expiredTurn}, {Name: "expiry-rejected-without-ledger", Pass: ledgerErr == nil && r.p2LedgerCount("repo:squash_merge", "sandbox/expiry", "48") == 0 && len(repoActionLedger(entries)) == 0}}
-}
-
-func (r *runner) p2AuthorizationStatus(bot, id string) string {
-	db, err := openStateDB(r.stack.iso.DBPath)
-	if err != nil {
-		return "database-error"
-	}
-	defer db.Close()
-	var status string
-	_ = db.QueryRow(`SELECT status FROM authorizations WHERE id=? AND assistant_id=?`, id, bot).Scan(&status)
-	return status
 }
 
 func (r *runner) p2WaitAuthorizationTurn(bot, authorizationID, decision string) bool {

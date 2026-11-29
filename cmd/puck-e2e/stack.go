@@ -31,6 +31,7 @@ type stack struct {
 
 	module       *puck.Module
 	groupBridge  *groupBridge
+	clock        *p2HarnessClock
 	relay        *relay.Server
 	server       *http.Server
 	listener     net.Listener
@@ -82,7 +83,10 @@ func (s *stack) startRelay(ctx context.Context) error {
 		return err
 	}
 	observed := observeGroupBridge(ctx, r.PuckBridge())
-	module, err := puck.NewModule(s.iso.PuckDir, observed)
+	if s.clock == nil {
+		s.clock = newP2HarnessClock(time.Now())
+	}
+	module, err := puck.NewModuleWithClock(s.iso.PuckDir, observed, s.clock)
 	if err != nil {
 		listener.Close()
 		return err
