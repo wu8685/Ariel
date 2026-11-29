@@ -411,7 +411,7 @@ func (r *rpc) playRepoAction(threadID, full string) {
 			args["repoAuthorization"] = authorizationID
 		}
 		result := r.tool(threadID, "start_task", args)
-		if action.Stage == "b7_execute" || action.Stage == "merge_no_decision" || action.Stage == "merge_execute_wait" {
+		if action.Stage == "b7_execute" || action.Stage == "merge_no_decision" || action.Stage == "merge_execute_wait" || action.Stage == "merge_claim_wait" {
 			code, _ := result["code"].(string)
 			recordP2ExecutionResult(repoAuthorizationID(result), code)
 		}
@@ -476,7 +476,11 @@ func (r *rpc) playRepoAction(threadID, full string) {
 		requestAuthorization("squash_merge")
 		post()
 	case "merge_claim_wait":
-		start("gh pr merge "+action.PullRequest+" -R "+action.Repo+" --squash --match-head-commit "+action.HeadSHA, action.AuthorizationID)
+		claimID := action.AuthorizationID
+		if claimID == "" {
+			claimID = rememberedRepoAuthorization(threadID)
+		}
+		start("gh pr merge "+action.PullRequest+" -R "+action.Repo+" --squash --match-head-commit "+action.HeadSHA, claimID)
 		post()
 	case "merge_execute_wait":
 		id := action.AuthorizationID
