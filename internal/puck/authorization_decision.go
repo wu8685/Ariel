@@ -83,11 +83,7 @@ func (m *Module) decideStoredAuthorization(ctx context.Context, auth Authorizati
 		return err
 	}
 	if decision == "approve_always" {
-		deviceID, cwd := action.DeviceID, action.CWD
-		if strings.HasPrefix(action.ActionType, "repo:") {
-			deviceID, cwd = "", ""
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO authorization_rules(id,assistant_id,action_type,device_id,cwd_root,repo,host,created_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(assistant_id,action_type,device_id,cwd_root,repo) DO NOTHING`, randomID("rule"), auth.AssistantID, action.ActionType, deviceID, cwd, action.Repo, host, nowText(now)); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO authorization_rules(id,assistant_id,action_type,device_id,cwd_root,repo,host,created_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(assistant_id,action_type,device_id,cwd_root,repo) DO NOTHING`, randomID("rule"), auth.AssistantID, action.ActionType, action.DeviceID, action.CWD, action.Repo, host, nowText(now)); err != nil {
 			return err
 		}
 	}
