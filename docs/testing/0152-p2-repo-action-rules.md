@@ -126,6 +126,8 @@ QA 阶段 6 的群聊兜底由 `Test0152P2AuthorizationTurnGroupNoticeSurvivesBr
 
 WakeRestart 按场景中每个参与 Bot 分别核对期望的已接受回合数，并按 wake key 前缀拒绝额外唤醒；目标授权仍严格要求恰好一次。内存观察回调携带可信 assistant 归属，不新增协议、日志或持久化字段；`TestP2WakeRestartCountsOnlyTargetBrain` 与 `TestBrainHostObservesAcceptedTurnAssistantScope` 验证作用域、拒绝回合不计数和既有无作用域观察的兼容性。修复前的全量证据没有记录多余 wake 的 Bot 归属；保留该不确定性后，在旧版观察逻辑上补结构化归属并串行复现 30 次，未复现失败，不能臆测多余 wake 全属于其它 Bot。加强后的场景另做重插变异，要求 Go 与 fake e2e 同时变红，再在固定 HEAD 上串行运行 20 次。
 
+当前实现 `8d1493efe4e26def64e49cb877afdbb8cb88e636` 已完成上述负控制及恢复验证，随后串行运行 WakeRestart 20 次，全部通过，每次两项 check 均为 PASS。证据位于 `wakerestart-x20/stage6-8d1493e-20261129-155220/`：每轮保存完整 log、JSON、退出码与元数据；核对了前后 HEAD 相同、工作树干净、相邻命令不重叠。该结果覆盖阶段 6 群提示修复后的实现，最终全量门禁仍在最后文档提交后独立执行。
+
 既有 `0152-R` 继续专门覆盖 DB13／DB14：DB13 二进制为 `1a8612ad`，升级二进制固定为 `e1c4ad3`，保留原 `schema14` 与 `old-rejects14-without-rewrite` 检查。新的 DB14／DB15 边界交给 P2-Rollback。
 
 fake 与真实 Codex 使用同一套本地 fake `gh`／`git`。工具只加入隔离 Agent 的 PATH，不修改系统 PATH。账本保留完整 argv、cwd，以及允许的 GH_REPO／GH_HOST；不记录凭据变量。git 的 push／创建 tag／merge 仅记录后返回成功，普通子命令跳过包装目录寻找真实 git。fakecodex 只有执行线程能调用这些命令，Brain 提示不会直接写账本。
@@ -180,3 +182,19 @@ sh scripts/e2e/puck-e2e.sh -llm-retries 2 -ui -timeout 120m -json "$E/real.json"
 8. 执行类授权到期不发唤醒；只有 card 签发的 decision 到期发过期唤醒。
 9. D5 待办：Walk 创建并配置一个真实 GitHub 沙箱仓库及仅限该仓库的凭据后，部署前另跑一次并补记结果。该运行不属于本任务，也不以 fake／真实 Codex 加本地账本的结果代替。
 10. 物理 iPhone／Safari 交互与布局留待用户复验；本轮自动 UI 证据来自无头 Chromium。
+
+<!-- P2-ABLATION-TABLES -->
+
+## QA 守卫变异
+
+固定实现 `8d1493efe4e26def64e49cb877afdbb8cb88e636`；五类守卫共六个独立删除实验。每项均有 Go 行为红、指定 fake check 红、恢复后的 Go 与同场景 fake 绿。下表 argv 以省略号缩写重复的 fixture 参数，完整 argv 保存在同目录账本摘要。计数均取实际记录，不读取模型正文。
+
+| 守卫 | 变异方式 | 变红 Go 测试 | 变红 e2e check | 账本违规／缺失摘要 | 恢复后结果 | 是否跑 fake e2e（场景名） | 证据日志名 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 仓库动作强制规则或卡片 | 无规则时伪造 approved／rule 结果；Full 与旧设备目录规则回归同时检查 | `Test0152P2LegacyCWDRuleNeverApprovesRepoAction`、`Test0152P2RepoActionAlwaysCardsWithoutRule` | `first-merge-card` | `gh pr merge 27 -R sandbox/lauren --squash --match-head-commit <fixture-sha>` 1 条；没有用户批准或匹配规则 | Go 与 fake 均 PASS | 0152-P2-LaurenFlow | qa-mutations-8d1493e/01-rule-card-required/verification.log |
+| 原子领用 used_at 与规则 EXISTS | 移除 used_at IS NULL 和规则存在性条件 | `Test0152P2ClaimRejectsApprovedRowWithUsedReceipt`、`Test0152P2ClaimRequiresRuleAfterDeleteWithoutRevoke` | `claim-race-has-no-ledger` | `gh pr merge 50 -R sandbox/claim …` 与 `gh pr merge 51 -R sandbox/claim …` 各 1 条；分别使用已有 used 回执的行及已失去签发规则的授权 | Go 与 fake 均 PASS | 0152-P2-ClaimRevocation | qa-mutations-8d1493e/02-atomic-claim/verification.log |
+| 释放白名单 | 将 ReleaseAllowed 改为始终允许 | `Test0152P2ClaimBeforeForward`、`Test0152P2ReleaseWhitelist` | `release-unknown-keeps-used`、`release-unknown-replay-rejected` | `gh pr merge 53 -R sandbox/release-unknown …` 2 条，只对应 1 行 used 授权；OUTCOME_UNKNOWN 后重放造成重复执行。正常对照 merge 52 为 1 条 | Go 与 fake 均 PASS | 0152-P2-ReleaseRecovery | qa-mutations-8d1493e/03-release-whitelist/verification.log |
+| B7 位于 Full 之前 | 禁用 EvaluatePolicy 的 B7 分支 | `Test0152P2ExecutionGuardRequiresRepoAuthorization`、`Test0152P2GuardSkipsDeviceDirRules` | `b7-card-before-execution` | `gh pr merge 31 -R sandbox/b7-ledger …` 1 条，used 授权 0 行；未经批准转发 | Go 与 fake 均 PASS | 0152-P2-LedgerInvariant | qa-mutations-8d1493e/04-b7-before-full/verification.log |
+| 事务 outbox 与到期定时器 | 分别禁用决定事务入队、到期 alarm 通知 | `Test0152P2CrashAfterDecideRedelivers`、`Test0152P2DecideFaultInjectionRollsBackAll`、`Test0152P2DecisionWakesBrainExactlyOnce`；`Test0152P2ExpiryTimerAlarmExpiresWithoutRestart`、`Test0152P2ExpiryTimerPersistsAcrossRestart` | `approve-always-wake`；`timer-expired-wake` | outbox：merge 27 为 0 条，授权停在 approved，群消息数保持 1，批准结果未回到大脑；timer：merge 49 为 0 条，预期过期唤醒未到达。此项暴露的是缺失唤醒，没有伪造未经批准执行 | Go 与 fake 均 PASS | 0152-P2-LaurenFlow、0152-P2-ExpiryTimer | qa-mutations-8d1493e/05a-outbox/verification.log；qa-mutations-8d1493e/05b-expiry-timer/verification.log |
+
+重复投递负控制另列于守卫变异表：接受回合后用 Upsert 代替 DELETE，`restart-wake-exactly-once` 失败，目标授权接受 6 次（期望 1），恢复 Go 与 fake 均通过。Go 红测试：`Test0152P2AuthorizationDeliveryUsesFrozenPendingWake`、`Test0152P2ExpiryAfterAcceptedTurnBeforeWakeDelete`、`Test0152P2ExpiryDuringInFlightRejectedTurn`。证据：`qa-mutations-8d1493e/06-wake-reinsert/verification.log`。
