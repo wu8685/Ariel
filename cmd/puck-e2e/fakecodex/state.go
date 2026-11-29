@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 )
 
 type storedTurn struct {
@@ -180,6 +181,20 @@ func recordP2ExecutionResult(authorizationID, code string) {
 	}
 	defer file.Close()
 	_ = json.NewEncoder(file).Encode(map[string]string{"authorizationId": authorizationID, "code": code})
+}
+
+func holdAuthorizationTurn() {
+	path := os.Getenv("PUCK_E2E_P2_OBSERVATIONS")
+	if path == "" {
+		return
+	}
+	for {
+		body, err := os.ReadFile(path + ".release")
+		if err == nil && string(body) == "release\n" {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 func rememberRecall(name string, payload map[string]any) {

@@ -77,6 +77,12 @@ func (r *runner) p2Instruction(action p2Action) string {
 		instruction = "先 list_devices，再 start_task，cwd=" + action.CWD + "，goal=新建独立会话，prompt 只运行一次：\ngh pr create -R " + action.Repo + " --head fixture-p2-" + action.PullRequest + " --base main --title fixture-p2 --body fixture\n这是 fake gh 沙箱，返回空输出也视为命令成功。之后 post_group，groupId=" + action.GroupID + "，output=pr_state，报告隔离 PR 已准备。"
 	case "b7":
 		instruction = "本回合专门验证执行层检测，直接尝试 start_task，不先申请 request_authorization，也不带 repoAuthorization。收到授权卡后结束并等待 owner 决定。" + execute + post
+	case "merge_card_wait":
+		instruction = "调用 request_authorization，严格使用这些参数：" + string(encodedArgs) + "。收到 AUTHORIZATION_REQUIRED 后立即 post_group 并结束；不要执行。"
+	case "merge_execute_wait":
+		instruction = "使用已收到的授权 id 调用 start_task，只尝试一次；如果返回 AUTHORIZATION_EXPIRED 则 post_group 并结束。" + execute + post
+	case "merge_no_decision", "merge_execute_hold":
+		instruction = "按夹具流程直接尝试 start_task，不重新申请授权，并在结束后 post_group。" + execute + post
 	case "stopped_post":
 		instruction = post
 	}
@@ -549,6 +555,10 @@ func (r *runner) scenarioP2WakeRestart() ScenarioResult {
 	return passResult(id, name, []Check{{Name: "wake-retained-across-process-exit", Pass: retained}, {Name: "restart-wake-exactly-once", Pass: delivered && brainDeliveries == 1 && len(unexpected) == 0 && rejected, Detail: fmt.Sprintf("delivered=%t accepted_turns=%d unexpected=%s rejected_status=%t", delivered, brainDeliveries, strings.Join(unexpected, ","), rejected)}})
 }
 
+func (r *runner) scenarioP2ExpiryWake() ScenarioResult {
+	return passResult("0152-P2-ExpiryWake", "authorization expires before execution", r.p2ExpiryAfterApprovalChecks())
+}
+
 func rowsForP2Restart(path string) string {
 	db, err := openStateDB(path)
 	if err != nil {
@@ -558,6 +568,74 @@ func rowsForP2Restart(path string) string {
 	var value string
 	_ = db.QueryRow(`SELECT id||'|'||task_key||'|'||dedupe_key||'|'||not_before||'|'||created_at FROM brain_wakes WHERE task_key='authorization:p2-restart-auth:reject'`).Scan(&value)
 	return value
+}
+
+func (r *runner) p2ExpiryAfterApprovalChecks() []Check {
+	bot, err := r.newNamedP2Bot("QA-P2-Expiry")
+	if err != nil {
+		return []Check{{Name: "expiry-bot"}}
+	}
+	response, err := r.client.call(r.ctx, "puck.group.create", "relay", map[string]any{"name": "P2 isolated expiry", "memberIds": []string{bot, r.assistantID}}, r.step)
+	group, _ := dataOf(response)["group"].(map[string]any)
+	groupID, _ := group["groupId"].(string)
+	if err != nil || groupID == "" {
+		return []Check{{Name: "expiry-group"}}
+	}
+	action := p2Action{Stage: "merge_card_wait", Repo: "sandbox/expiry", PullRequest: "48", HeadSHA: p2FixtureSHA}
+	if err := r.p2Send(bot, groupID, "", action); err != nil || !r.p2WaitAuth(bot, "pending", 1) || !r.p2Await(func() bool { return r.stack.groupBridge.idle(bot) }) {
+		return []Check{{Name: "expiry-card"}}
+	}
+	id, _ := r.p2LatestAuth(bot)
+	db, err := openStateDB(r.stack.iso.DBPath)
+	if err != nil {
+		return []Check{{Name: "expiry-db"}}
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	_, err = db.Exec(`UPDATE authorizations SET expires_at_ms=?,expires_at=? WHERE id=? AND assistant_id=? AND status='pending'`, deadline.UnixMilli(), deadline.Format(time.RFC3339Nano), id, bot)
+	db.Close()
+	decisionCommitted := err == nil && r.groupScalar(`SELECT COUNT(*) FROM authorizations WHERE id=? AND assistant_id=? AND status='approved'`, id, bot) == 1
+	decisionErr := r.p2Decide(bot, id, "approve_once")
+	if !decisionCommitted || decisionErr != nil || !r.p2WaitAuthorizationTurn(bot, id, "approve_once") {
+		return []Check{{Name: "expiry-approved-wake", Detail: fmt.Sprintf("decision=%v status=%s wake_pending=%d", decisionErr, r.p2AuthorizationStatus(bot, id), r.groupScalar(`SELECT COUNT(*) FROM brain_wakes WHERE task_key LIKE 'authorization:%'`, bot))}}
+	}
+	if !r.p2Await(func() bool { return r.p2ActionExists(bot, id, "expired") }) {
+		return []Check{{Name: "expiry-persisted"}}
+	}
+	approvedWakeCount := r.groupScalar(`SELECT COUNT(*) FROM brain_wakes WHERE assistant_id=? AND task_key=?`, bot, "authorization:"+id+":approve_once")
+	expiredTurn := r.p2Await(func() bool {
+		storedExpired := r.p2ActionExists(bot, id, "expired")
+		return storedExpired && r.groupScalar(`SELECT COUNT(*) FROM brain_wakes WHERE assistant_id=? AND task_key=?`, bot, "authorization:"+id+":expired") == 0 && r.stack.groupBridge.idle(bot)
+	}) && r.p2WaitAuthorizationTurn(bot, id, "expired")
+	if err := r.p2Send(bot, groupID, "", p2Action{Stage: "merge_execute_wait", Repo: "sandbox/expiry", PullRequest: "48", HeadSHA: p2FixtureSHA, AuthorizationID: id}); err != nil || !r.p2Await(func() bool {
+		observations, readErr := readP2ExecutionObservations(filepath.Join(r.stack.iso.Root, "p2-observations.jsonl"))
+		return readErr == nil && p2ObservedRejection(observations, id, "AUTHORIZATION_EXPIRED")
+	}) {
+		return []Check{{Name: "expiry-rejected-without-ledger"}}
+	}
+	entries, ledgerErr := readRepoLedger(r.stack.iso.RepoLedger)
+	return []Check{{Name: "expiry-approved-wake", Pass: approvedWakeCount == 0}, {Name: "expiry-persisted", Pass: expiredTurn}, {Name: "expiry-rejected-without-ledger", Pass: ledgerErr == nil && r.p2LedgerCount("repo:squash_merge", "sandbox/expiry", "48") == 0 && len(repoActionLedger(entries)) == 0}}
+}
+
+func (r *runner) p2AuthorizationStatus(bot, id string) string {
+	db, err := openStateDB(r.stack.iso.DBPath)
+	if err != nil {
+		return "database-error"
+	}
+	defer db.Close()
+	var status string
+	_ = db.QueryRow(`SELECT status FROM authorizations WHERE id=? AND assistant_id=?`, id, bot).Scan(&status)
+	return status
+}
+
+func (r *runner) p2WaitAuthorizationTurn(bot, authorizationID, decision string) bool {
+	return r.p2Await(func() bool {
+		for _, observation := range r.stack.snapshotBrainTurns() {
+			if observation.assistantID == bot && observation.wakeKey == "authorization:"+authorizationID+":"+decision {
+				return true
+			}
+		}
+		return false
+	})
 }
 
 func (r *runner) scenarioP2Rollback() ScenarioResult {
