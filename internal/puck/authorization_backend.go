@@ -109,7 +109,7 @@ func (b toolBackend) AuthorizationResult(ctx context.Context, assistantID, autho
 	return repoAuthorizationToolResult(auth), nil
 }
 
-func (b toolBackend) ClaimExecutionAuthorization(ctx context.Context, assistantID, authorizationID, prompt string) (string, string, error) {
+func (b toolBackend) ClaimExecutionAuthorization(ctx context.Context, assistantID, authorizationID, prompt, tool string) (string, string, error) {
 	scan := ScanB7Prompt(prompt)
 	if !scan.Detected {
 		return "", "", nil
@@ -119,7 +119,7 @@ func (b toolBackend) ClaimExecutionAuthorization(ctx context.Context, assistantI
 	}
 	token := randomID("claim")
 	object := RepoObject{ActionType: "repo:" + scan.Family, Repo: scan.Repo, PullRequest: scan.PullRequest, Tag: scan.Tag, HeadSHA: scan.HeadSHA, Target: scan.Target}
-	if err := b.module.store.ClaimAuthorization(ctx, assistantID, authorizationID, object, token, "execution"); err != nil {
+	if err := b.module.store.ClaimAuthorization(ctx, assistantID, authorizationID, object, token, tool); err != nil {
 		err = b.ReclassifyAuthorizationError(ctx, assistantID, authorizationID, err)
 		return "", "", err
 	}
