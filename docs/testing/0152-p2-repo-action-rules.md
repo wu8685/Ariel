@@ -55,7 +55,7 @@
 | W3 | 拒绝只 UPDATE 原行，以 2、4、8、16、30 秒退避，接受后删除，无文本回退 | `Test0152P2BrainTurnRejectedKeepsWake` | — |
 | W4 | 离线保留，上线投递一次 | `Test0152P2WakeWhileBrainOffline` | `0152-P2-WakeRestart/wake-retained-across-process-exit` |
 | W5 | 专用 authorizationEnvelope，无 taskId，按工具集选择措辞 | `Test0152P2AuthorizationEnvelopeTemplate`、`Test0152P2Toolset14EnvelopeOmitsRepoAuthorization` | — |
-| W6 | pending／approved 的到期与重启补扫，更早的新行重新布防 | `Test0152P2ExpiryTimerPersistsAcrossRestart` | —；fake clock |
+| W6 | pending／approved 的到期与重启补扫，更早的新行重新布防，不重启时 alarm 队列就地过期 | `Test0152P2ExpiryTimerPersistsAcrossRestart`、`Test0152P2ExpiryTimerAlarmExpiresWithoutRestart` | `0152-P2-ExpiryTimer`；fake clock |
 | W7 | 批准与过期竞争只有一条有效结论唤醒 | `Test0152P2ApproveVsExpireRace` | —；fake clock＋`-race` |
 | W8 | 25 次授权唤醒旁路所有窗口，不写 wake_log | `Test0152P2AuthorizationWakeBypassesRateLimit` | — |
 | W9 | 状态后缀避免丢过期结论，删除未投递批准唤醒 | `Test0152P2WakeKeyStateSuffixKeepsExpiry` | — |
@@ -103,7 +103,7 @@
 
 额外防御回归：`Test0152P2ExecutionGuardRequiresRepoAuthorization/terminal_status_before_same_target_idempotency` 保证已用授权不被同目标任务的幂等分支吞掉；`Test0152P2RejectedExecutionAuthorizationNeverForwards` 保证拒绝执行卡零 Forward。`TestMigrate14To15ExpiresInFlightAuthorizations` 还实际启动 Module，确认 schema_upgrade 不会被启动扫描再写一条 pending_expired。
 
-`Test0152P2DecisionDoesNotDeadlockDelete` 与 `Test0152P2DecisionDoesNotDeadlockClose` 在占用唯一 SQLite 连接后排入写者，覆盖 decide 异步投递与 lifecycle 写锁的交错；二者都有 5 秒超时并必须在 `-race` 下通过。`Test0152P2AuthorizationWakeDoesNotReuseReviewTask` 固定「先 review、后批准 merge」：授权唤醒使用独立来源 id，领用、bootstrap、turn.start 各发生一次，重放不再次转发。对应 fake／真实场景为 `0152-P2-ReviewThenMerge`。
+`Test0152P2DecisionDoesNotDeadlockDelete` 与 `Test0152P2DecisionDoesNotDeadlockClose` 在占用唯一 SQLite 连接后排入写者，覆盖 decide 异步投递与 lifecycle 写锁的交错；二者都有 5 秒超时并必须在 `-race` 下通过。`Test0152P2AuthorizationWakeDoesNotReuseReviewTask` 固定「先 review、后批准 merge」：授权唤醒使用独立来源 id，领用、bootstrap、turn.start 各发生一次，重放不再次转发。对应 fake／真实场景为 `0152-P2-ReviewThenMerge`。场景接受 spec §5.4 路径 1 的独立 task，以及路径 6 在 review task 上的 `send_turn`；两者都要求授权 used 且 mutation 账本恰好一次，独立 task 数不是路径 6 的验收条件。`TestP2ReviewMergeAcceptsAuthorizedStartTaskOrSendTurn` 固定这一分流。
 
 ## 工具契约与 Web
 
