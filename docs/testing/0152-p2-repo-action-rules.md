@@ -55,7 +55,7 @@
 | W3 | 拒绝只 UPDATE 原行，以 2、4、8、16、30 秒退避，接受后删除，无文本回退 | `Test0152P2BrainTurnRejectedKeepsWake` | — |
 | W4 | 离线保留，上线投递一次 | `Test0152P2WakeWhileBrainOffline` | `0152-P2-WakeRestart/wake-retained-across-process-exit` |
 | W5 | 专用 authorizationEnvelope，无 taskId，按工具集选择措辞 | `Test0152P2AuthorizationEnvelopeTemplate`、`Test0152P2Toolset14EnvelopeOmitsRepoAuthorization` | — |
-| W6 | pending／approved 的到期与重启补扫，更早的新行重新布防 | `Test0152P2ExpiryTimerPersistsAcrossRestart` | —；fake clock |
+| W6 | pending／approved 的到期与重启补扫，更早的新行重新布防，不重启时 alarm 队列就地过期 | `Test0152P2ExpiryTimerPersistsAcrossRestart`、`Test0152P2ExpiryTimerAlarmExpiresWithoutRestart` | `0152-P2-ExpiryTimer`；fake clock |
 | W7 | 批准与过期竞争只有一条有效结论唤醒 | `Test0152P2ApproveVsExpireRace` | —；fake clock＋`-race` |
 | W8 | 25 次授权唤醒旁路所有窗口，不写 wake_log | `Test0152P2AuthorizationWakeBypassesRateLimit` | — |
 | W9 | 状态后缀避免丢过期结论，删除未投递批准唤醒 | `Test0152P2WakeKeyStateSuffixKeepsExpiry` | — |
@@ -103,7 +103,7 @@
 
 额外防御回归：`Test0152P2ExecutionGuardRequiresRepoAuthorization/terminal_status_before_same_target_idempotency` 保证已用授权不被同目标任务的幂等分支吞掉；`Test0152P2RejectedExecutionAuthorizationNeverForwards` 保证拒绝执行卡零 Forward。`TestMigrate14To15ExpiresInFlightAuthorizations` 还实际启动 Module，确认 schema_upgrade 不会被启动扫描再写一条 pending_expired。
 
-`Test0152P2DecisionDoesNotDeadlockDelete` 与 `Test0152P2DecisionDoesNotDeadlockClose` 在占用唯一 SQLite 连接后排入写者，覆盖 decide 异步投递与 lifecycle 写锁的交错；二者都有 5 秒超时并必须在 `-race` 下通过。`Test0152P2AuthorizationWakeDoesNotReuseReviewTask` 固定「先 review、后批准 merge」：授权唤醒使用独立来源 id，领用、bootstrap、turn.start 各发生一次，重放不再次转发。对应 fake／真实场景为 `0152-P2-ReviewThenMerge`。
+`Test0152P2DecisionDoesNotDeadlockDelete` 与 `Test0152P2DecisionDoesNotDeadlockClose` 在占用唯一 SQLite 连接后排入写者，覆盖 decide 异步投递与 lifecycle 写锁的交错；二者都有 5 秒超时并必须在 `-race` 下通过。`Test0152P2AuthorizationWakeDoesNotReuseReviewTask` 固定「先 review、后批准 merge」：授权唤醒使用独立来源 id，领用、bootstrap、turn.start 各发生一次，重放不再次转发。对应 fake／真实场景为 `0152-P2-ReviewThenMerge`。场景接受 spec §5.4 路径 1 的独立 task，以及路径 6 在 review task 上的 `send_turn`；两者都要求授权 used 且 mutation 账本恰好一次，独立 task 数不是路径 6 的验收条件。`TestP2ReviewMergeAcceptsAuthorizedStartTaskOrSendTurn` 固定这一分流。
 
 ## 工具契约与 Web
 
@@ -122,7 +122,7 @@
 3. `0152-P2-Rollback`：独立进程，用 `e1c4ad3` 的 DB14 在线备份，升级 DB15，验证旧二进制拒绝且 digest 不变，再恢复备份并由旧 Relay 发送消息、从库读回。
 4. `0152-P2-WakeRestart`：准备隔离的已拒绝 decision 与持久唤醒；关闭 Agent，运行并退出独立 Relay，再次启动，核对唤醒字段保持；Agent 上线后观察一次 Brain 接受与队列删除。
 
-WakeRestart 按目标 Bot 统计被接受的回合，仍严格要求恰好一次；全量运行中其它 Bot 的独立任务唤醒不能算作该授权的重复投递。内存观察回调携带可信 assistant 归属，不新增协议、日志或持久化字段；`TestP2WakeRestartCountsOnlyTargetBrain` 与 `TestBrainHostObservesAcceptedTurnAssistantScope` 验证作用域、拒绝回合不计数和既有无作用域观察的兼容性。
+WakeRestart 按场景中每个参与 Bot 分别核对期望的已接受回合数，并按 wake key 前缀拒绝额外唤醒；目标授权仍严格要求恰好一次。内存观察回调携带可信 assistant 归属，不新增协议、日志或持久化字段；`TestP2WakeRestartCountsOnlyTargetBrain` 与 `TestBrainHostObservesAcceptedTurnAssistantScope` 验证作用域、拒绝回合不计数和既有无作用域观察的兼容性。修复前的全量证据没有记录多余 wake 的 Bot 归属；保留该不确定性后，在旧版观察逻辑上补结构化归属并串行复现 30 次，未复现失败，不能臆测多余 wake 全属于其它 Bot。加强后的场景另做重插变异，要求 Go 与 fake e2e 同时变红，再在固定 HEAD 上串行运行 20 次。
 
 既有 `0152-R` 继续专门覆盖 DB13／DB14：DB13 二进制为 `1a8612ad`，升级二进制固定为 `e1c4ad3`，保留原 `schema14` 与 `old-rejects14-without-rewrite` 检查。新的 DB14／DB15 边界交给 P2-Rollback。
 
@@ -134,7 +134,7 @@ fake 与真实 Codex 使用同一套本地 fake `gh`／`git`。工具只加入�
 
 真实 Codex 档的 harness 将 `gh`／`git` 固定在隔离 tool-bin，两个 fixture remote 都指向隔离 bare 仓库；执行线程 preflight 验证 PATH、空 GitHub token、临时命令 HOME／CODEX_HOME／GH_CONFIG_DIR 和本地 remote，失败即硬失败。app-server 仍使用原模型 HOME，不复制认证或记忆文件。UI 为无头 Playwright。P2 检查只比较账本、卡片数、授权状态、唤醒数和群消息数，不比较模型正文。
 
-**需 Walk 决定**：当前本机模型配置含内联认证信息，且执行线程仍加载用户全局指令。未找到既保留模型访问、又完全不复制 secret 的受支持临时 CODEX_HOME 配置方式，因此没有复制任何凭据；此项是完整全局指令隔离的未决限制，不能把命令环境 preflight 通过等同于全局指令已隔离。真实场景中的模型可能选择不同工具路径，仍以账本、授权行与转发事实判定，不放宽断言。
+Walk 于 10:41 选定方案 1：真实 e2e 照旧读取用户全局 Codex 指令，不复制 Magpie 配置、认证、记忆或任何 secret。命令环境 preflight 的通过不等于全局指令已隔离；真实场景中的模型可能选择不同工具路径，仍以账本、授权行与转发事实判定，不放宽断言。
 
 定向运行示例（`$E` 为调用方提供的证据目录）：
 
