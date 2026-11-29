@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -50,8 +51,17 @@ func TestFakeGitRecordsWithoutCredentialEnvironment(t *testing.T) {
 		}
 		entries = append(entries, entry)
 	}
-	if len(entries) != 2 || entries[0].Argv[1] != "push" || entries[0].CWD == "" || entries[0].Environment["GH_REPO"] != "owner/repo" {
-		t.Fatalf("entries=%+v", entries)
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("ledger rows=%d want=2", len(entries))
+	}
+	for index, expected := range [][]string{{"git", "push", "origin", "v1"}, {"gh", "pr", "merge", "27", "-R", "owner/repo"}} {
+		if !reflect.DeepEqual(entries[index].Argv, expected) || entries[index].CWD != cwd || entries[index].Environment["GH_REPO"] != "owner/repo" || entries[index].Environment["GH_HOST"] != "github.com" {
+			t.Fatalf("ledger row %d lost argv, cwd, repository, or host metadata", index)
+		}
 	}
 	body, err := os.ReadFile(ledger)
 	if err != nil {
