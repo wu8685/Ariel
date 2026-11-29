@@ -475,6 +475,9 @@ func (r *rpc) playRepoAction(threadID, full string) {
 	case "merge_rule_wait":
 		requestAuthorization("squash_merge")
 		post()
+	case "merge_claim_wait":
+		start("gh pr merge "+action.PullRequest+" -R "+action.Repo+" --squash --match-head-commit "+action.HeadSHA, action.AuthorizationID)
+		post()
 	case "merge_execute_wait":
 		id := action.AuthorizationID
 		if id == "" {
