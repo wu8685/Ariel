@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/wu8685/Ariel/internal/puck/toolcontract"
 )
@@ -307,6 +308,7 @@ func shellCommandsForB7(input string) ([][]shellToken, bool) {
 		if len(command) == 0 {
 			continue
 		}
+		command = trimB7InstructionPrefix(command)
 		if b7PotentialCommand(command) {
 			for _, part := range command {
 				if part.variable || strings.EqualFold(part.text, "eval") {
@@ -325,6 +327,33 @@ func shellCommandsForB7(input string) ([][]shellToken, bool) {
 		expanded = append(expanded, command)
 	}
 	return expanded, false
+}
+
+func trimB7InstructionPrefix(command []shellToken) []shellToken {
+	if parseB7Command(command).Detected {
+		return command
+	}
+	for index, part := range command {
+		if index > 0 && b7CommandHasDetectedMutation(command[index:]) {
+			return command[index:]
+		}
+		if separator := strings.LastIndexAny(part.text, "：:，,；;。！!？?（("); separator >= 0 {
+			_, size := utf8.DecodeRuneInString(part.text[separator:])
+			tail := part.text[separator+size:]
+			if tail == "" {
+				continue
+			}
+			candidate := append([]shellToken{{text: tail, variable: part.variable, substitution: part.substitution}}, command[index+1:]...)
+			if b7CommandHasDetectedMutation(candidate) {
+				return candidate
+			}
+		}
+	}
+	return command
+}
+
+func b7CommandHasDetectedMutation(command []shellToken) bool {
+	return parseB7Command(command).Detected
 }
 
 func b7PotentialCommand(command []shellToken) bool {

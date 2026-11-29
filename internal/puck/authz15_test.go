@@ -150,6 +150,30 @@ func Test0152P2ConcurrentClaimForwardsOnce(t *testing.T) {
 	}
 }
 
+func Test0152P2ClaimRejectsApprovedRowWithUsedReceipt(t *testing.T) {
+	store, ctx := newAuthorizationFixture(t)
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	auth := approvedRepoAuthorization(t, store, &now, "auth-used-receipt")
+	if _, err := store.db.ExecContext(ctx, `UPDATE authorizations SET used_at=?,used_at_ms=? WHERE id=?`, nowText(now), now.UnixMilli(), auth.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ClaimAuthorization(ctx, auth.AssistantID, auth.ID, auth.RepoObject(), "second-claim", "start_task"); !errors.Is(err, ErrAuthorizationConsumed) || err.Error() != "AUTHORIZATION_USED" {
+		t.Fatalf("claim with an existing use receipt = %v", err)
+	}
+}
+
+func Test0152P2ClaimRequiresRuleAfterDeleteWithoutRevoke(t *testing.T) {
+	store, ctx := newAuthorizationFixture(t)
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	auth := approvedRepoAuthorization(t, store, &now, "auth-deleted-rule")
+	if _, err := store.db.ExecContext(ctx, `DELETE FROM authorization_rules WHERE id=?`, auth.RuleID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ClaimAuthorization(ctx, auth.AssistantID, auth.ID, auth.RepoObject(), "claim-after-delete", "start_task"); !errors.Is(err, ErrAuthorizationRevoked) {
+		t.Fatalf("claim without an issuing rule = %v", err)
+	}
+}
+
 func Test0152P2ClaimConditions(t *testing.T) {
 	t.Run("tool_error_and_card_routing", func(t *testing.T) {
 		for _, condition := range []string{"used", "expired", "revoked", "other_bot", "action", "repo", "pr", "sha", "tag", "target"} {
