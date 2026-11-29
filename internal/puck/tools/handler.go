@@ -101,7 +101,7 @@ type AuthorizationGuardBackend interface {
 	ReleaseAuthorization(context.Context, string, string, string) error
 	AuthorizationToolsetVersion(context.Context, string) int
 	TerminalExecutionAuthorizationError(context.Context, string, string) error
-	ClaimExecutionAuthorization(context.Context, string, string, string) (string, string, error)
+	ClaimExecutionAuthorization(context.Context, string, string, string, string) (string, string, error)
 	ReclassifyAuthorizationError(context.Context, string, string, error) error
 }
 
@@ -439,7 +439,7 @@ func (h *Handler) forwardExecution(ctx context.Context, call Call, authorized bo
 	claimID := ""
 	if !authorized && authorizationID != "" {
 		if backend, ok := h.backend.(AuthorizationGuardBackend); ok {
-			id, token, err := backend.ClaimExecutionAuthorization(ctx, call.AssistantID, authorizationID, prompt)
+			id, token, err := backend.ClaimExecutionAuthorization(ctx, call.AssistantID, authorizationID, prompt, call.Tool)
 			if err != nil {
 				err = backend.ReclassifyAuthorizationError(ctx, call.AssistantID, authorizationID, err)
 			}

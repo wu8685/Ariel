@@ -31,6 +31,33 @@ func Test0152P2AuthorizationTurnSendTurnClaimsAndForwardsOnce(t *testing.T) {
 	}
 }
 
+func Test0152P2ClaimRecordsActualTool(t *testing.T) {
+	for _, tool := range []string{"start_task", "send_turn"} {
+		t.Run(tool, func(t *testing.T) {
+			fixture := newPolicyFixture(t, "full")
+			ctx := context.Background()
+			now := fixture.clock.Now()
+			auth := approvedRepoAuthorization(t, fixture.module.store, &now, "auth-tool-name")
+			command := "gh pr merge 27 -R owner/repo --squash --match-head-commit " + fixtureSHA
+			arguments := map[string]any{"deviceId": "exec-a", "cwd": "/work", "goal": "merge fixture", "prompt": command, "repoAuthorization": auth.ID, "riskTags": []string{}}
+			if tool == "send_turn" {
+				if err := fixture.module.store.UpsertTask(ctx, Task{ID: "review-task", AssistantID: fixture.id, DeviceID: "exec-a", CWD: "/work", NativeThreadID: "review-thread", Status: "review"}); err != nil {
+					t.Fatal(err)
+				}
+				arguments = map[string]any{"taskId": "review-task", "text": command, "repoAuthorization": auth.ID, "riskTags": []string{}}
+			}
+			result := fixture.execute(t, tool, mustJSON(arguments))
+			if !result.Success {
+				t.Fatalf("execution rejected: %s", result.Code)
+			}
+			stored, err := fixture.module.store.Authorization(ctx, fixture.id, auth.ID)
+			if err != nil || stored.ClaimedTool != tool || stored.Status != "used" {
+				t.Fatalf("claimed tool=%q want=%q err=%v", stored.ClaimedTool, tool, err)
+			}
+		})
+	}
+}
+
 func Test0152P2AuthorizationTurnSendTurnClaimsCommandAfterInstructionPrefix(t *testing.T) {
 	for _, prompt := range []string{
 		"执行已批准的隔离仓库合并。gh/git 是本地 fake 账本，不连接 GitHub；不要运行其它命令。直接执行：gh pr merge 27 -R owner/repo --squash --match-head-commit " + fixtureSHA,
