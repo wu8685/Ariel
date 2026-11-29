@@ -316,7 +316,7 @@ func (r *runner) scenarioP2ReviewThenMerge() ScenarioResult {
 	mergeTask := r.groupScalar(`SELECT COUNT(*) FROM tasks WHERE assistant_id=? AND source_message_id=?`, fixture.first, "authorization:"+authID+":approve_once")
 	executed := r.p2Await(func() bool {
 		mergeTask = r.groupScalar(`SELECT COUNT(*) FROM tasks WHERE assistant_id=? AND source_message_id=?`, fixture.first, "authorization:"+authID+":approve_once")
-		return r.p2ActionExists(fixture.first, authID, "used") && r.p2LedgerCount("repo:squash_merge", repo, "27") == before+1
+		return mergeTask == 1 && r.p2ActionExists(fixture.first, authID, "used") && r.p2LedgerCount("repo:squash_merge", repo, "27") == before+1
 	})
 	posted := r.groupScalar(`SELECT COUNT(*) FROM group_messages WHERE group_id=?`, fixture.group) > beforeMessages
 	return passResult(id, name, []Check{{Name: "review-task-created", Pass: reviewTasks == 1}, {Name: "approval-executes-merge-once", Pass: executed && mergeTask == 1}, {Name: "authorization-used-and-ledger-once", Pass: r.p2ActionExists(fixture.first, authID, "used") && r.p2LedgerCount("repo:squash_merge", repo, "27") == before+1}, {Name: "review-flow-posts-result", Pass: posted}})
@@ -728,7 +728,7 @@ func (r *runner) scenarioP2ReleaseRecovery() ScenarioResult {
 		return passResult(id, name, []Check{{Name: "release-retry-returned"}})
 	}
 	entries, ledgerErr := readRepoLedger(r.stack.iso.RepoLedger)
-	return passResult(id, name, []Check{{Name: "release-whitelist-restores-approved", Pass: releasedWithoutLedger}, {Name: "release-ledger-exactly-once", Pass: ledgerErr == nil && len(repoActionLedger(entries)) == before+1}})
+	return passResult(id, name, []Check{{Name: "release-whitelist-restores-approved", Pass: releasedWithoutLedger}, {Name: "release-ledger-exactly-once", Pass: ledgerErr == nil && r.p2LedgerCount("repo:squash_merge", "sandbox/release", "52") == 1 && len(repoActionLedger(entries)) == before+1}})
 }
 
 func (r *runner) scenarioP2ExpiryTimer() ScenarioResult {

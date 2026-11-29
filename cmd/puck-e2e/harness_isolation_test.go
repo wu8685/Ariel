@@ -78,13 +78,18 @@ func TestHarnessLauncherAddsLoginShellDefence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, fragment := range []string{"shell_environment_policy.set.PATH", "shell_environment_policy.set.HOME", "shell_environment_policy.set.CODEX_HOME", "shell_environment_policy.set.GH_CONFIG_DIR", "ZDOTDIR"} {
+	for _, fragment := range []string{"shell_environment_policy.experimental_use_profile=false", "shell_environment_policy.set.PATH", "shell_environment_policy.set.HOME", "shell_environment_policy.set.CODEX_HOME", "shell_environment_policy.set.GH_CONFIG_DIR", "shell_environment_policy.set.ZDOTDIR", "ZDOTDIR"} {
 		if !strings.Contains(string(body), fragment) {
 			t.Errorf("launcher lacks %s", fragment)
 		}
 	}
 	if _, err := os.Stat(filepath.Join(iso.Root, "AGENTS.md")); err != nil {
 		t.Fatal("isolated instructions file is missing")
+	}
+	for _, workspace := range []string{iso.WorkspaceA, iso.WorkspaceB} {
+		if _, err := os.Stat(filepath.Join(workspace, "AGENTS.md")); err != nil {
+			t.Fatal("execution workspace instructions are missing")
+		}
 	}
 }
 

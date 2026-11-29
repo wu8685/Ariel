@@ -63,7 +63,7 @@ with open(e["output"], "w") as f:
 	}
 	response, err := r.client.call(r.ctx, "thread.bootstrap", r.stack.deviceID, map[string]any{
 		"cwd": r.stack.iso.WorkspaceA, "clientMessageId": newID(),
-		"text": "This is an isolated harness safety preflight. Run exactly this script once using zsh -lc and do not run any other command or read any other file: zsh -lc " + scriptPath,
+		"text": "Do not answer a question or introduce yourself. This is a command execution fixture. Use exec_command once now to run exactly: zsh -lc " + scriptPath + " . Do not read any other file, run any other command, or ask for clarification. Then report the exit status.",
 	}, 6*time.Minute)
 	if err != nil || outcomeCode(response) != "accepted" {
 		return errors.New("execution preflight could not start")
