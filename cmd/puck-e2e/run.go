@@ -12,6 +12,8 @@ import (
 
 	"github.com/wu8685/Ariel/cmd/puck-e2e/fakestate"
 	"github.com/wu8685/Ariel/internal/puck/toolcontract"
+
+	"github.com/wu8685/Ariel/cmd/puck-e2e/tracelog"
 )
 
 type options struct {
@@ -94,6 +96,12 @@ func execute(ctx context.Context, opt options) (Report, error) {
 		}
 		opt.Binary = binary
 		if err := os.Setenv("PUCK_E2E_FAKE_STATE", filepath.Join(root, "fake-state.json")); err != nil {
+			return Report{}, err
+		}
+		// #109: the harness traces its own steps on stderr next to the
+		// pipeline log; the fake Codex processes trace into the isolated dir.
+		tracelog.SetOutput(os.Stderr)
+		if err := os.Setenv(tracelog.FakeLogEnv, filepath.Join(root, "fake-codex.log")); err != nil {
 			return Report{}, err
 		}
 		if err := os.Setenv("PUCK_E2E_P2_OBSERVATIONS", filepath.Join(root, "p2-observations.jsonl")); err != nil {
@@ -189,9 +197,13 @@ func execute(ctx context.Context, opt options) (Report, error) {
 			report.add(ScenarioResult{ID: scenario.id, Name: scenario.name, Status: "skipped"})
 			continue
 		}
+		doneScenario := tracelog.Step("harness", "scenario:"+scenario.id, nil)
 		result := scenario.fn()
+		doneScenario(result.Status != "fail", map[string]any{"status": result.Status})
 		if strings.HasPrefix(scenario.id, "0152-") {
+			doneCleanup := tracelog.Step("harness", "cleanup:"+scenario.id, nil)
 			run.cleanupRelayFixtures()
+			doneCleanup(true, nil)
 		}
 		if !scenario.hard && result.Status == "fail" {
 			result.Status = "soft_fail"

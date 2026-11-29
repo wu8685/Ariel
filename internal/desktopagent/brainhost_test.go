@@ -677,3 +677,45 @@ func TestBrainHostAllowsLocalCodexCommands(t *testing.T) {
 	default:
 	}
 }
+
+func TestBrainHostToolTimeoutLogsPipelineEvent(t *testing.T) {
+	capture := &capturedPhases{}
+	restore := SetPhaseLogger(slog.New(capture))
+	defer restore()
+	process := newFakeBrainProcess()
+	host := NewBrainHost(BrainHostConfig{Enabled: true, Binary: "codex", Root: t.TempDir(), ToolTimeout: 20 * time.Millisecond, Start: func(context.Context, string, string) (brainProcess, error) { return process, nil }})
+	defer host.Close()
+	if _, err := host.Ensure(context.Background(), BrainEnsure{AssistantID: "assistant-a", Name: "A", DeveloperInstructions: "guard", ToolsetVersion: 1}); err != nil {
+		t.Fatal(err)
+	}
+	process.incoming <- brainFrame{ID: json.RawMessage(`1`), Method: "item/tool/call", Params: json.RawMessage(`{"threadId":"brain-thread","turnId":"brain-turn","callId":"call-a","tool":"post_group","arguments":{}}`)}
+	var fields map[string]slog.Value
+	for i := 0; i < 500 && fields == nil; i++ {
+		time.Sleep(2 * time.Millisecond)
+		capture.mu.Lock()
+		for _, record := range capture.records {
+			seen := map[string]slog.Value{}
+			record.Attrs(func(attr slog.Attr) bool { seen[attr.Key] = attr.Value; return true })
+			if seen["phase"].String() == "brain-tool-timeout" {
+				fields = seen
+			}
+		}
+		capture.mu.Unlock()
+	}
+	if fields == nil {
+		t.Fatalf("no brain-tool-timeout phase in %v", capture.phases())
+	}
+	if fields["tool"].String() != "post_group" || fields["error"].String() != "TOOL_TIMEOUT" || !fields["replied"].Bool() || fields["ok"].Bool() {
+		t.Fatalf("timeout fields=%v", fields)
+	}
+	if process.replyCount() != 1 {
+		t.Fatalf("timeout reply count=%d", process.replyCount())
+	}
+	// A late result after the timeout must still be rejected, not double-replied.
+	if err := host.ToolResult(context.Background(), "brain-thread", "call-a", true, nil); err == nil {
+		t.Fatal("late tool result was accepted after timeout")
+	}
+	if process.replyCount() != 1 {
+		t.Fatalf("late result replied again: %d", process.replyCount())
+	}
+}

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/wu8685/Ariel/cmd/puck-e2e/tracelog"
 )
 
 type relayFixture struct {
@@ -190,12 +192,16 @@ func (r *runner) groupSend(fixture relayFixture, message, text string) error {
 	return nil
 }
 
-func (r *runner) awaitGroup(check func() bool) bool {
+func (r *runner) awaitGroup(check func() bool) (ok bool) {
+	done := tracelog.Step("harness", "await:"+harnessCaller(), map[string]any{"limitMs": r.step.Milliseconds()})
+	polls := 0
+	defer func() { done(ok, map[string]any{"polls": polls}) }()
 	deadline := time.Now().Add(r.step)
 	for time.Now().Before(deadline) {
 		if r.ctx.Err() != nil {
 			return false
 		}
+		polls++
 		if check() {
 			return true
 		}
