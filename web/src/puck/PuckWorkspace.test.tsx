@@ -524,6 +524,17 @@ describe("PuckWorkspace", () => {
 		expect(card.textContent).toContain("此 Bot 在 owner/repo 上的 squash merge");
 	});
 
+	it("renders the frozen target SHA on a tag authorization card", async () => {
+		const request = vi.fn(async (method: string) => {
+			if (method === "puck.list") return accepted({ assistants: [{ assistantId: "a-1", name: "QA-P2", brainDeviceId: "brain-a", status: "ready" }] });
+			if (method === "puck.history") return accepted({ messages: [{ id: "tag", role: "assistant", kind: "authorization", text: "tag fixture", cardJSON: JSON.stringify({ authorizationId: "tag-auth", actionType: "repo:create_tag", repo: "owner/repo", tag: "stable", target: "a".repeat(40) }) }] });
+			return accepted({});
+		});
+		render(<PuckWorkspace request={request} state="ready" devices={[]} />);
+		const card = await screen.findByRole("group", { name: "授权卡片" });
+		expect(card.textContent).toContain("仓库 owner/repo · 打 tag stable · 目标 aaaaaaa");
+	});
+
 	it("restricts B7 release and attachment cards", async () => {
 		const messages = [
 			{ id: "release", role: "assistant", kind: "authorization", text: "release", cardJSON: JSON.stringify({ authorizationId: "release", b7: true, actionType: "start_task", commandFamily: "create_tag", tag: "v0.3.0", notice: "批准后将在 GitHub 上发布正式 release", commandSnippet: "gh release create v0.3.0" }) },
