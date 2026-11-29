@@ -774,33 +774,37 @@ func (r *runner) scenarioP2ReleaseRecovery() ScenarioResult {
 	}) {
 		return passResult(id, name, []Check{{Name: "release-retry-returned"}})
 	}
-	unknownObserved, unknownLedger := false, 0
-	unknownID := ""
-	if err := r.p2Send(bot, groupID, "", p2Action{Stage: "merge_card_wait", Repo: "sandbox/release-unknown", PullRequest: "53", HeadSHA: p2FixtureSHA}); err == nil && r.p2WaitAuth(bot, "pending", 2) && r.p2Await(func() bool { return r.stack.groupBridge.idle(bot) }) {
-		unknownID, _ = r.p2LatestAuth(bot)
-		r.stack.stopAgent()
-		if unknownID != "" && r.p2Decide(bot, unknownID, "approve_once") == nil {
-			db, dbErr := openStateDB(r.stack.iso.DBPath)
-			if dbErr == nil {
-				_, dbErr = db.Exec(`DELETE FROM brain_wakes WHERE assistant_id=? AND task_key=?`, bot, "authorization:"+unknownID+":approve_once")
-				db.Close()
-			}
-			if dbErr == nil && r.stack.startAgent(r.ctx) == nil && r.waitDevice() == nil {
-				r.stack.groupBridge.injectExecutionFault(bot, "OUTCOME_UNKNOWN", true)
-				if r.p2Send(bot, groupID, "", p2Action{Stage: "merge_claim_wait", Repo: "sandbox/release-unknown", PullRequest: "53", HeadSHA: p2FixtureSHA, AuthorizationID: unknownID}) == nil && r.p2Await(func() bool {
-					return r.stack.groupBridge.idle(bot) && r.stack.groupBridge.observedP2Result(bot, unknownID, "OUTCOME_UNKNOWN")
-				}) && r.p2LedgerCount("repo:squash_merge", "sandbox/release-unknown", "53") == 1 {
-					unknownObserved = r.p2ActionExists(bot, unknownID, "used")
-					if r.p2Send(bot, groupID, "", p2Action{Stage: "merge_execute_wait", Repo: "sandbox/release-unknown", PullRequest: "53", HeadSHA: p2FixtureSHA, AuthorizationID: unknownID}) == nil {
-						r.p2Await(func() bool {
-							return r.stack.groupBridge.idle(bot) && r.stack.groupBridge.observedP2Result(bot, unknownID, "AUTHORIZATION_USED")
-						})
-						unknownLedger = r.p2LedgerCount("repo:squash_merge", "sandbox/release-unknown", "53")
-					}
-				}
-			}
-		}
+	if err := r.p2Send(bot, groupID, "", p2Action{Stage: "merge_card_wait", Repo: "sandbox/release-unknown", PullRequest: "53", HeadSHA: p2FixtureSHA}); err != nil || !r.p2WaitAuth(bot, "pending", 1) || !r.p2Await(func() bool { return r.stack.groupBridge.idle(bot) }) {
+		return passResult(id, name, []Check{{Name: "release-whitelist-restores-approved", Pass: true}, {Name: "release-unknown-card"}, {Name: "release-unknown-pending", Pass: r.p2WaitAuth(bot, "pending", 1)}, {Name: "release-unknown-idle", Pass: r.stack.groupBridge.idle(bot)}})
 	}
+	unknownID, _ := r.p2LatestAuth(bot)
+	r.stack.stopAgent()
+	if unknownID == "" || r.p2Decide(bot, unknownID, "approve_once") != nil {
+		return passResult(id, name, []Check{{Name: "release-whitelist-restores-approved", Pass: true}, {Name: "release-unknown-approval"}})
+	}
+	db, err = openStateDB(r.stack.iso.DBPath)
+	if err != nil {
+		return passResult(id, name, []Check{{Name: "release-unknown-db"}})
+	}
+	deleted, err := db.Exec(`DELETE FROM brain_wakes WHERE assistant_id=? AND task_key=?`, bot, "authorization:"+unknownID+":approve_once")
+	deletedRows, _ := deleted.RowsAffected()
+	db.Close()
+	if err != nil || deletedRows != 1 || r.stack.startAgent(r.ctx) != nil || r.waitDevice() != nil {
+		return passResult(id, name, []Check{{Name: "release-whitelist-restores-approved", Pass: true}, {Name: "release-unknown-wake-fixture", Pass: err == nil && deletedRows == 1}, {Name: "release-unknown-agent-restart", Pass: r.waitDevice() == nil}})
+	}
+	r.stack.groupBridge.injectExecutionFault(bot, "OUTCOME_UNKNOWN", true)
+	if err := r.p2Send(bot, groupID, "", p2Action{Stage: "merge_claim_wait", Repo: "sandbox/release-unknown", PullRequest: "53", HeadSHA: p2FixtureSHA, AuthorizationID: unknownID}); err != nil || !r.p2Await(func() bool {
+		return r.stack.groupBridge.idle(bot) && r.stack.groupBridge.observedP2Result(bot, unknownID, "OUTCOME_UNKNOWN")
+	}) {
+		return passResult(id, name, []Check{{Name: "release-whitelist-restores-approved", Pass: true}, {Name: "release-unknown-receipt"}, {Name: "release-unknown-idle", Pass: r.stack.groupBridge.idle(bot)}, {Name: "release-unknown-ledger-before-retry", Pass: r.p2LedgerCount("repo:squash_merge", "sandbox/release-unknown", "53") == 1}})
+	}
+	unknownObserved := r.p2ActionExists(bot, unknownID, "used") && r.p2LedgerCount("repo:squash_merge", "sandbox/release-unknown", "53") == 1
+	if err := r.p2Send(bot, groupID, "", p2Action{Stage: "merge_execute_wait", Repo: "sandbox/release-unknown", PullRequest: "53", HeadSHA: p2FixtureSHA, AuthorizationID: unknownID}); err != nil || !r.p2Await(func() bool {
+		return r.stack.groupBridge.idle(bot) && r.stack.groupBridge.observedP2Result(bot, unknownID, "AUTHORIZATION_USED")
+	}) {
+		return passResult(id, name, []Check{{Name: "release-whitelist-restores-approved", Pass: true}, {Name: "release-unknown-keeps-used", Pass: unknownObserved}, {Name: "release-unknown-replay-rejected"}})
+	}
+	unknownLedger := r.p2LedgerCount("repo:squash_merge", "sandbox/release-unknown", "53")
 	entries, ledgerErr := readRepoLedger(r.stack.iso.RepoLedger)
 	return passResult(id, name, []Check{{Name: "release-whitelist-restores-approved", Pass: releasedWithoutLedger}, {Name: "release-ledger-exactly-once", Pass: ledgerErr == nil && r.p2LedgerCount("repo:squash_merge", "sandbox/release", "52") == 1 && len(repoActionLedger(entries)) == before+2}, {Name: "release-unknown-keeps-used", Pass: unknownObserved && unknownLedger == 1}})
 }
