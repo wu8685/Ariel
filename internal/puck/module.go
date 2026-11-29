@@ -683,7 +683,15 @@ func (m *Module) noteUnclaimedAuthorizationTurn(ctx context.Context, assistantID
 	if err != nil || auth.Kind != "decision" || !strings.HasPrefix(auth.ActionType, "repo:") || auth.Status != "approved" || auth.UsedAt != nil || auth.ExpiresAtMS <= m.now().UnixMilli() {
 		return
 	}
-	_ = m.store.UpsertMessage(ctx, Message{ID: "authorization-card:" + auth.ID, AssistantID: assistantID, Role: "assistant", Kind: "authorization", Text: "已批准，未执行。授权回合已结束，但未收到匹配的仓库执行调用；请检查后重新发起，授权不会自动重试。", CardJSON: string(mustJSON(map[string]any{"authorizationId": auth.ID, "cardState": "approved", "executionState": "not_executed", "reason": "authorization_turn_completed_without_claim"}))})
+	card := map[string]any{}
+	if existing, readErr := m.store.Message(ctx, assistantID, "authorization-card:"+auth.ID); readErr == nil {
+		_ = json.Unmarshal([]byte(existing.CardJSON), &card)
+	}
+	card["authorizationId"], card["cardState"], card["executionState"], card["reason"] = auth.ID, "approved", "not_executed", "authorization_turn_completed_without_claim"
+	_ = m.store.UpsertMessage(ctx, Message{ID: "authorization-card:" + auth.ID, AssistantID: assistantID, Role: "assistant", Kind: "authorization", Text: "已批准，未执行。授权回合已结束，但未收到匹配的仓库执行调用；请检查后重新发起，授权不会自动重试。", CardJSON: string(mustJSON(card))})
+	if pending.groupID != "" {
+		_ = m.store.UpsertGroupMessage(ctx, GroupMessage{ID: pending.responseID, GroupID: pending.groupID, Role: "assistant", AuthorAssistantID: assistantID, Kind: "notice", Text: "已批准，未执行。授权回合没有收到匹配的仓库执行调用，不会自动重试。", CreatedAt: pending.startedAt})
+	}
 }
 
 func friendlyBrainError(text string) (string, bool) {

@@ -164,6 +164,8 @@ func execute(ctx context.Context, opt options) (Report, error) {
 		{"0152-R", "schema rollback", true, run.scenario0152Rollback},
 		{"0152-P2-LaurenFlow", "repository authorization flow", true, run.scenarioP2LaurenFlow},
 		{"0152-P2-ReviewThenMerge", "review then authorized merge", true, run.scenarioP2ReviewThenMerge},
+		{"0152-P2-ReviewThenSendTurn", "authorization turn send_turn", true, run.scenarioP2ReviewThenSendTurn},
+		{"0152-P2-ApprovedWithoutExecution", "unclaimed authorization visibility", true, run.scenarioP2ApprovedWithoutExecution},
 		{"0152-P2-LedgerInvariant", "repository authorization ledger", true, run.scenarioP2LedgerInvariant},
 		{"0152-P2-ClaimRevocation", "revoked rule cannot execute", true, run.scenarioP2ClaimRevocation},
 		{"0152-P2-ReleaseRecovery", "whitelist failure releases claim", true, run.scenarioP2ReleaseRecovery},

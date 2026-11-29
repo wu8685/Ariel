@@ -31,6 +31,7 @@ type world struct {
 	RepoAuth map[string]string       `json:"repoAuth,omitempty"`
 	RepoCWD  map[string]string       `json:"repoCwd,omitempty"`
 	Recalls  map[string]string       `json:"recalls"`
+	P2Stage  map[string]string       `json:"p2Stage,omitempty"`
 }
 
 var stateMu sync.Mutex
@@ -165,6 +166,24 @@ func rememberedP2ExecutionCWD(threadID string) string {
 	var cwd string
 	withState(func(state *world) { cwd = state.RepoCWD[threadID] })
 	return cwd
+}
+
+func rememberP2Stage(threadID, stage string) {
+	if stage == "" {
+		return
+	}
+	withState(func(state *world) {
+		if state.P2Stage == nil {
+			state.P2Stage = map[string]string{}
+		}
+		state.P2Stage[threadID] = stage
+	})
+}
+
+func rememberedP2Stage(threadID string) string {
+	var stage string
+	withState(func(state *world) { stage = state.P2Stage[threadID] })
+	return stage
 }
 
 func recordP2ExecutionResult(authorizationID, code string) {

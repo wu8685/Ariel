@@ -37,7 +37,7 @@ func Test0152P2AuthorizationTurnApprovedWithoutClaimIsVisible(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := fixture.module.store.UpsertMessage(ctx, Message{ID: "authorization-card:" + auth.ID, AssistantID: fixture.id, Role: "assistant", Kind: "authorization", CardJSON: `{"cardState":"approved","authorizationId":"` + auth.ID + `"}`}); err != nil {
+	if err := fixture.module.store.UpsertMessage(ctx, Message{ID: "authorization-card:" + auth.ID, AssistantID: fixture.id, Role: "assistant", Kind: "authorization", CardJSON: `{"cardState":"approved","authorizationId":"` + auth.ID + `","repo":"owner/repo","pullRequest":27}`}); err != nil {
 		t.Fatal(err)
 	}
 	fixture.module.setPending(assistant, "authorization-turn", "source", "authorization-response", fixture.clock.Now(), false, "")
@@ -52,7 +52,7 @@ func Test0152P2AuthorizationTurnApprovedWithoutClaimIsVisible(t *testing.T) {
 		t.Fatalf("fallback changed authorization state: %+v err=%v", stored, err)
 	}
 	message, err := fixture.module.store.Message(ctx, fixture.id, "authorization-card:"+auth.ID)
-	if err != nil || !strings.Contains(message.Text, "已批准，未执行") || !strings.Contains(message.CardJSON, `"executionState":"not_executed"`) {
+	if err != nil || !strings.Contains(message.Text, "已批准，未执行") || !strings.Contains(message.CardJSON, `"executionState":"not_executed"`) || !strings.Contains(message.CardJSON, `"repo":"owner/repo"`) {
 		t.Fatalf("visible fallback=%+v err=%v", message, err)
 	}
 	if len(fixture.bridge.callsTo("puck.brain.turn.start")) != 0 {
