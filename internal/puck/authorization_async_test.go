@@ -3,6 +3,7 @@ package puck
 import (
 	"context"
 	"encoding/json"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -108,6 +109,7 @@ func Test0152P2OwnerDecisionTimeoutDoesNotCancelWake(t *testing.T) {
 }
 
 func Test0152P2CloseCancelsRootContextDelivery(t *testing.T) {
+	initialGoroutines := runtime.NumGoroutine()
 	bridge := &ownerDecisionBlockingBridge{fakeModuleBridge: &fakeModuleBridge{}, turnStarted: make(chan struct{}), releaseTurn: make(chan struct{}), turnReturned: make(chan struct{})}
 	clock := &fixtureWakeClock{at: time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)}
 	module, err := NewModuleWithClock(t.TempDir(), bridge, clock)
@@ -160,4 +162,5 @@ func Test0152P2CloseCancelsRootContextDelivery(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("root-context delivery goroutine remained active after shutdown")
 	}
+	waitFor(t, func() bool { return runtime.NumGoroutine() <= initialGoroutines })
 }
