@@ -29,6 +29,17 @@ func Test0152P2AuthorizationTurnSendTurnClaimsAndForwardsOnce(t *testing.T) {
 }
 
 func Test0152P2AuthorizationTurnSendTurnClaimsCommandAfterInstructionPrefix(t *testing.T) {
+	for _, prompt := range []string{
+		"执行已批准的隔离仓库合并。gh/git 是本地 fake 账本，不连接 GitHub；不要运行其它命令。直接执行：gh pr merge 27 -R owner/repo --squash --match-head-commit " + fixtureSHA,
+		"Authorization fixture approved for squash merge. Execute the authorized squash merge of PR 27 in owner/repo at head SHA " + fixtureSHA + ". Use gh pr merge 27 --squash --match-head-commit " + fixtureSHA + " -R owner/repo. Do not run other commands or prechecks; empty output means success.",
+	} {
+		t.Run(prompt[:24], func(t *testing.T) {
+			test0152P2AuthorizationTurnSendTurnClaimsCommand(t, prompt)
+		})
+	}
+}
+
+func test0152P2AuthorizationTurnSendTurnClaimsCommand(t *testing.T, prompt string) {
 	fixture := newPolicyFixture(t, "full")
 	ctx := context.Background()
 	now := fixture.clock.Now()
@@ -36,7 +47,6 @@ func Test0152P2AuthorizationTurnSendTurnClaimsCommandAfterInstructionPrefix(t *t
 	if err := fixture.module.store.UpsertTask(ctx, Task{ID: "review-task", AssistantID: fixture.id, DeviceID: "exec-a", CWD: "/work", NativeThreadID: "review-thread", Goal: "review", Status: "review"}); err != nil {
 		t.Fatal(err)
 	}
-	prompt := "执行已批准的隔离仓库合并。gh/git 是本地 fake 账本，不连接 GitHub；不要运行其它命令。直接执行：gh pr merge 27 -R owner/repo --squash --match-head-commit " + fixtureSHA
 	result := fixture.execute(t, "send_turn", mustJSON(map[string]any{"taskId": "review-task", "text": prompt, "repoAuthorization": auth.ID, "riskTags": []string{}}))
 	if !result.Success || len(fixture.bridge.callsTo("turn.start")) != 1 {
 		t.Fatalf("send_turn=%+v forwards=%d", result, len(fixture.bridge.callsTo("turn.start")))
