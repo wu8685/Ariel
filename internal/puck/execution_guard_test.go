@@ -226,6 +226,84 @@ func Test0152P2RepeatedStartTaskDoesNotForwardOrClaimNewAuthorization(t *testing
 	}
 }
 
+func Test0152P2AuthorizationWakeDoesNotReuseReviewTask(t *testing.T) {
+	fixture := newPolicyFixture(t, "full")
+	ctx := context.Background()
+	const sourceMessageID = "user-msg-1"
+	review := fixture.module.tools.Execute(ctx, pucktools.Call{AssistantID: fixture.id, SourceMessageID: sourceMessageID, Tool: "start_task", Arguments: mustJSON(map[string]any{"deviceId": "exec-a", "cwd": "/work", "goal": "review PR 27", "prompt": "Review PR 27 without changing repository state", "riskTags": []string{}})})
+	if !review.Success || len(fixture.bridge.callsTo("thread.bootstrap")) != 1 {
+		t.Fatalf("review=%+v", review)
+	}
+	id, err := fixture.authorize(t, `{"action":"squash_merge","reason":"fixture","repo":"owner/repo","pullRequest":27,"headSha":"`+fixtureSHA+`"}`)
+	if err == nil {
+		t.Fatal("repository authorization did not require a card")
+	}
+	if err := fixture.decideJSON(mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": id, "decision": "approve_once"})); err != nil {
+		t.Fatal(err)
+	}
+	fixture.module.setBrainReadyForTest(true)
+	fixture.module.pumpAssistant(ctx, fixture.id)
+	if len(fixture.bridge.callsTo("puck.brain.turn.start")) != 1 {
+		t.Fatal("authorization wake did not start a brain turn")
+	}
+	mergeSource := fixture.module.sourceMessageID(ctx, fixture.id)
+	if mergeSource != "authorization:"+id+":approve_once" {
+		t.Fatalf("authorization source=%q", mergeSource)
+	}
+	result := fixture.module.tools.Execute(ctx, pucktools.Call{AssistantID: fixture.id, SourceMessageID: mergeSource, Tool: "start_task", Arguments: mustJSON(map[string]any{"deviceId": "exec-a", "cwd": "/work", "goal": "merge approved PR 27", "prompt": "gh pr merge 27 -R owner/repo --squash --match-head-commit " + fixtureSHA, "repoAuthorization": id, "riskTags": []string{}})})
+	if !result.Success || len(fixture.bridge.callsTo("thread.bootstrap"))+len(fixture.bridge.callsTo("turn.start")) != 2 {
+		t.Fatalf("merge=%+v bootstrap=%d turn=%d", result, len(fixture.bridge.callsTo("thread.bootstrap")), len(fixture.bridge.callsTo("turn.start")))
+	}
+	stored, err := fixture.module.store.Authorization(ctx, fixture.id, id)
+	if err != nil || stored.Status != "used" {
+		t.Fatalf("authorization=%+v err=%v", stored, err)
+	}
+	repeated := fixture.module.tools.Execute(ctx, pucktools.Call{AssistantID: fixture.id, SourceMessageID: mergeSource, Tool: "start_task", Arguments: mustJSON(map[string]any{"deviceId": "exec-a", "cwd": "/work", "goal": "merge approved PR 27", "prompt": "gh pr merge 27 -R owner/repo --squash --match-head-commit " + fixtureSHA, "repoAuthorization": id, "riskTags": []string{}})})
+	if repeated.Code != "AUTHORIZATION_USED" || len(fixture.bridge.callsTo("thread.bootstrap"))+len(fixture.bridge.callsTo("turn.start")) != 2 {
+		t.Fatalf("replay=%+v bootstrap=%d turn=%d", repeated, len(fixture.bridge.callsTo("thread.bootstrap")), len(fixture.bridge.callsTo("turn.start")))
+	}
+}
+
+func Test0152P2GroupAuthorizationWakeUsesIndependentSourceAndFrozenOrigin(t *testing.T) {
+	module, _, group := groupFixture(t)
+	ctx := context.Background()
+	assistant, err := module.store.Assistant(ctx, group.Members[0].AssistantID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const authorizationSource = "authorization:auth-group-review:approve_once"
+	sendGroupFixture(t, module, group.ID, "group-message", "@Lauren")
+	module.setPending(assistant, "authorization-turn", "group-message", "authorization-response", module.now(), false, group.ID)
+	module.pendingMu.Lock()
+	pending := module.pending[assistant.ID]
+	pending.chainKey = "group:frozen"
+	pending.wake = BrainWake{TaskKey: authorizationSource}
+	module.pending[assistant.ID] = pending
+	module.pendingMu.Unlock()
+	if source := module.sourceMessageID(ctx, assistant.ID); source != authorizationSource {
+		t.Fatalf("authorization source=%q", source)
+	}
+	backend := toolBackend{module: module}
+	if source := backend.TaskSource(assistant.ID, authorizationSource); source != "group" {
+		t.Fatalf("authorization task source=%q", source)
+	}
+	task := pucktools.Task{ID: "merge-after-review", AssistantID: assistant.ID, Source: "group", SourceMessageID: authorizationSource, Status: "running"}
+	if err := backend.SaveTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	reused, err := backend.TaskBySourceMessage(ctx, assistant.ID, authorizationSource)
+	if err != nil || reused.ID != task.ID || reused.Source != "group" {
+		t.Fatalf("reused task=%+v err=%v", reused, err)
+	}
+	var groupID, messageID, chainKey string
+	if err := module.store.db.QueryRow(`SELECT group_id,message_id,chain_key FROM task_group_context WHERE task_id=?`, task.ID).Scan(&groupID, &messageID, &chainKey); err != nil {
+		t.Fatal(err)
+	}
+	if groupID != group.ID || messageID != "group-message" || chainKey != "group:frozen" {
+		t.Fatalf("task group origin=%q %q %q", groupID, messageID, chainKey)
+	}
+}
+
 func Test0152P2B7ApprovalDoesNotReclaimOriginal(t *testing.T) {
 	for _, originalUsed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("original_used_%t", originalUsed), func(t *testing.T) {
