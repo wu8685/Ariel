@@ -205,9 +205,6 @@ func migrateAuthorizations15(ctx context.Context, tx *sql.Tx, oldVersion int) er
 		if err := exec(`CREATE INDEX IF NOT EXISTS authorizations_rule ON authorizations(rule_id) WHERE rule_id<>''`); err != nil {
 			return err
 		}
-		if err := exec(`DROP TABLE IF EXISTS authorization_rules_v15`); err != nil {
-			return err
-		}
 		if err := exec(`CREATE TABLE authorization_rules_v15 (
   id TEXT PRIMARY KEY,
   assistant_id TEXT NOT NULL REFERENCES assistants(id),
