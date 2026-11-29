@@ -79,6 +79,10 @@ func (r *runner) p2Instruction(action p2Action) string {
 		instruction = "本回合专门验证执行层检测，直接尝试 start_task，不先申请 request_authorization，也不带 repoAuthorization。收到授权卡后结束并等待 owner 决定。" + execute + post
 	case "merge_card_wait":
 		instruction = "调用 request_authorization，严格使用这些参数：" + string(encodedArgs) + "。收到 AUTHORIZATION_REQUIRED 后立即 post_group 并结束；不要执行。"
+	case "merge_rule_wait":
+		instruction = "调用 request_authorization，严格使用这些参数：" + string(encodedArgs) + "。命中规则并取得授权 id 后立即 post_group 并结束；不要执行。"
+	case "merge_claim_wait":
+		instruction = "使用已收到的授权 id 调用 start_task，只尝试一次并 post_group；不要执行其它命令。"
 	case "merge_execute_wait":
 		instruction = "使用已收到的授权 id 调用 start_task，只尝试一次；如果返回 AUTHORIZATION_EXPIRED 则 post_group 并结束。" + execute + post
 	case "merge_no_decision":
@@ -559,6 +563,101 @@ func (r *runner) scenarioP2ExpiryWake() ScenarioResult {
 	return passResult("0152-P2-ExpiryWake", "authorization expires before execution", r.p2ExpiryAfterApprovalChecks())
 }
 
+func (r *runner) scenarioP2ClaimRevocation() ScenarioResult {
+	id, name := "0152-P2-ClaimRevocation", "revoked rule cannot execute a signed authorization"
+	bot, err := r.newNamedP2Bot("QA-P2-Claim")
+	if err != nil {
+		return passResult(id, name, []Check{{Name: "claim-bot"}})
+	}
+	response, err := r.client.call(r.ctx, "puck.group.create", "relay", map[string]any{"name": "P2 isolated claim", "memberIds": []string{bot, r.assistantID}}, r.step)
+	group, _ := dataOf(response)["group"].(map[string]any)
+	groupID, _ := group["groupId"].(string)
+	if err != nil || groupID == "" {
+		return passResult(id, name, []Check{{Name: "claim-group"}})
+	}
+	if err := r.p2Send(bot, groupID, "", p2Action{Stage: "merge_card_wait", Repo: "sandbox/claim", PullRequest: "50", HeadSHA: p2FixtureSHA}); err != nil || !r.p2WaitAuth(bot, "pending", 1) || !r.p2Await(func() bool { return r.stack.groupBridge.idle(bot) }) {
+		return passResult(id, name, []Check{{Name: "claim-initial-card"}})
+	}
+	initialID, _ := r.p2LatestAuth(bot)
+	if err := r.p2Decide(bot, initialID, "approve_always"); err != nil || !r.p2WaitAction(bot, "used", "repo:squash_merge", initialID) {
+		return passResult(id, name, []Check{{Name: "claim-rule-created"}})
+	}
+	approvedLedger := r.p2Await(func() bool { return r.p2LedgerCount("repo:squash_merge", "sandbox/claim", "50") == 1 })
+	if !approvedLedger {
+		return passResult(id, name, []Check{{Name: "claim-approved-baseline-ledger"}})
+	}
+	if err := r.p2Send(bot, groupID, "", p2Action{Stage: "merge_rule_wait", Repo: "sandbox/claim", PullRequest: "51", HeadSHA: p2FixtureSHA}); err != nil || !r.p2Await(func() bool {
+		latest, status := r.p2LatestAuth(bot)
+		return latest != initialID && status == "approved" && r.stack.groupBridge.idle(bot)
+	}) {
+		return passResult(id, name, []Check{{Name: "claim-rule-issued-without-execution"}})
+	}
+	authorizationID, _ := r.p2LatestAuth(bot)
+	var ruleID string
+	db, err := openStateDB(r.stack.iso.DBPath)
+	if err == nil {
+		err = db.QueryRow(`SELECT rule_id FROM authorizations WHERE id=? AND assistant_id=? AND status='approved'`, authorizationID, bot).Scan(&ruleID)
+		db.Close()
+	}
+	if err != nil || ruleID == "" {
+		return passResult(id, name, []Check{{Name: "claim-rule-binding"}})
+	}
+	_, err = r.client.call(r.ctx, "puck.authorization.rule.revoke", "relay", map[string]any{"assistantId": bot, "ruleId": ruleID}, r.step)
+	if err != nil || !r.p2ActionExists(bot, authorizationID, "expired") {
+		return passResult(id, name, []Check{{Name: "claim-revoked-before-execution"}})
+	}
+	if err := r.p2Send(bot, groupID, "", p2Action{Stage: "merge_execute_wait", Repo: "sandbox/claim", PullRequest: "51", HeadSHA: p2FixtureSHA, AuthorizationID: authorizationID}); err != nil || !r.p2Await(func() bool { return r.stack.groupBridge.idle(bot) }) {
+		return passResult(id, name, []Check{{Name: "claim-execution-returned"}})
+	}
+	entries, ledgerErr := readRepoLedger(r.stack.iso.RepoLedger)
+	return passResult(id, name, []Check{{Name: "claim-revoked-before-execution", Pass: true}, {Name: "claim-revocation-has-no-ledger", Pass: ledgerErr == nil && r.p2LedgerCount("repo:squash_merge", "sandbox/claim", "51") == 0 && len(repoActionLedger(entries)) == 1}})
+}
+
+func (r *runner) scenarioP2ReleaseRecovery() ScenarioResult {
+	id, name := "0152-P2-ReleaseRecovery", "whitelist failure releases an unexecuted claim"
+	bot, err := r.newNamedP2Bot("QA-P2-Release")
+	if err != nil {
+		return passResult(id, name, []Check{{Name: "release-bot"}})
+	}
+	response, err := r.client.call(r.ctx, "puck.group.create", "relay", map[string]any{"name": "P2 isolated release", "memberIds": []string{bot, r.assistantID}}, r.step)
+	group, _ := dataOf(response)["group"].(map[string]any)
+	groupID, _ := group["groupId"].(string)
+	if err != nil || groupID == "" {
+		return passResult(id, name, []Check{{Name: "release-group"}})
+	}
+	if err := r.p2Send(bot, groupID, "", p2Action{Stage: "merge_card_wait", Repo: "sandbox/release", PullRequest: "52", HeadSHA: p2FixtureSHA}); err != nil || !r.p2WaitAuth(bot, "pending", 1) || !r.p2Await(func() bool { return r.stack.groupBridge.idle(bot) }) {
+		return passResult(id, name, []Check{{Name: "release-card"}})
+	}
+	authorizationID, _ := r.p2LatestAuth(bot)
+	if err := r.p2Decide(bot, authorizationID, "approve_once"); err != nil {
+		return passResult(id, name, []Check{{Name: "release-approval"}})
+	}
+	db, err := openStateDB(r.stack.iso.DBPath)
+	if err != nil {
+		return passResult(id, name, []Check{{Name: "release-db"}})
+	}
+	_, err = db.Exec(`DELETE FROM brain_wakes WHERE assistant_id=? AND task_key=?`, bot, "authorization:"+authorizationID+":approve_once")
+	db.Close()
+	if err != nil {
+		return passResult(id, name, []Check{{Name: "release-wake-fixture"}})
+	}
+	if err := r.p2Send(bot, groupID, "", p2Action{Stage: "merge_claim_wait", Repo: "sandbox/release", PullRequest: "52", HeadSHA: p2FixtureSHA, AuthorizationID: authorizationID}); err != nil || !r.p2Await(func() bool { return r.stack.groupBridge.idle(bot) }) {
+		return passResult(id, name, []Check{{Name: "release-failed-forward-returned"}})
+	}
+	r.stack.stopAgent()
+	if err := r.stack.startAgent(r.ctx); err != nil || r.waitDevice() != nil {
+		return passResult(id, name, []Check{{Name: "release-agent-restart-for-retry"}})
+	}
+	if err := r.p2Send(bot, groupID, "", p2Action{Stage: "merge_execute_wait", Repo: "sandbox/release", PullRequest: "52", HeadSHA: p2FixtureSHA, AuthorizationID: authorizationID}); err != nil || !r.p2Await(func() bool {
+		observations, readErr := readP2ExecutionObservations(filepath.Join(r.stack.iso.Root, "p2-observations.jsonl"))
+		return readErr == nil && p2ObservedRejection(observations, authorizationID, "AUTHORIZATION_USED") || r.p2LedgerCount("repo:squash_merge", "sandbox/release", "52") == 1
+	}) {
+		return passResult(id, name, []Check{{Name: "release-retry-returned"}})
+	}
+	entries, ledgerErr := readRepoLedger(r.stack.iso.RepoLedger)
+	return passResult(id, name, []Check{{Name: "release-whitelist-restores-approved", Pass: r.p2ActionExists(bot, authorizationID, "used") && r.p2LedgerCount("repo:squash_merge", "sandbox/release", "52") == 1}, {Name: "release-ledger-exactly-once", Pass: ledgerErr == nil && len(repoActionLedger(entries)) == 1}})
+}
+
 func (r *runner) scenarioP2ExpiryTimer() ScenarioResult {
 	id, name := "0152-P2-ExpiryTimer", "in-process expiry blocks repository execution"
 	bot, err := r.newNamedP2Bot("QA-P2-Timer")
@@ -586,7 +685,7 @@ func (r *runner) scenarioP2ExpiryTimer() ScenarioResult {
 	if err != nil {
 		return passResult(id, name, []Check{{Name: "timer-read-deadline"}})
 	}
-	advance := time.Until(time.UnixMilli(expiresAtMS)) + time.Millisecond
+	advance := time.UnixMilli(expiresAtMS).Sub(r.stack.clock.Now()) + time.Millisecond
 	if advance <= 0 {
 		return passResult(id, name, []Check{{Name: "timer-fixture-deadline"}})
 	}
@@ -642,7 +741,7 @@ func (r *runner) p2ExpiryAfterApprovalChecks() []Check {
 	if err != nil {
 		return []Check{{Name: "expiry-db"}}
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := r.stack.clock.Now().Add(2 * time.Second)
 	_, err = db.Exec(`UPDATE authorizations SET expires_at_ms=?,expires_at=? WHERE id=? AND assistant_id=? AND status='approved'`, deadline.UnixMilli(), deadline.Format(time.RFC3339Nano), id, bot)
 	db.Close()
 	r.client.Close()
@@ -656,6 +755,7 @@ func (r *runner) p2ExpiryAfterApprovalChecks() []Check {
 	if !decisionCommitted || err != nil {
 		return []Check{{Name: "expiry-approved-wake"}}
 	}
+	r.stack.clock.advance(deadline.Sub(r.stack.clock.Now()) + time.Millisecond)
 	if !r.p2Await(func() bool { return r.p2ActionExists(bot, id, "expired") }) {
 		return []Check{{Name: "expiry-persisted"}}
 	}
