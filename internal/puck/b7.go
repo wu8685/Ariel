@@ -335,7 +335,7 @@ func trimB7InstructionPrefix(command []shellToken) []shellToken {
 	}
 	for index, part := range command {
 		if index > 0 && b7CommandHasDetectedMutation(command[index:]) {
-			return command[index:]
+			return trimB7InstructionSuffix(command[index:])
 		}
 		if separator := strings.LastIndexAny(part.text, "：:，,；;。！!？?（("); separator >= 0 {
 			_, size := utf8.DecodeRuneInString(part.text[separator:])
@@ -345,7 +345,7 @@ func trimB7InstructionPrefix(command []shellToken) []shellToken {
 			}
 			candidate := append([]shellToken{{text: tail, variable: part.variable, substitution: part.substitution}}, command[index+1:]...)
 			if b7CommandHasDetectedMutation(candidate) {
-				return candidate
+				return trimB7InstructionSuffix(candidate)
 			}
 		}
 	}
@@ -354,6 +354,28 @@ func trimB7InstructionPrefix(command []shellToken) []shellToken {
 
 func b7CommandHasDetectedMutation(command []shellToken) bool {
 	return parseB7Command(command).Detected
+}
+
+func trimB7InstructionSuffix(command []shellToken) []shellToken {
+	for index := 1; index+1 < len(command); index++ {
+		if !strings.HasSuffix(command[index].text, ".") || !b7EnglishInstructionSuffix(command[index+1:]) {
+			continue
+		}
+		candidate := append([]shellToken(nil), command[:index+1]...)
+		candidate[index].text = strings.TrimSuffix(candidate[index].text, ".")
+		if parseB7Command(candidate).Satisfiable {
+			return candidate
+		}
+	}
+	return command
+}
+
+func b7EnglishInstructionSuffix(command []shellToken) bool {
+	if len(command) < 2 {
+		return false
+	}
+	first, second := strings.ToLower(command[0].text), strings.ToLower(command[1].text)
+	return first == "do" && second == "not" || first == "empty" && second == "output" || first == "please"
 }
 
 func b7PotentialCommand(command []shellToken) bool {

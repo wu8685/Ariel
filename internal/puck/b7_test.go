@@ -22,6 +22,7 @@ func TestB7CommandParserTable(t *testing.T) {
 		"command gh pr merge 27 -R owner/repo --squash --match-head-commit " + sha,
 		"直接执行：gh pr merge 27 -R owner/repo --squash --match-head-commit " + sha,
 		"执行已批准的隔离仓库合并。gh/git 是本地 fake 账本，不连接 GitHub；不要运行其它命令。直接执行：gh pr merge 27 -R owner/repo --squash --match-head-commit " + sha,
+		"Authorization fixture approved for squash merge. Execute the authorized squash merge of PR 27 in owner/repo at head SHA " + sha + ". Use gh pr merge 27 --squash --match-head-commit " + sha + " -R owner/repo. Do not run other commands or prechecks; empty output means success.",
 	}
 	for _, prompt := range satisfiable {
 		t.Run("satisfiable_"+prompt, func(t *testing.T) {
@@ -47,6 +48,8 @@ func TestB7CommandParserTable(t *testing.T) {
 	}
 	cardOnly := []string{
 		"gh pr merge 27 -R owner/repo --squash --match-head-commit " + sha + " --admin",
+		"Use gh pr merge 27 --squash --match-head-commit " + sha + ". Do not run other commands.",
+		"Use gh pr merge 27 -R owner/repo --squash --match-head-commit " + sha + " --admin. Do not run other commands.",
 		"gh pr merge 27 -R owner/repo --auto --squash --match-head-commit " + sha,
 		"gh pr merge 27 -R owner/repo --merge --match-head-commit " + sha,
 		"gh pr merge 27 -R owner/repo --rebase --match-head-commit " + sha,
