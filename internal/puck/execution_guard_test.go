@@ -304,6 +304,43 @@ func Test0152P2GroupAuthorizationWakeUsesIndependentSourceAndFrozenOrigin(t *tes
 	}
 }
 
+func Test0152P2AuthorizationFromWakeRetainsFrozenGroupContext(t *testing.T) {
+	for _, issuedByRule := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rule_%t", issuedByRule), func(t *testing.T) {
+			module, _, group := groupFixture(t)
+			ctx := context.Background()
+			assistant, err := module.store.Assistant(ctx, group.Members[0].AssistantID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			module.setPending(assistant, "authorization-turn", "original-group-message", "authorization-response", module.now(), false, group.ID)
+			module.pendingMu.Lock()
+			pending := module.pending[assistant.ID]
+			pending.chainKey = "group:frozen"
+			pending.wake = BrainWake{TaskKey: "authorization:previous-approval:approve_once"}
+			module.pending[assistant.ID] = pending
+			module.pendingMu.Unlock()
+			if issuedByRule {
+				if _, err := module.store.UpsertAuthorizationRule(ctx, AuthorizationRule{AssistantID: assistant.ID, ActionType: "repo:create_tag", Repo: "owner/repo"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sourceID := module.sourceMessageID(ctx, assistant.ID)
+			id, err := (toolBackend{module: module}).Authorize(ctx, assistant.ID, pucktools.Action{Tool: "request_authorization", SourceMessageID: sourceID, Arguments: mustJSON(map[string]any{"action": "create_tag", "reason": "fixture", "repo": "owner/repo", "tag": "v1", "target": fixtureSHA})})
+			if issuedByRule && err != nil || !issuedByRule && !errors.Is(err, pucktools.ErrAuthorizationRequired) {
+				t.Fatalf("authorization result=%v", err)
+			}
+			auth, err := module.store.Authorization(ctx, assistant.ID, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if auth.SourceMessageID != pending.wake.TaskKey || auth.GroupID != group.ID || auth.ChainKey != "group:frozen" || auth.GroupMessageID != "original-group-message" {
+				t.Fatal("authorization from an authorization wake lost its original group and chain")
+			}
+		})
+	}
+}
+
 func Test0152P2B7ApprovalDoesNotReclaimOriginal(t *testing.T) {
 	for _, originalUsed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("original_used_%t", originalUsed), func(t *testing.T) {
