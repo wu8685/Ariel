@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wu8685/Ariel/cmd/puck-e2e/fakestate"
 	"github.com/wu8685/Ariel/internal/puck/toolcontract"
 )
 
@@ -1302,7 +1303,7 @@ func (r *runner) countMemory(text string) (int, error) {
 
 func (r *runner) fakeEnvelope() string {
 	var envelope string
-	body, err := os.ReadFile(os.Getenv("PUCK_E2E_FAKE_STATE"))
+	body, err := fakestate.ReadFile(os.Getenv("PUCK_E2E_FAKE_STATE"))
 	if err != nil {
 		return ""
 	}
@@ -1316,7 +1317,7 @@ func (r *runner) fakeEnvelope() string {
 }
 
 func (r *runner) fakeRecall(name string) map[string]any {
-	body, err := os.ReadFile(os.Getenv("PUCK_E2E_FAKE_STATE"))
+	body, err := fakestate.ReadFile(os.Getenv("PUCK_E2E_FAKE_STATE"))
 	if err != nil {
 		return nil
 	}
