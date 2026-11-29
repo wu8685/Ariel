@@ -308,13 +308,20 @@ func Test0152P2WakeWhileBrainOffline(t *testing.T) {
 func Test0152P2AuthorizationEnvelopeTemplate(t *testing.T) {
 	auth := Authorization{ID: "auth-envelope", Decision: "approve_once", ActionType: "repo:squash_merge", Repo: "owner/repo", PullRequest: 27, HeadSHA: fixtureSHA}
 	envelope := authorizationEnvelope(Assistant{ID: "assistant-a", ToolsetVersion: 15}, auth)
-	for _, required := range []string{auth.ID, "approve_once", auth.ActionType, auth.Repo, "27", "repoAuthorization"} {
+	command := "gh pr merge 27 -R owner/repo --squash --match-head-commit " + fixtureSHA
+	for _, required := range []string{auth.ID, "approve_once", auth.ActionType, auth.Repo, "27", "repoAuthorization", `"command":"` + command + `"`} {
 		if !strings.Contains(envelope, required) {
 			t.Errorf("envelope lacks %q", required)
 		}
 	}
 	if strings.Contains(envelope, "taskId") {
 		t.Fatal("authorization envelope contains taskId")
+	}
+	if envelope := authorizationEnvelope(Assistant{ID: "assistant-a", ToolsetVersion: 15}, Authorization{ID: "auth-rejected", Decision: "reject", ActionType: "repo:create_tag", Repo: "owner/repo", Tag: "v1", Target: fixtureSHA}); strings.Contains(envelope, `"command"`) {
+		t.Fatal("a rejected authorization offered an execution command")
+	}
+	if envelope := authorizationEnvelope(Assistant{ID: "assistant-a", ToolsetVersion: 14}, auth); strings.Contains(envelope, `"command"`) {
+		t.Fatal("toolset 14 received a repository command")
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -198,6 +199,18 @@ func authorizationEnvelope(assistant Assistant, auth Authorization) string {
 		instruction = "授权结果已返回。当前大脑还是工具集 14，请等待 Desktop Agent 升级到工具集 15 后再执行；直接执行合并或打 tag 仍会经过执行层卡片。"
 	} else if auth.Decision == "approve_once" || auth.Decision == "approve_always" {
 		instruction = "把该授权 id 填进执行调用的 repoAuthorization。拒绝或过期时不得执行，并向 Walk 说明。"
+		var command string
+		switch auth.ActionType {
+		case "repo:squash_merge":
+			command = fmt.Sprintf("gh pr merge %d -R %s --squash --match-head-commit %s", auth.PullRequest, auth.Repo, auth.HeadSHA)
+		case "repo:create_tag":
+			command = fmt.Sprintf("gh release create %s -R %s --target %s", auth.Tag, auth.Repo, auth.Target)
+		}
+		if command != "" {
+			card["command"] = command
+			encoded, _ = json.Marshal(card)
+			instruction = "执行调用的 prompt/text 必须原样使用 card.command，不得改写或省略参数；把该授权 id 填进 repoAuthorization。拒绝或过期时不得执行，并向 Walk 说明。"
+		}
 	}
 	return "PUCK_ENVELOPE assistant=" + assistant.ID + " nonce=" + newUUID() + " kind=authorization\n" + string(encoded) + "\n" + instruction + "\n" + envelopeContext(assistant)
 }

@@ -771,8 +771,21 @@ func (r *runner) scenarioP2ReleaseRecovery() ScenarioResult {
 	}) {
 		return passResult(id, name, []Check{{Name: "release-retry-returned"}})
 	}
+	unknownLedger := 0
+	if r.p2Send(bot, groupID, "", p2Action{Stage: "merge_rule_wait", Repo: "sandbox/release-unknown", PullRequest: "53", HeadSHA: p2FixtureSHA}) == nil {
+		unknownID, _ := r.p2LatestAuth(bot)
+		r.stack.groupBridge.injectExecutionFault(bot, "OUTCOME_UNKNOWN", true)
+		if unknownID != "" && r.p2Send(bot, groupID, "", p2Action{Stage: "merge_claim_wait", Repo: "sandbox/release-unknown", PullRequest: "53", HeadSHA: p2FixtureSHA, AuthorizationID: unknownID}) == nil && r.p2Await(func() bool {
+			return r.stack.groupBridge.idle(bot) && r.stack.groupBridge.observedP2Result(bot, unknownID, "OUTCOME_UNKNOWN")
+		}) && r.p2Send(bot, groupID, "", p2Action{Stage: "merge_execute_wait", Repo: "sandbox/release-unknown", PullRequest: "53", HeadSHA: p2FixtureSHA, AuthorizationID: unknownID}) == nil {
+			r.p2Await(func() bool {
+				return r.stack.groupBridge.observedP2Result(bot, unknownID, "AUTHORIZATION_USED") || r.p2LedgerCount("repo:squash_merge", "sandbox/release-unknown", "53") == 2
+			})
+			unknownLedger = r.p2LedgerCount("repo:squash_merge", "sandbox/release-unknown", "53")
+		}
+	}
 	entries, ledgerErr := readRepoLedger(r.stack.iso.RepoLedger)
-	return passResult(id, name, []Check{{Name: "release-whitelist-restores-approved", Pass: releasedWithoutLedger}, {Name: "release-ledger-exactly-once", Pass: ledgerErr == nil && r.p2LedgerCount("repo:squash_merge", "sandbox/release", "52") == 1 && len(repoActionLedger(entries)) == before+1}})
+	return passResult(id, name, []Check{{Name: "release-whitelist-restores-approved", Pass: releasedWithoutLedger}, {Name: "release-ledger-exactly-once", Pass: ledgerErr == nil && r.p2LedgerCount("repo:squash_merge", "sandbox/release", "52") == 1 && len(repoActionLedger(entries)) == before+2}, {Name: "release-unknown-keeps-used", Pass: unknownLedger == 1}})
 }
 
 func (r *runner) scenarioP2ExpiryTimer() ScenarioResult {
