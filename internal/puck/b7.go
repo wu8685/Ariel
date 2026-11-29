@@ -333,6 +333,9 @@ func trimB7InstructionPrefix(command []shellToken) []shellToken {
 	if parseB7Command(command).Detected {
 		return command
 	}
+	if commandIntroducerDisallowsTrimming(command) {
+		return command
+	}
 	for index, part := range command {
 		if index > 0 && b7CommandHasDetectedMutation(command[index:]) {
 			return trimB7InstructionSuffix(command[index:])
@@ -350,6 +353,19 @@ func trimB7InstructionPrefix(command []shellToken) []shellToken {
 		}
 	}
 	return command
+}
+
+func commandIntroducerDisallowsTrimming(command []shellToken) bool {
+	if len(command) == 0 {
+		return false
+	}
+	switch command[0].text {
+	case "echo", "printf", "print", "cat":
+		return true
+	case "bash", "sh":
+		return len(command) >= 2 && command[1].text == "-c"
+	}
+	return false
 }
 
 func b7CommandHasDetectedMutation(command []shellToken) bool {

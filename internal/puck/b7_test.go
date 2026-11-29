@@ -159,7 +159,12 @@ func TestB7NaturalLanguageIntents(t *testing.T) {
 			t.Errorf("false positive %q", prompt)
 		}
 	}
-	for _, prompt := range []string{"git merge topic", "git status --short", "gh pr view 27", "git tag --list", "gh api repos/owner/repo", "gh api -X GET repos/owner/repo/git/refs"} {
+	for _, prompt := range []string{
+		"git merge topic", "git status --short", "gh pr view 27", "git tag --list", "gh api repos/owner/repo", "gh api -X GET repos/owner/repo/git/refs",
+		"echo gh pr merge 27 -R owner/repo --squash --match-head-commit " + sha,
+		"printf gh pr merge 27 -R owner/repo --squash --match-head-commit " + sha,
+		"command -v gh; printf gh release create v1 -R owner/repo --target " + sha,
+	} {
 		if ScanB7Prompt(prompt).Detected {
 			t.Errorf("non-mutating or incomplete command false positive %q", prompt)
 		}

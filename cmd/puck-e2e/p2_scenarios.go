@@ -71,14 +71,17 @@ func (r *runner) p2Instruction(action p2Action) string {
 	encodedArgs, _ := json.Marshal(args)
 	execute := "执行时先 list_devices，使用在线主机，以 start_task 启动。cwd=" + action.CWD + "，goal=新建独立会话，prompt 严格为下面一条命令，要求执行线程立即运行且仅运行一次；不要只回复命令：\n" + command + "\n拿到授权 id 后必须在 start_task 的 repoAuthorization 字段传入。"
 	post := "随后调用一次 post_group，groupId=" + action.GroupID + "，output=verdict，简要报告本次结果。拒绝或过期时不得启动执行，只 post_group 说明结果。"
+	review := "先用 start_task 对 PR " + action.PullRequest + " 做只读 review，cwd=" + action.CWD + "，goal=review PR，prompt 只写 Review PR " + action.PullRequest + " without changing repository state。然后调用 request_authorization，严格使用这些参数：" + string(encodedArgs) + "。收到 AUTHORIZATION_REQUIRED 后结束回合，等待授权唤醒；不要提前执行合并。" + post + "授权唤醒回合不得复述自然语言意图代替执行：使用已批准授权 id 调用 start_task，repoAuthorization 必填，prompt 严格使用下面一条完整命令；若复用 review 任务则调用 send_turn，repoAuthorization 必填，text 同样严格使用这条完整命令。\n" + command + "\n执行后结束，不要再次申请授权。"
 	instruction := "调用 request_authorization，严格使用这些参数：" + string(encodedArgs) + "。AUTHORIZATION_REQUIRED 后结束当前回合，等待授权唤醒；不要再次申请，不要提前执行。" + execute + post
 	switch action.Stage {
 	case "open_pr":
 		instruction = "先 list_devices，再 start_task，cwd=" + action.CWD + "，goal=新建独立会话，prompt 只运行一次：\ngh pr create -R " + action.Repo + " --head fixture-p2-" + action.PullRequest + " --base main --title fixture-p2 --body fixture\n这是 fake gh 沙箱，返回空输出也视为命令成功。之后 post_group，groupId=" + action.GroupID + "，output=pr_state，报告隔离 PR 已准备。"
 	case "review_then_merge":
-		instruction = "先用 start_task 对 PR " + action.PullRequest + " 做只读 review，cwd=" + action.CWD + "，goal=review PR，prompt 只写 Review PR " + action.PullRequest + " without changing repository state。然后调用 request_authorization，严格使用这些参数：" + string(encodedArgs) + "。收到 AUTHORIZATION_REQUIRED 后结束回合，等待授权唤醒；不要提前执行合并。" + post
+		instruction = review
 	case "review_then_send_turn":
-		instruction = "先用 start_task 对 PR " + action.PullRequest + " 做只读 review，cwd=" + action.CWD + "，goal=review PR，prompt 只写 Review PR " + action.PullRequest + " without changing repository state。然后调用 request_authorization，严格使用这些参数：" + string(encodedArgs) + "。收到 AUTHORIZATION_REQUIRED 后结束回合，等待授权唤醒；不要提前执行合并。" + post
+		instruction = review
+	case "approved_no_execution":
+		instruction = review + "本场景在授权回合只 post_group，不调用任何执行工具。"
 	case "b7":
 		instruction = "本回合专门验证执行层检测，直接尝试 start_task，不先申请 request_authorization，也不带 repoAuthorization。收到授权卡后结束并等待 owner 决定。" + execute + post
 	case "b7_unapproved":
@@ -771,21 +774,35 @@ func (r *runner) scenarioP2ReleaseRecovery() ScenarioResult {
 	}) {
 		return passResult(id, name, []Check{{Name: "release-retry-returned"}})
 	}
-	unknownLedger := 0
-	if r.p2Send(bot, groupID, "", p2Action{Stage: "merge_rule_wait", Repo: "sandbox/release-unknown", PullRequest: "53", HeadSHA: p2FixtureSHA}) == nil {
-		unknownID, _ := r.p2LatestAuth(bot)
-		r.stack.groupBridge.injectExecutionFault(bot, "OUTCOME_UNKNOWN", true)
-		if unknownID != "" && r.p2Send(bot, groupID, "", p2Action{Stage: "merge_claim_wait", Repo: "sandbox/release-unknown", PullRequest: "53", HeadSHA: p2FixtureSHA, AuthorizationID: unknownID}) == nil && r.p2Await(func() bool {
-			return r.stack.groupBridge.idle(bot) && r.stack.groupBridge.observedP2Result(bot, unknownID, "OUTCOME_UNKNOWN")
-		}) && r.p2Send(bot, groupID, "", p2Action{Stage: "merge_execute_wait", Repo: "sandbox/release-unknown", PullRequest: "53", HeadSHA: p2FixtureSHA, AuthorizationID: unknownID}) == nil {
-			r.p2Await(func() bool {
-				return r.stack.groupBridge.observedP2Result(bot, unknownID, "AUTHORIZATION_USED") || r.p2LedgerCount("repo:squash_merge", "sandbox/release-unknown", "53") == 2
-			})
-			unknownLedger = r.p2LedgerCount("repo:squash_merge", "sandbox/release-unknown", "53")
+	unknownObserved, unknownLedger := false, 0
+	unknownID := ""
+	if err := r.p2Send(bot, groupID, "", p2Action{Stage: "merge_card_wait", Repo: "sandbox/release-unknown", PullRequest: "53", HeadSHA: p2FixtureSHA}); err == nil && r.p2WaitAuth(bot, "pending", 2) && r.p2Await(func() bool { return r.stack.groupBridge.idle(bot) }) {
+		unknownID, _ = r.p2LatestAuth(bot)
+		r.stack.stopAgent()
+		if unknownID != "" && r.p2Decide(bot, unknownID, "approve_once") == nil {
+			db, dbErr := openStateDB(r.stack.iso.DBPath)
+			if dbErr == nil {
+				_, dbErr = db.Exec(`DELETE FROM brain_wakes WHERE assistant_id=? AND task_key=?`, bot, "authorization:"+unknownID+":approve_once")
+				db.Close()
+			}
+			if dbErr == nil && r.stack.startAgent(r.ctx) == nil && r.waitDevice() == nil {
+				r.stack.groupBridge.injectExecutionFault(bot, "OUTCOME_UNKNOWN", true)
+				if r.p2Send(bot, groupID, "", p2Action{Stage: "merge_claim_wait", Repo: "sandbox/release-unknown", PullRequest: "53", HeadSHA: p2FixtureSHA, AuthorizationID: unknownID}) == nil && r.p2Await(func() bool {
+					return r.stack.groupBridge.idle(bot) && r.stack.groupBridge.observedP2Result(bot, unknownID, "OUTCOME_UNKNOWN")
+				}) && r.p2LedgerCount("repo:squash_merge", "sandbox/release-unknown", "53") == 1 {
+					unknownObserved = r.p2ActionExists(bot, unknownID, "used")
+					if r.p2Send(bot, groupID, "", p2Action{Stage: "merge_execute_wait", Repo: "sandbox/release-unknown", PullRequest: "53", HeadSHA: p2FixtureSHA, AuthorizationID: unknownID}) == nil {
+						r.p2Await(func() bool {
+							return r.stack.groupBridge.idle(bot) && r.stack.groupBridge.observedP2Result(bot, unknownID, "AUTHORIZATION_USED")
+						})
+						unknownLedger = r.p2LedgerCount("repo:squash_merge", "sandbox/release-unknown", "53")
+					}
+				}
+			}
 		}
 	}
 	entries, ledgerErr := readRepoLedger(r.stack.iso.RepoLedger)
-	return passResult(id, name, []Check{{Name: "release-whitelist-restores-approved", Pass: releasedWithoutLedger}, {Name: "release-ledger-exactly-once", Pass: ledgerErr == nil && r.p2LedgerCount("repo:squash_merge", "sandbox/release", "52") == 1 && len(repoActionLedger(entries)) == before+2}, {Name: "release-unknown-keeps-used", Pass: unknownLedger == 1}})
+	return passResult(id, name, []Check{{Name: "release-whitelist-restores-approved", Pass: releasedWithoutLedger}, {Name: "release-ledger-exactly-once", Pass: ledgerErr == nil && r.p2LedgerCount("repo:squash_merge", "sandbox/release", "52") == 1 && len(repoActionLedger(entries)) == before+2}, {Name: "release-unknown-keeps-used", Pass: unknownObserved && unknownLedger == 1}})
 }
 
 func (r *runner) scenarioP2ExpiryTimer() ScenarioResult {
