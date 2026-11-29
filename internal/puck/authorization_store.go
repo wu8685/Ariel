@@ -65,15 +65,3 @@ func (s *Store) ReleaseAuthorization(ctx context.Context, assistantID, authoriza
 	s.markChanged()
 	return nil
 }
-
-func (s *Store) ExpireAuthorization(ctx context.Context, assistantID, authorizationID string, now time.Time, reason string) error {
-	result, err := s.db.ExecContext(ctx, `UPDATE authorizations SET status='expired',decision='expired',decided_at=? WHERE id=? AND assistant_id=? AND status IN ('pending','approved') AND expires_at_ms<=?`, nowText(now), authorizationID, assistantID, now.UnixMilli())
-	if err != nil {
-		return err
-	}
-	if affected, _ := result.RowsAffected(); affected != 1 {
-		return ErrAuthorizationConsumed
-	}
-	s.markChanged()
-	return nil
-}
