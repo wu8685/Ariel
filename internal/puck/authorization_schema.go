@@ -228,9 +228,6 @@ func migrateAuthorizations15(ctx context.Context, tx *sql.Tx, oldVersion int) er
 		if err := exec(`ALTER TABLE authorization_rules_v15 RENAME TO authorization_rules`); err != nil {
 			return err
 		}
-		if err := exec(`DROP INDEX IF EXISTS authorization_rules_assistant`); err != nil {
-			return err
-		}
 		if err := exec(`CREATE INDEX authorization_rules_assistant ON authorization_rules(assistant_id, created_at)`); err != nil {
 			return err
 		}
