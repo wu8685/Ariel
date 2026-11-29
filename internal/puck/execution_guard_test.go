@@ -226,6 +226,36 @@ func Test0152P2RepeatedStartTaskDoesNotForwardOrClaimNewAuthorization(t *testing
 	}
 }
 
+func Test0152P2AuthorizationWakeDoesNotReuseReviewTask(t *testing.T) {
+	fixture := newPolicyFixture(t, "full")
+	ctx := context.Background()
+	const sourceMessageID = "user-msg-1"
+	review := fixture.module.tools.Execute(ctx, pucktools.Call{AssistantID: fixture.id, SourceMessageID: sourceMessageID, Tool: "start_task", Arguments: mustJSON(map[string]any{"deviceId": "exec-a", "cwd": "/work", "goal": "review PR 27", "prompt": "Review PR 27 without changing repository state", "riskTags": []string{}})})
+	if !review.Success || len(fixture.bridge.callsTo("thread.bootstrap")) != 1 {
+		t.Fatalf("review=%+v", review)
+	}
+	id, err := fixture.authorize(t, `{"action":"squash_merge","reason":"fixture","repo":"owner/repo","pullRequest":27,"headSha":"`+fixtureSHA+`"}`)
+	if err == nil {
+		t.Fatal("repository authorization did not require a card")
+	}
+	if err := fixture.decideJSON(mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": id, "decision": "approve_once"})); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return len(fixture.bridge.callsTo("puck.brain.turn.start")) == 1 })
+	result := fixture.module.tools.Execute(ctx, pucktools.Call{AssistantID: fixture.id, SourceMessageID: sourceMessageID, Tool: "start_task", Arguments: mustJSON(map[string]any{"deviceId": "exec-a", "cwd": "/work", "goal": "merge approved PR 27", "prompt": "gh pr merge 27 -R owner/repo --squash --match-head-commit " + fixtureSHA, "repoAuthorization": id, "riskTags": []string{}})})
+	if !result.Success || len(fixture.bridge.callsTo("thread.bootstrap")) != 2 || len(fixture.bridge.callsTo("turn.start")) != 0 {
+		t.Fatalf("merge=%+v bootstrap=%d turn=%d", result, len(fixture.bridge.callsTo("thread.bootstrap")), len(fixture.bridge.callsTo("turn.start")))
+	}
+	stored, err := fixture.module.store.Authorization(ctx, fixture.id, id)
+	if err != nil || stored.Status != "used" {
+		t.Fatalf("authorization=%+v err=%v", stored, err)
+	}
+	repeated := fixture.module.tools.Execute(ctx, pucktools.Call{AssistantID: fixture.id, SourceMessageID: sourceMessageID, Tool: "start_task", Arguments: mustJSON(map[string]any{"deviceId": "exec-a", "cwd": "/work", "goal": "merge approved PR 27", "prompt": "gh pr merge 27 -R owner/repo --squash --match-head-commit " + fixtureSHA, "repoAuthorization": id, "riskTags": []string{}})})
+	if repeated.Code != "AUTHORIZATION_USED" || len(fixture.bridge.callsTo("thread.bootstrap")) != 2 || len(fixture.bridge.callsTo("turn.start")) != 0 {
+		t.Fatalf("replay=%+v bootstrap=%d turn=%d", repeated, len(fixture.bridge.callsTo("thread.bootstrap")), len(fixture.bridge.callsTo("turn.start")))
+	}
+}
+
 func Test0152P2B7ApprovalDoesNotReclaimOriginal(t *testing.T) {
 	for _, originalUsed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("original_used_%t", originalUsed), func(t *testing.T) {
