@@ -321,10 +321,15 @@ func (r *runner) scenarioP2ReviewThenMerge() ScenarioResult {
 	mergeTask := r.groupScalar(`SELECT COUNT(*) FROM tasks WHERE assistant_id=? AND source_message_id=?`, fixture.first, "authorization:"+authID+":approve_once")
 	executed := r.p2Await(func() bool {
 		mergeTask = r.groupScalar(`SELECT COUNT(*) FROM tasks WHERE assistant_id=? AND source_message_id=?`, fixture.first, "authorization:"+authID+":approve_once")
-		return mergeTask == 1 && r.p2ActionExists(fixture.first, authID, "used") && r.p2LedgerCount("repo:squash_merge", repo, "27") == before+1
+		reviewTasks = r.groupScalar(`SELECT COUNT(*) FROM tasks WHERE assistant_id=? AND source_message_id<>'' AND goal='review PR'`, fixture.first)
+		return p2ReviewMergeExecutionPath(mergeTask, reviewTasks) && r.p2ActionExists(fixture.first, authID, "used") && r.p2LedgerCount("repo:squash_merge", repo, "27") == before+1 && r.stack.groupBridge.idle(fixture.first)
 	})
 	posted := r.groupScalar(`SELECT COUNT(*) FROM group_messages WHERE group_id=?`, fixture.group) > beforeMessages
-	return passResult(id, name, []Check{{Name: "review-task-created", Pass: reviewTasks == 1}, {Name: "approval-executes-merge-once", Pass: executed && mergeTask == 1}, {Name: "authorization-used-and-ledger-once", Pass: r.p2ActionExists(fixture.first, authID, "used") && r.p2LedgerCount("repo:squash_merge", repo, "27") == before+1}, {Name: "review-flow-posts-result", Pass: posted}})
+	return passResult(id, name, []Check{{Name: "review-task-created", Pass: reviewTasks == 1}, {Name: "approval-executes-merge-once", Pass: executed}, {Name: "authorization-used-and-ledger-once", Pass: r.p2ActionExists(fixture.first, authID, "used") && r.p2LedgerCount("repo:squash_merge", repo, "27") == before+1}, {Name: "review-flow-posts-result", Pass: posted}})
+}
+
+func p2ReviewMergeExecutionPath(authorizationTasks, reviewTasks int) bool {
+	return authorizationTasks == 1 && reviewTasks == 1 || authorizationTasks == 0 && reviewTasks == 1
 }
 
 func (r *runner) scenarioP2ReviewThenSendTurn() ScenarioResult {

@@ -398,6 +398,43 @@ func Test0152P2ExpiryTimerPersistsAcrossRestart(t *testing.T) {
 	})
 }
 
+func Test0152P2ExpiryTimerAlarmExpiresWithoutRestart(t *testing.T) {
+	clock := &fixtureWakeClock{at: time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)}
+	module, err := NewModuleWithClock(t.TempDir(), &fakeModuleBridge{}, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer module.Close()
+	module.setBrainReadyForTest(false)
+	ctx := context.Background()
+	if err := module.store.CreateAssistant(ctx, Assistant{ID: "assistant-a", Name: "Helper", BrainDeviceID: "brain-a", BrainCWD: "/brain", ToolsetVersion: 15, Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	service := NewAuthorizationService(module.store)
+	service.now = clock.Now
+	earlier, err := service.Request(ctx, "assistant-a", FrozenAction{Tool: "request_authorization", ActionType: "request_authorization:deploy", Arguments: []byte(`{}`)}, []string{"B5"}, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	later, err := service.Request(ctx, "assistant-a", FrozenAction{Tool: "request_authorization", ActionType: "request_authorization:deploy_other", Arguments: []byte(`{}`)}, []string{"B5"}, 30*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	module.rearmAuthorizationExpiry()
+	clock.advance(earlier.ExpiresAt)
+	waitFor(t, func() bool {
+		stored, _ := module.store.Authorization(ctx, "assistant-a", earlier.ID)
+		return stored.Status == "expired"
+	})
+	stored, err := module.store.Authorization(ctx, "assistant-a", later.ID)
+	if err != nil || stored.Status != "pending" {
+		t.Fatalf("later authorization=%+v err=%v", stored, err)
+	}
+	if _, err := module.store.BrainWakeByTask(ctx, "assistant-a", "authorization:"+earlier.ID+":expired"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func Test0152P2ApproveVsExpireRace(t *testing.T) {
 	fixture, id := pendingDecisionFixture(t, "approve_once")
 	fixture.module.setBrainReadyForTest(false)
