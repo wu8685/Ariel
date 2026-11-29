@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -130,5 +131,70 @@ func TestP2ClaimFixtureKeepsExplicitAuthorization(t *testing.T) {
 	}
 	if json.Unmarshal(body, &observed) != nil || observed.AuthorizationID != "auth-explicit" || observed.Code != "DEVICE_OFFLINE" {
 		t.Fatal("claim observation lost the explicit authorization or error code")
+	}
+}
+
+func TestP2AuthorizationFixtureSelectsRequestedTurnBehavior(t *testing.T) {
+	for _, fixture := range []struct{ stage, envelope string }{{"review_then_send_turn", `PUCK_ENVELOPE kind=authorization
+{"source":"authorization","authorizationId":"auth-send","decision":"approve_once","actionType":"repo:squash_merge"}
+review_then_send_turn`}, {"approved_no_execution", `PUCK_ENVELOPE kind=authorization
+{"source":"authorization","authorizationId":"auth-wait","decision":"approve_once","actionType":"repo:squash_merge"}
+approved_no_execution`}} {
+		t.Run(fixture.stage, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("PUCK_E2E_FAKE_STATE", filepath.Join(root, "state.json"))
+			rememberTask("review-task")
+			rememberP2Stage("brain", fixture.stage)
+			shared := &rpcState{pending: map[string]chan message{}, turns: map[string]chan struct{}{}}
+			stop := make(chan struct{})
+			reader, writer, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			instance := &rpc{out: writer, writeMu: &sync.Mutex{}, shared: shared, stop: stop, turnID: "turn-fixture"}
+			done := make(chan struct{})
+			go func() {
+				instance.playRepoAction("brain", fixture.envelope)
+				_ = writer.Close()
+				close(done)
+			}()
+			tools := []string{}
+			scanner := bufio.NewScanner(reader)
+			for scanner.Scan() {
+				var request message
+				if json.Unmarshal(scanner.Bytes(), &request) != nil {
+					continue
+				}
+				var id string
+				_ = json.Unmarshal(request.ID, &id)
+				shared.mu.Lock()
+				waiting := shared.pending[id]
+				shared.mu.Unlock()
+				if waiting == nil {
+					continue
+				}
+				var params struct{ Tool string }
+				_ = json.Unmarshal(request.Params, &params)
+				tools = append(tools, params.Tool)
+				result, _ := json.Marshal(map[string]any{"contentItems": []map[string]any{{"text": `{"success":true}`}}})
+				waiting <- message{Result: result}
+			}
+			close(stop)
+			<-done
+			if err := scanner.Err(); err != nil {
+				t.Fatal(err)
+			}
+			joined := strings.Join(tools, ",")
+			if strings.Contains(joined, "start_task") {
+				t.Fatalf("authorization turn created an unexpected task: %v", tools)
+			}
+			if fixture.stage == "review_then_send_turn" && !strings.Contains(joined, "send_turn") {
+				t.Fatalf("send_turn behavior missing: %v", tools)
+			}
+			if fixture.stage == "approved_no_execution" && strings.Contains(joined, "send_turn") {
+				t.Fatalf("unclaimed fixture executed a turn: %v", tools)
+			}
+		})
 	}
 }
