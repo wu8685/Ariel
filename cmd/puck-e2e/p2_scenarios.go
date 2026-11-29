@@ -1077,6 +1077,9 @@ func buildP2RelayAt(root, revision string) (string, error) {
 	archive := filepath.Join(root, "baseline-"+revision+".tar")
 	command := exec.Command("git", "archive", "--output", archive, revision)
 	command.Dir = moduleRoot()
+	if err := isolateRepositoryCommand(command, root, "/usr/bin:/bin:/usr/sbin:/sbin", ""); err != nil {
+		return "", err
+	}
 	if err := command.Run(); err != nil {
 		return "", err
 	}

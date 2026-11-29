@@ -122,3 +122,53 @@ func TestRepositoryPreflightRequiresFakeToolsAndLocalRemotes(t *testing.T) {
 		t.Fatalf("external remote accepted: %+v err=%v", result, err)
 	}
 }
+
+func TestHarnessGitCommandsIsolateCredentialEnvironment(t *testing.T) {
+	root := t.TempDir()
+	iso := layout(filepath.Join(root, "state"), "/bin/true", "not-used")
+	if err := prepareTree(iso); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prepareRepoTools(iso); err != nil {
+		t.Fatal(err)
+	}
+	probe := filepath.Join(iso.Root, "command-environment-checks")
+	git := filepath.Join(iso.ToolBinDir, "git")
+	if err := os.Remove(git); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\n" +
+		"safe=true\n" +
+		"[ -z \"${GH_TOKEN:-}\" ] && [ -z \"${GITHUB_TOKEN:-}\" ] || safe=false\n" +
+		"[ \"$HOME\" = " + shellSingleQuote(iso.Root) + " ] || safe=false\n" +
+		"[ \"${CODEX_HOME:-}\" = " + shellSingleQuote(iso.Root) + " ] || safe=false\n" +
+		"[ \"${GH_CONFIG_DIR:-}\" = " + shellSingleQuote(filepath.Join(iso.Root, "empty-gh-config")) + " ] || safe=false\n" +
+		"printf '%s\\n' \"$safe\" >> " + shellSingleQuote(probe) + "\n"
+	if err := os.WriteFile(git, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", iso.ToolBinDir+":/usr/bin:/bin:/usr/sbin:/sbin")
+	t.Setenv("GH_TOKEN", "fixture-only")
+	t.Setenv("GITHUB_TOKEN", "fixture-only")
+	t.Setenv("HOME", root)
+	t.Setenv("CODEX_HOME", root)
+	t.Setenv("GH_CONFIG_DIR", root)
+	if err := prepareLocalRepositoryRemotes(iso); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(probe)
+	if err != nil || string(before) != strings.Repeat("true\n", 8) {
+		t.Fatal("harness git commands did not all use the isolated credential environment")
+	}
+	result, err := checkRepositoryPreflight(context.Background(), iso, iso.ToolBinDir+":/usr/bin:/bin:/usr/sbin:/sbin")
+	if err != nil || !result.CredentialsEmpty || !result.ToolsIsolated || !result.RemotesLocal {
+		t.Fatalf("isolated command preflight failed: %+v", result)
+	}
+	after, err := os.ReadFile(probe)
+	if err != nil || string(after) != strings.Repeat("true\n", 10) {
+		t.Fatal("preflight git commands did not use the isolated credential environment")
+	}
+	if os.Getenv("GH_TOKEN") != "fixture-only" || os.Getenv("HOME") != root || os.Getenv("CODEX_HOME") != root {
+		t.Fatal("command isolation changed the parent model environment")
+	}
+}
