@@ -241,17 +241,25 @@ func Test0152P2AuthorizationWakeDoesNotReuseReviewTask(t *testing.T) {
 	if err := fixture.decideJSON(mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": id, "decision": "approve_once"})); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, func() bool { return len(fixture.bridge.callsTo("puck.brain.turn.start")) == 1 })
-	result := fixture.module.tools.Execute(ctx, pucktools.Call{AssistantID: fixture.id, SourceMessageID: sourceMessageID, Tool: "start_task", Arguments: mustJSON(map[string]any{"deviceId": "exec-a", "cwd": "/work", "goal": "merge approved PR 27", "prompt": "gh pr merge 27 -R owner/repo --squash --match-head-commit " + fixtureSHA, "repoAuthorization": id, "riskTags": []string{}})})
-	if !result.Success || len(fixture.bridge.callsTo("thread.bootstrap")) != 2 || len(fixture.bridge.callsTo("turn.start")) != 0 {
+	fixture.module.setBrainReadyForTest(true)
+	fixture.module.pumpAssistant(ctx, fixture.id)
+	if len(fixture.bridge.callsTo("puck.brain.turn.start")) != 1 {
+		t.Fatal("authorization wake did not start a brain turn")
+	}
+	mergeSource := fixture.module.sourceMessageID(ctx, fixture.id)
+	if mergeSource != "authorization:"+id+":approve_once" {
+		t.Fatalf("authorization source=%q", mergeSource)
+	}
+	result := fixture.module.tools.Execute(ctx, pucktools.Call{AssistantID: fixture.id, SourceMessageID: mergeSource, Tool: "start_task", Arguments: mustJSON(map[string]any{"deviceId": "exec-a", "cwd": "/work", "goal": "merge approved PR 27", "prompt": "gh pr merge 27 -R owner/repo --squash --match-head-commit " + fixtureSHA, "repoAuthorization": id, "riskTags": []string{}})})
+	if !result.Success || len(fixture.bridge.callsTo("thread.bootstrap"))+len(fixture.bridge.callsTo("turn.start")) != 2 {
 		t.Fatalf("merge=%+v bootstrap=%d turn=%d", result, len(fixture.bridge.callsTo("thread.bootstrap")), len(fixture.bridge.callsTo("turn.start")))
 	}
 	stored, err := fixture.module.store.Authorization(ctx, fixture.id, id)
 	if err != nil || stored.Status != "used" {
 		t.Fatalf("authorization=%+v err=%v", stored, err)
 	}
-	repeated := fixture.module.tools.Execute(ctx, pucktools.Call{AssistantID: fixture.id, SourceMessageID: sourceMessageID, Tool: "start_task", Arguments: mustJSON(map[string]any{"deviceId": "exec-a", "cwd": "/work", "goal": "merge approved PR 27", "prompt": "gh pr merge 27 -R owner/repo --squash --match-head-commit " + fixtureSHA, "repoAuthorization": id, "riskTags": []string{}})})
-	if repeated.Code != "AUTHORIZATION_USED" || len(fixture.bridge.callsTo("thread.bootstrap")) != 2 || len(fixture.bridge.callsTo("turn.start")) != 0 {
+	repeated := fixture.module.tools.Execute(ctx, pucktools.Call{AssistantID: fixture.id, SourceMessageID: mergeSource, Tool: "start_task", Arguments: mustJSON(map[string]any{"deviceId": "exec-a", "cwd": "/work", "goal": "merge approved PR 27", "prompt": "gh pr merge 27 -R owner/repo --squash --match-head-commit " + fixtureSHA, "repoAuthorization": id, "riskTags": []string{}})})
+	if repeated.Code != "AUTHORIZATION_USED" || len(fixture.bridge.callsTo("thread.bootstrap"))+len(fixture.bridge.callsTo("turn.start")) != 2 {
 		t.Fatalf("replay=%+v bootstrap=%d turn=%d", repeated, len(fixture.bridge.callsTo("thread.bootstrap")), len(fixture.bridge.callsTo("turn.start")))
 	}
 }

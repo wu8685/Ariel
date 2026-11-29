@@ -432,6 +432,13 @@ func (r *rpc) playRepoAction(threadID, full string) {
 	case "open_pr":
 		start("gh pr create -R "+action.Repo+" --head fixture-p2-"+action.PullRequest+" --base main --title fixture-p2 --body fixture", "")
 		r.tool(threadID, "post_group", map[string]any{"groupId": action.GroupID, "text": "P2 PR fixture ready", "chainKey": action.ChainKey, "output": "pr_state"})
+	case "review_then_merge":
+		if action.CWD == "" {
+			action.CWD = p2ExecutionCWD(full)
+		}
+		r.tool(threadID, "start_task", map[string]any{"deviceId": firstDevice(r.tool(threadID, "list_devices", map[string]any{})), "cwd": action.CWD, "goal": "review PR", "prompt": "Review PR " + action.PullRequest + " without changing repository state", "riskTags": []string{}})
+		requestAuthorization("squash_merge")
+		post()
 	case "merge_execute", "tag_execute":
 		id := action.AuthorizationID
 		if id == "" {

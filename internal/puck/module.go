@@ -364,6 +364,9 @@ func (m *Module) sourceMessageID(ctx context.Context, assistantID string) string
 	if pending.groupID != "" || strings.HasPrefix(pending.queueKey, "group:") {
 		return messageID
 	}
+	if strings.HasPrefix(pending.wake.TaskKey, "authorization:") {
+		return pending.wake.TaskKey
+	}
 	if messageID != "" {
 		return messageID
 	}
@@ -2046,13 +2049,10 @@ func (m *Module) decideAuthorization(ctx context.Context, raw json.RawMessage) r
 }
 
 func (m *Module) pumpAuthorizationDecision(assistantID string) {
-	m.lifecycle.RLock()
 	if m.rootCtx.Err() != nil {
-		m.lifecycle.RUnlock()
 		return
 	}
 	m.wg.Add(1)
-	m.lifecycle.RUnlock()
 	go func() {
 		defer m.wg.Done()
 		if m.authorizationDecisionPumpFinishedForTest != nil {

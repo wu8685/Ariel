@@ -30,7 +30,7 @@ type shellToken struct {
 func ScanB7Prompt(prompt string) B7Scan {
 	commands, unparseable := shellCommandsForB7(prompt)
 	if unparseable {
-		if b7PotentialCommandText(prompt) {
+		if b7PotentialCommandText(prompt) || b7PotentialSubstitutedTool(prompt) {
 			return B7Scan{Detected: true, Family: "squash_merge", Reason: "unparseable"}
 		}
 	}
@@ -42,12 +42,17 @@ func ScanB7Prompt(prompt string) B7Scan {
 	commandSubstitution := false
 	for _, command := range commands {
 		commandHasSubstitution := false
+		commandHasVariable := false
 		for _, part := range command {
 			commandSubstitution = commandSubstitution || part.substitution
 			commandHasSubstitution = commandHasSubstitution || part.substitution
+			commandHasVariable = commandHasVariable || part.variable
 		}
 		candidate := parseB7Command(command)
 		if !candidate.Detected {
+			if commandHasVariable && b7CommandHasMutationShape(command) {
+				return B7Scan{Detected: true, Family: "squash_merge", Reason: "command_substitution"}
+			}
 			continue
 		}
 		if candidate.Reason == "git_merge" {
@@ -91,11 +96,40 @@ func ScanB7Prompt(prompt string) B7Scan {
 	return B7Scan{}
 }
 
+func b7CommandHasMutationShape(command []shellToken) bool {
+	for index := 0; index < len(command); index++ {
+		if command[index].text == "pr" && index+1 < len(command) && command[index+1].text == "merge" || command[index].text == "release" && index+1 < len(command) && command[index+1].text == "create" || command[index].text == "push" || command[index].text == "merge" {
+			return true
+		}
+	}
+	return false
+}
+
 func b7PotentialCommandText(prompt string) bool {
 	for _, field := range strings.FieldsFunc(strings.ToLower(prompt), func(char rune) bool {
-		return !unicode.IsLetter(char) && !unicode.IsDigit(char) && char != '-' && char != '_'
+		return !unicode.IsLetter(char) && !unicode.IsDigit(char) && char != '-' && char != '_' && char != '/'
 	}) {
-		if field == "gh" || field == "git" {
+		if field == "gh" || field == "git" || strings.HasSuffix(field, "/gh") || strings.HasSuffix(field, "/git") {
+			return true
+		}
+	}
+	return false
+}
+
+func b7PotentialSubstitutedTool(prompt string) bool {
+	lower := strings.ToLower(prompt)
+	for _, pattern := range []string{"pr merge", "release create", " push ", " merge ", " tag "} {
+		position := strings.Index(lower, pattern)
+		if position < 0 {
+			continue
+		}
+		prefix := lower[:position]
+		substitution := strings.LastIndex(prefix, "$(")
+		backtick := strings.LastIndex(prefix, "`")
+		if backtick > substitution {
+			substitution = backtick
+		}
+		if substitution >= 0 && strings.TrimSpace(prefix[:substitution]) == "" && (strings.Contains(prefix[substitution:], "gh") || strings.Contains(prefix[substitution:], "git")) {
 			return true
 		}
 	}
@@ -295,7 +329,7 @@ func shellCommandsForB7(input string) ([][]shellToken, bool) {
 
 func b7PotentialCommand(command []shellToken) bool {
 	for _, part := range command {
-		if part.text == "gh" || part.text == "git" || strings.Contains(strings.ToLower(part.text), "gh pr merge") || strings.Contains(strings.ToLower(part.text), "gh release create") {
+		if b7Executable(part.text) != "" || strings.Contains(strings.ToLower(part.text), "gh pr merge") || strings.Contains(strings.ToLower(part.text), "gh release create") {
 			return true
 		}
 	}
@@ -328,9 +362,21 @@ func parseB7Command(command []shellToken) B7Scan {
 	if len(command) == 0 {
 		return B7Scan{}
 	}
+	parts := make([]string, 0, len(command))
+	for _, part := range command {
+		parts = append(parts, part.text)
+	}
+	remaining, _, _, ok := stripB7CommandPrefix(parts)
+	if ok {
+		command = command[len(command)-len(remaining):]
+	}
+	dynamic := false
+	for _, part := range command {
+		dynamic = dynamic || part.variable || part.substitution
+	}
 	if host := environment["GH_HOST"]; host != "" && !strings.EqualFold(host, "github.com") && !strings.EqualFold(host, "www.github.com") {
 		for _, part := range command {
-			if part.text == "gh" || part.text == "git" {
+			if b7Executable(part.text) != "" {
 				return B7Scan{Detected: true, Family: "squash_merge", Reason: "unsupported_host"}
 			}
 		}
@@ -339,7 +385,11 @@ func parseB7Command(command []shellToken) B7Scan {
 	for _, part := range command {
 		args = append(args, part.text)
 	}
-	switch args[0] {
+	executable := b7Executable(args[0])
+	if dynamic && executable != "" {
+		return B7Scan{Detected: true, Family: "squash_merge", Reason: "command_substitution"}
+	}
+	switch executable {
 	case "gh":
 		if host := b7Flag(args, "--hostname"); host != "" && !strings.EqualFold(host, "github.com") && !strings.EqualFold(host, "www.github.com") {
 			return B7Scan{Detected: true, Family: "squash_merge", Reason: "unsupported_host"}
@@ -350,10 +400,100 @@ func parseB7Command(command []shellToken) B7Scan {
 		}
 		return scan
 	case "git":
-		return parseB7Git(args)
+		gitArgs, ok := stripB7GitGlobalOptions(args)
+		if !ok {
+			return B7Scan{Detected: true, Family: "squash_merge", Reason: "unparseable"}
+		}
+		return parseB7Git(gitArgs)
 	default:
 		return B7Scan{}
 	}
+}
+
+func b7Executable(value string) string {
+	base := value
+	if slash := strings.LastIndex(base, "/"); slash >= 0 {
+		base = base[slash+1:]
+	}
+	if base == "gh" || base == "git" {
+		return base
+	}
+	return ""
+}
+
+func stripB7CommandPrefix(args []string) ([]string, string, bool, bool) {
+	if len(args) == 0 {
+		return args, "", false, false
+	}
+	if executable := b7Executable(args[0]); executable != "" {
+		return args, executable, false, true
+	}
+	switch args[0] {
+	case "command":
+		index := 1
+		for index < len(args) && (args[index] == "-p" || args[index] == "-v" || args[index] == "-V" || args[index] == "--") {
+			index++
+		}
+		if index < len(args) {
+			return args[index:], b7Executable(args[index]), false, true
+		}
+	case "env":
+		index := 1
+		for index < len(args) {
+			if args[index] == "--" {
+				index++
+				break
+			}
+			if args[index] == "-u" || args[index] == "--unset" || args[index] == "-C" || args[index] == "--chdir" {
+				index += 2
+				continue
+			}
+			if strings.HasPrefix(args[index], "-") || b7EnvironmentAssignment(args[index]) {
+				index++
+				continue
+			}
+			break
+		}
+		if index < len(args) {
+			return args[index:], b7Executable(args[index]), false, true
+		}
+	case "sudo":
+		index := 1
+		for index < len(args) && (args[index] == "-n" || args[index] == "-H" || args[index] == "-E" || args[index] == "--") {
+			index++
+		}
+		if index < len(args) {
+			return args[index:], b7Executable(args[index]), false, true
+		}
+	}
+	return args, "", false, false
+}
+
+func stripB7GitGlobalOptions(args []string) ([]string, bool) {
+	if len(args) == 0 || b7Executable(args[0]) != "git" {
+		return args, false
+	}
+	stripped := []string{args[0]}
+	for index := 1; index < len(args); {
+		arg := args[index]
+		if arg == "--" {
+			return nil, false
+		}
+		if arg == "-C" || arg == "-c" || arg == "--git-dir" || arg == "--work-tree" || arg == "--namespace" || arg == "--exec-path" || arg == "--config-env" {
+			if index+1 >= len(args) {
+				return nil, false
+			}
+			index += 2
+			continue
+		}
+		if strings.HasPrefix(arg, "--git-dir=") || strings.HasPrefix(arg, "--work-tree=") || strings.HasPrefix(arg, "--namespace=") || strings.HasPrefix(arg, "--exec-path=") || strings.HasPrefix(arg, "--config-env=") {
+			index++
+			continue
+		}
+		stripped = append(stripped, args[index:]...)
+		return stripped, true
+	}
+	return stripped, true
 }
 
 func parseB7GH(args []string, environment map[string]string) B7Scan {
