@@ -2,6 +2,7 @@ package puck
 
 import (
 	"context"
+	"database/sql"
 	"time"
 )
 
@@ -26,20 +27,21 @@ func (s *Store) ClaimAuthorization(ctx context.Context, assistantID, authorizati
 	var currentStatus, currentRule string
 	var currentObject RepoObject
 	var currentExpires int64
-	if err := s.db.QueryRowContext(ctx, `SELECT status,rule_id,action_type,repo,pull_request,tag,head_sha,target,expires_at_ms FROM authorizations WHERE id=? AND assistant_id=?`, authorizationID, assistantID).Scan(&currentStatus, &currentRule, &currentObject.ActionType, &currentObject.Repo, &currentObject.PullRequest, &currentObject.Tag, &currentObject.HeadSHA, &currentObject.Target, &currentExpires); err != nil {
+	var usedAtMS sql.NullInt64
+	if err := s.db.QueryRowContext(ctx, `SELECT status,rule_id,action_type,repo,pull_request,tag,head_sha,target,expires_at_ms,used_at_ms FROM authorizations WHERE id=? AND assistant_id=?`, authorizationID, assistantID).Scan(&currentStatus, &currentRule, &currentObject.ActionType, &currentObject.Repo, &currentObject.PullRequest, &currentObject.Tag, &currentObject.HeadSHA, &currentObject.Target, &currentExpires, &usedAtMS); err != nil {
 		return ErrAuthorizationConsumed
 	}
-	if currentStatus == "used" {
+	if currentStatus == "used" || usedAtMS.Valid {
 		return AuthorizationCodedError{Code: "AUTHORIZATION_USED"}
 	}
+	var ruleExists int
+	if currentRule != "" {
+		_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM authorization_rules WHERE id=?`, currentRule).Scan(&ruleExists)
+	}
+	if currentRule != "" && ruleExists == 0 {
+		return AuthorizationCodedError{Code: "AUTHORIZATION_REVOKED"}
+	}
 	if currentStatus == "expired" {
-		var ruleExists int
-		if currentRule != "" {
-			_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM authorization_rules WHERE id=?`, currentRule).Scan(&ruleExists)
-		}
-		if currentRule != "" && ruleExists == 0 {
-			return AuthorizationCodedError{Code: "AUTHORIZATION_REVOKED"}
-		}
 		return AuthorizationCodedError{Code: "AUTHORIZATION_EXPIRED"}
 	}
 	if currentExpires <= now.UnixMilli() {
