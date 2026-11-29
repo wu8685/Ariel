@@ -53,15 +53,6 @@ func (s *Store) ClaimAuthorization(ctx context.Context, assistantID, authorizati
 	return ErrAuthorizationMismatch
 }
 
-func ReleaseAllowed(code string) bool {
-	switch code {
-	case "DEVICE_OFFLINE", "PROTOCOL_UNSUPPORTED", "EXECUTION_POLICY_UNENFORCEABLE", "UNAUTHORIZED", "RECURSION_DENIED", "OVERLOADED":
-		return true
-	default:
-		return false
-	}
-}
-
 func (s *Store) ReleaseAuthorization(ctx context.Context, assistantID, authorizationID, claimToken string, now time.Time) error {
 	result, err := s.db.ExecContext(ctx, `UPDATE authorizations SET status=CASE WHEN expires_at_ms>? AND (rule_id='' OR EXISTS(SELECT 1 FROM authorization_rules r WHERE r.id=authorizations.rule_id)) THEN 'approved' ELSE 'expired' END,
 		used_at=NULL,used_at_ms=NULL,claim_token='',claimed_tool='' WHERE id=? AND assistant_id=? AND status='used' AND claim_token=?`, now.UnixMilli(), authorizationID, assistantID, claimToken)
