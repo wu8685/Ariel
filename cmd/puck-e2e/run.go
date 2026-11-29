@@ -164,6 +164,7 @@ func execute(ctx context.Context, opt options) (Report, error) {
 		{"0152-R", "schema rollback", true, run.scenario0152Rollback},
 		{"0152-P2-LaurenFlow", "repository authorization flow", true, run.scenarioP2LaurenFlow},
 		{"0152-P2-LedgerInvariant", "repository authorization ledger", true, run.scenarioP2LedgerInvariant},
+		{"0152-P2-ExpiryWake", "authorization expires before execution", true, run.scenarioP2ExpiryWake},
 		{"0152-P2-Rollback", "DB15 rollback", true, run.scenarioP2Rollback},
 		{"0152-P2-WakeRestart", "authorization wake restart", true, run.scenarioP2WakeRestart},
 		{"UI", "headless browser", true, func() ScenarioResult {
