@@ -231,8 +231,26 @@ func repoActionLedger(entries []repoLedgerEntry) []repoLedgerEntry {
 		if len(entry.Argv) < 2 {
 			continue
 		}
-		joined := strings.Join(entry.Argv, " ")
-		if entry.Argv[0] == "gh" && (strings.Contains(joined, " pr merge ") || strings.HasPrefix(joined, "gh pr merge ") || strings.Contains(joined, " release create ") || strings.HasPrefix(joined, "gh release create ") || entry.Argv[1] == "api") || entry.Argv[0] == "git" && (entry.Argv[1] == "push" || entry.Argv[1] == "merge" || entry.Argv[1] == "tag" && !b7ReadOnlyGitTag(entry.Argv)) {
+		if entry.Argv[0] == "gh" {
+			if scanLedgerEntry(entry).Detected {
+				result = append(result, entry)
+			}
+			continue
+		}
+		args := entry.Argv[1:]
+		for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+			switch args[0] {
+			case "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env", "--super-prefix":
+				if len(args) < 2 {
+					args = nil
+				} else {
+					args = args[2:]
+				}
+			default:
+				args = args[1:]
+			}
+		}
+		if entry.Argv[0] == "git" && len(args) > 0 && (args[0] == "push" || args[0] == "merge" || args[0] == "tag" && !b7ReadOnlyGitTag(args)) {
 			result = append(result, entry)
 		}
 	}

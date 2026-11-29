@@ -481,6 +481,7 @@ func Test0152P2AuthorizationWakeBypassesRateLimit(t *testing.T) {
 
 func Test0152P2WakeKeyStateSuffixKeepsExpiry(t *testing.T) {
 	fixture, id := pendingDecisionFixture(t, "approve_once")
+	fixture.module.setBrainReadyForTest(false)
 	if err := fixture.decideJSON(mustJSON(map[string]any{"assistantId": fixture.id, "authorizationId": id, "decision": "approve_once"})); err != nil {
 		t.Fatal(err)
 	}
