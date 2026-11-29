@@ -26,6 +26,8 @@ func (b *ownerDecisionBlockingBridge) Forward(ctx context.Context, origin relay.
 		select {
 		case <-b.releaseTurn:
 		case <-ctx.Done():
+		}
+		if ctx.Err() != nil {
 			b.returnOnce.Do(func() { close(b.turnReturned) })
 			return relay.PuckResponse{Outcome: "rejected", Error: &relay.PuckError{Code: "OUTCOME_UNKNOWN", Message: "request context cancelled"}}
 		}
@@ -57,7 +59,7 @@ func Test0152P2OwnerDecisionTimeoutDoesNotCancelWake(t *testing.T) {
 	if err := module.store.UpsertMessage(ctx, Message{ID: "authorization-card:" + auth.ID, AssistantID: "assistant-a", Role: "assistant", Kind: "authorization", CardJSON: `{"cardState":"pending"}`}); err != nil {
 		t.Fatal(err)
 	}
-	requestCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	requestCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	type responseSnapshot struct {
 		response relay.PuckResponse
@@ -82,6 +84,7 @@ func Test0152P2OwnerDecisionTimeoutDoesNotCancelWake(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("decision response did not finish")
 	}
+	cancel()
 	close(bridge.releaseTurn)
 	var status, wakeCount string
 	deadline := time.Now().Add(5 * time.Second)
