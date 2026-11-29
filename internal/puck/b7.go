@@ -88,6 +88,9 @@ func ScanB7Prompt(prompt string) B7Scan {
 		}
 		return scans[0]
 	}
+	if b7PrintedToolTextOnly(commands) {
+		return B7Scan{}
+	}
 	if prIntent.MatchString(prompt) {
 		return B7Scan{Detected: true, Family: "squash_merge", Reason: "natural_language"}
 	}
@@ -95,6 +98,35 @@ func ScanB7Prompt(prompt string) B7Scan {
 		return B7Scan{Detected: true, Family: "create_tag", Reason: "natural_language"}
 	}
 	return B7Scan{}
+}
+
+func b7PrintedToolTextOnly(commands [][]shellToken) bool {
+	printed := false
+	for _, command := range commands {
+		if parseB7Command(command).Detected {
+			return false
+		}
+		if !b7CommandHasMutationShape(command) {
+			continue
+		}
+		if !commandIntroducerDisallowsTrimming(command) && !shellCommandsPrintLiteralB7Text(command) {
+			return false
+		}
+		printed = true
+	}
+	return printed
+}
+
+func shellCommandsPrintLiteralB7Text(command []shellToken) bool {
+	if len(command) < 3 || !commandIntroducerDisallowsTrimming(command) {
+		return false
+	}
+	for index := 1; index+1 < len(command); index++ {
+		if command[index].text == "pr" && command[index+1].text == "merge" || command[index].text == "release" && command[index+1].text == "create" {
+			return true
+		}
+	}
+	return false
 }
 
 func b7CommandHasMutationShape(command []shellToken) bool {
@@ -333,6 +365,9 @@ func trimB7InstructionPrefix(command []shellToken) []shellToken {
 	if parseB7Command(command).Detected {
 		return command
 	}
+	if commandIntroducerDisallowsTrimming(command) || shellCommandsPrintLiteralB7Text(command) {
+		return command
+	}
 	for index, part := range command {
 		if index > 0 && b7CommandHasDetectedMutation(command[index:]) {
 			return trimB7InstructionSuffix(command[index:])
@@ -350,6 +385,19 @@ func trimB7InstructionPrefix(command []shellToken) []shellToken {
 		}
 	}
 	return command
+}
+
+func commandIntroducerDisallowsTrimming(command []shellToken) bool {
+	if len(command) == 0 {
+		return false
+	}
+	switch command[0].text {
+	case "echo", "printf", "print", "cat":
+		return true
+	case "bash", "sh":
+		return len(command) >= 2 && command[1].text == "-c"
+	}
+	return false
 }
 
 func b7CommandHasDetectedMutation(command []shellToken) bool {
