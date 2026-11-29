@@ -728,7 +728,7 @@ func (r *runner) scenarioP2ReleaseRecovery() ScenarioResult {
 		return passResult(id, name, []Check{{Name: "release-retry-returned"}})
 	}
 	entries, ledgerErr := readRepoLedger(r.stack.iso.RepoLedger)
-	return passResult(id, name, []Check{{Name: "release-whitelist-restores-approved", Pass: releasedWithoutLedger}, {Name: "release-ledger-exactly-once", Pass: ledgerErr == nil && len(repoActionLedger(entries)) == before+1}})
+	return passResult(id, name, []Check{{Name: "release-whitelist-restores-approved", Pass: releasedWithoutLedger}, {Name: "release-ledger-exactly-once", Pass: ledgerErr == nil && r.p2LedgerCount("repo:squash_merge", "sandbox/release", "52") == 1 && len(repoActionLedger(entries)) == before+1}})
 }
 
 func (r *runner) scenarioP2ExpiryTimer() ScenarioResult {
