@@ -117,12 +117,21 @@ QA 阶段 6 的群聊兜底由 `Test0152P2AuthorizationTurnGroupNoticeSurvivesBr
 
 ## e2e 运行方式
 
-四个 P2 场景均在 UI 场景前串行执行：
+P2 场景均在 UI 场景前按下表顺序串行执行。原有四个规格场景之外，增加 QA 要求的执行路径、未执行提示与故障注入回归；fake 和真实档使用相同的不变量。
 
-1. `0152-P2-LaurenFlow`：隔离 Dev-P2／QA-P2 与群；PR、merge always、tag once、第二个 PR 自动规则、第二个 tag 仍弹卡、撤销后重新弹卡，以及 stopped 链投递。
-2. `0152-P2-LedgerInvariant`：额外执行一次 B7 卡批准，再检查整个隔离栈账本。每个 used id 最多匹配一条 mutation；不会用同一行覆盖重复执行。
-3. `0152-P2-Rollback`：独立进程，用 `e1c4ad3` 的 DB14 在线备份，升级 DB15，验证旧二进制拒绝且 digest 不变，再恢复备份并由旧 Relay 发送消息、从库读回。
-4. `0152-P2-WakeRestart`：准备隔离的已拒绝 decision 与持久唤醒；关闭 Agent，运行并退出独立 Relay，再次启动，核对唤醒字段保持；Agent 上线后观察一次 Brain 接受与队列删除。
+| 场景 | 核对内容 |
+| --- | --- |
+| `0152-P2-LaurenFlow` | 隔离 Dev-P2／QA-P2 与群；merge always、tag once、第二个 PR 命中规则、第二个 tag 仍弹卡、撤销后重新弹卡，以及 stopped 链投递。 |
+| `0152-P2-ReviewThenMerge` | 先 review 再批准合并；允许独立 start_task 或同一 review task 的合法 send_turn，均要求授权 used、merge 恰好一次。 |
+| `0152-P2-ReviewThenSendTurn` | 明确走 send_turn，验证统一转发漏斗领用授权，账本恰好一次且批准唤醒已删除。 |
+| `0152-P2-ApprovedWithoutExecution` | 授权回合不发起执行；卡片及独立群提示可见，授权仍 approved、账本无新增、无自动重试。 |
+| `0152-P2-LedgerInvariant` | B7 批准与重放、未批准执行负控制，以及整个隔离栈账本与 used 授权一一匹配；一行授权不能覆盖两次执行。 |
+| `0152-P2-ClaimRevocation` | 对已有 used 回执和签发规则消失的授权做负控制，领用被拒绝且无额外账本条目。 |
+| `0152-P2-ReleaseRecovery` | DEVICE_OFFLINE 后可重试；OUTCOME_UNKNOWN 后保留 used，重放不得再次执行。 |
+| `0152-P2-ExpiryWake` | 批准后推进 fake clock 使授权过期，检查过期唤醒、错误码及零执行。 |
+| `0152-P2-ExpiryTimer` | 不重启、不主动访问授权行，由到期 alarm 处理过期并投递结果。 |
+| `0152-P2-Rollback` | 用 `e1c4ad3` 的 DB14 在线备份升级 DB15；旧二进制拒绝且 digest 不变，恢复备份后旧 Relay 可读写。 |
+| `0152-P2-WakeRestart` | 保留已拒绝 decision 与持久唤醒；关闭 Agent、重启独立 Relay，Agent 上线后观察一次 Brain 接受与队列删除。 |
 
 WakeRestart 按场景中每个参与 Bot 分别核对期望的已接受回合数，并按 wake key 前缀拒绝额外唤醒；目标授权仍严格要求恰好一次。内存观察回调携带可信 assistant 归属，不新增协议、日志或持久化字段；`TestP2WakeRestartCountsOnlyTargetBrain` 与 `TestBrainHostObservesAcceptedTurnAssistantScope` 验证作用域、拒绝回合不计数和既有无作用域观察的兼容性。修复前的全量证据没有记录多余 wake 的 Bot 归属；保留该不确定性后，在旧版观察逻辑上补结构化归属并串行复现 30 次，未复现失败，不能臆测多余 wake 全属于其它 Bot。加强后的场景另做重插变异，要求 Go 与 fake e2e 同时变红，再在固定 HEAD 上串行运行 20 次。
 
@@ -157,12 +166,16 @@ go test -count=1 ./...
 go test -race -count=1 ./...
 go test -race -count=1 ./internal/puck/... ./internal/relay/... \
   -run 'Test0152P2|TestB7|TestMigrate14To15|TestSchemaFreshEqualsMigrated15|TestNormalizeRepoTable|TestDecodeAuthorizationByToolsetVersion' -v
+go test -race -count=1 ./internal/desktopagent ./cmd/puck-e2e/... \
+  -run 'TestAppServerBootstrapCanonicalizesSymlinkedWorkspace|TestAppServerBootstrapRetainsOriginalDirectoryWhenCanonicalizationFails|TestHarness|TestRepositoryPreflight' -v
 go vet ./...
 (cd web && npm ci && npm test && npm run build)
 (cd web && npm run test:ui -- puck-repo-authorization.spec.ts)
-sh scripts/e2e/puck-e2e.sh -fake -ui -timeout 90m -json "$E/fake.json"
-sh scripts/e2e/puck-e2e.sh -llm-retries 2 -ui -timeout 120m -json "$E/real.json"
+sh scripts/e2e/puck-e2e.sh -fake -ui -keep -timeout 90m -json "$E/fake.json"
+sh scripts/e2e/puck-e2e.sh -llm-retries 2 -ui -keep -timeout 120m -json "$E/real.json"
 ```
+
+`-keep` 只保留隔离产物，便于在运行后只读核对账本和授权行，不改变场景断言。最终报告分别列出 merge／tag 条目数、used 行数、不匹配数和重复数；真实档还核对执行线程 preflight 的每项布尔结果。
 
 ## 发布与回滚边界
 
