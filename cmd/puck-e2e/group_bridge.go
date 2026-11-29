@@ -138,6 +138,20 @@ func (bridge *groupBridge) Forward(ctx context.Context, origin relay.Origin, dev
 		}
 	}
 	result := bridge.PuckBridge.Forward(ctx, origin, device, method, raw)
+	if method == "puck.brain.turn.start" {
+		var input struct {
+			Text string `json:"text"`
+		}
+		_ = json.Unmarshal(raw, &input)
+		for _, line := range strings.Split(input.Text, "\n") {
+			var card struct {
+				Source, AuthorizationID, Decision string
+			}
+			if json.Unmarshal([]byte(line), &card) == nil && card.Source == "authorization" {
+				fmt.Fprintf(os.Stderr, "P2 diagnostic wake assistant=%s key=authorization:%s:%s outcome=%s\n", origin.AssistantID, card.AuthorizationID, card.Decision, result.Outcome)
+			}
+		}
+	}
 	bridge.mu.Lock()
 	defer bridge.mu.Unlock()
 	if method == "puck.brain.turn.interrupt" && result.Error == nil {

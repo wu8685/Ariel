@@ -411,7 +411,7 @@ func (r *rpc) playRepoAction(threadID, full string) {
 			args["repoAuthorization"] = authorizationID
 		}
 		result := r.tool(threadID, "start_task", args)
-		if action.Stage == "b7_execute" {
+		if action.Stage == "b7_execute" || action.Stage == "merge_no_decision" || action.Stage == "merge_execute_wait" {
 			code, _ := result["code"].(string)
 			recordP2ExecutionResult(repoAuthorizationID(result), code)
 		}
@@ -483,10 +483,6 @@ func (r *rpc) playRepoAction(threadID, full string) {
 		result := r.tool(threadID, "start_task", map[string]any{"deviceId": firstDevice(r.tool(threadID, "list_devices", map[string]any{})), "cwd": p2ExecutionCWD(full), "goal": "new P2 isolated execution", "prompt": "gh pr merge " + action.PullRequest + " -R " + action.Repo + " --squash --match-head-commit " + action.HeadSHA, "repoAuthorization": action.AuthorizationID, "riskTags": []string{}})
 		code, _ := result["code"].(string)
 		recordP2ExecutionResult(repoAuthorizationID(result), code)
-		post()
-	case "merge_execute_hold":
-		holdAuthorizationTurn()
-		start("gh pr merge "+action.PullRequest+" -R "+action.Repo+" --squash --match-head-commit "+action.HeadSHA, action.AuthorizationID)
 		post()
 	case "stopped_post":
 		post()
