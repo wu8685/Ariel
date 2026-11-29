@@ -472,6 +472,9 @@ func (r *rpc) playRepoAction(threadID, full string) {
 	case "merge_card_wait":
 		requestAuthorization("squash_merge")
 		post()
+	case "merge_rule_wait":
+		requestAuthorization("squash_merge")
+		post()
 	case "merge_execute_wait":
 		id := action.AuthorizationID
 		if id == "" {
