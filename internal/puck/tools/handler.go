@@ -848,7 +848,6 @@ func (h *Handler) sendTurn(ctx context.Context, call Call, authorized bool) Tool
 	if authorized {
 		requestOrigin.Trigger = "user_decision"
 	}
-	requestOrigin.PermissionMode = h.backend.PermissionMode(ctx, call.AssistantID)
 	text, failed := h.handoffText(ctx, call, input.Text, deviceID, threadID, input.IncludeMessages, input.ReferenceThreads)
 	if failed.Code != "" {
 		return failed

@@ -645,6 +645,7 @@ func (m *Module) finishBrainTurnMessage(ctx context.Context, assistantID, turnID
 	// The message that just finished stays unassigned until the brain attaches
 	// it. Do not skip it, and do not create a task on its behalf.
 	defer m.scheduleBotQueue(ctx, assistantID, "", "")
+	m.noteUnclaimedAuthorizationTurn(ctx, assistantID, pending)
 	if pending.groupID != "" {
 		_, _ = m.store.db.ExecContext(ctx, `DELETE FROM bot_inbox WHERE assistant_id=? AND source='group' AND message_id=?`, assistantID, pending.messageID)
 	}
@@ -671,6 +672,18 @@ func (m *Module) finishBrainTurnMessage(ctx context.Context, assistantID, turnID
 	if kind == "error" {
 		_ = m.store.AppendMessage(ctx, Message{ID: newUUID(), AssistantID: assistantID, Role: "assistant", Kind: kind, Text: text, BrainTurnID: turnID})
 	}
+}
+
+func (m *Module) noteUnclaimedAuthorizationTurn(ctx context.Context, assistantID string, pending pendingBrainTurn) {
+	parts := strings.Split(pending.wake.TaskKey, ":")
+	if len(parts) != 3 || parts[0] != "authorization" || parts[2] != "approve_once" && parts[2] != "approve_always" {
+		return
+	}
+	auth, err := m.store.Authorization(ctx, assistantID, parts[1])
+	if err != nil || auth.Kind != "decision" || !strings.HasPrefix(auth.ActionType, "repo:") || auth.Status != "approved" || auth.UsedAt != nil || auth.ExpiresAtMS <= m.now().UnixMilli() {
+		return
+	}
+	_ = m.store.UpsertMessage(ctx, Message{ID: "authorization-card:" + auth.ID, AssistantID: assistantID, Role: "assistant", Kind: "authorization", Text: "已批准，未执行。授权回合已结束，但未收到匹配的仓库执行调用；请检查后重新发起，授权不会自动重试。", CardJSON: string(mustJSON(map[string]any{"authorizationId": auth.ID, "cardState": "approved", "executionState": "not_executed", "reason": "authorization_turn_completed_without_claim"}))})
 }
 
 func friendlyBrainError(text string) (string, bool) {
