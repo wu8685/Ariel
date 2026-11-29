@@ -31,9 +31,6 @@ var (
 
 func NormalizeRepo(raw string) (RepoReference, error) {
 	input := strings.TrimSpace(raw)
-	if input == "" {
-		return RepoReference{}, repoError("INVALID_ARGUMENT", "repo is required")
-	}
 	if strings.ContainsAny(input, " \t\r\n") {
 		return RepoReference{}, repoError("INVALID_ARGUMENT", "repo contains whitespace")
 	}
