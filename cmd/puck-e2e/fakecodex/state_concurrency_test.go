@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,35 +30,37 @@ func fixtureLargeFakeState(t *testing.T) string {
 	return path
 }
 
-func startLoadLoop(t *testing.T, stop chan struct{}) *sync.WaitGroup {
+// startMutatingWriteLoop rewrites fake-state.json on every iteration, the way
+// a busy fake Codex would, while leaving the shared recall intact so readers
+// can check for torn files. A loadThread-only loop is not enough: skip-if-
+// unchanged would leave the file untouched.
+func startMutatingWriteLoop(t *testing.T, stop chan struct{}) (*sync.WaitGroup, *atomic.Int64) {
 	t.Helper()
+	var writes atomic.Int64
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		for {
+		for n := 0; ; n++ {
 			select {
 			case <-stop:
 				return
 			default:
-				_ = loadThread("big") // a pure read, as the Agent's thread/read polling does
+				seq := n
+				withState(func(state *world) {
+					state.Envelope = fmt.Sprintf("write-%d", seq)
+				})
+				writes.Add(1)
 			}
 		}
 	}()
-	return &wg
+	return &wg, &writes
 }
 
-// #109: a lock-free reader used to see a truncate-then-write of fake-state.json
-// (6/1183 partial reads). Atomic rename plus skip-if-unchanged must keep even
-// an unlocked ReadFile from observing a torn file.
-func TestFakeStateLockFreeReaderNeverSeesPartialFile(t *testing.T) {
-	path := fixtureLargeFakeState(t)
-	stop := make(chan struct{})
-	wg := startLoadLoop(t, stop)
-	deadline := time.Now().Add(3 * time.Second)
-	reads, partial := 0, 0
+func countPartialRecallReads(path string, read func(string) ([]byte, error), d time.Duration) (reads, partial int) {
+	deadline := time.Now().Add(d)
 	for time.Now().Before(deadline) {
-		body, err := os.ReadFile(path)
+		body, err := read(path)
 		if err != nil {
 			continue
 		}
@@ -69,36 +72,88 @@ func TestFakeStateLockFreeReaderNeverSeesPartialFile(t *testing.T) {
 			partial++
 		}
 	}
+	return reads, partial
+}
+
+func requireMutatingWrites(t *testing.T, writes *atomic.Int64) {
+	t.Helper()
+	if got := writes.Load(); got < 2 {
+		t.Fatalf("writer loop did not rewrite fake-state.json: writes=%d", got)
+	}
+}
+
+// writeStateInPlace reproduces the pre-#109 truncate-then-write. A short pause
+// after the truncate keeps the "atomic write disabled" case stably red, so the
+// lock-free test is not a no-op.
+func writeStateInPlace(path string, body []byte) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if err := file.Truncate(0); err != nil {
+		file.Close()
+		return err
+	}
+	time.Sleep(time.Millisecond)
+	_, err = file.Write(body)
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	return err
+}
+
+// #109: a lock-free reader used to see a truncate-then-write of fake-state.json
+// (6/1183 partial reads). Atomic rename plus skip-if-unchanged must keep even
+// an unlocked ReadFile from observing a torn file while the writer is actually
+// rewriting the file.
+func TestFakeStateLockFreeReaderNeverSeesPartialFile(t *testing.T) {
+	path := fixtureLargeFakeState(t)
+	stop := make(chan struct{})
+	wg, writes := startMutatingWriteLoop(t, stop)
+	reads, partial := countPartialRecallReads(path, os.ReadFile, 3*time.Second)
 	close(stop)
 	wg.Wait()
+	requireMutatingWrites(t, writes)
+	if reads == 0 {
+		t.Fatal("lock-free reader made no successful reads")
+	}
 	if partial > 0 {
 		t.Fatalf("lock-free reader saw a partial fake state %d of %d times", partial, reads)
 	}
 }
 
+// If atomic write is disabled, the same lock-free reader must still be able to
+// observe a torn file. This keeps TestFakeStateLockFreeReaderNeverSeesPartialFile
+// from going green as a no-op.
+func TestFakeStateLockFreeReaderSeesPartialFileWithoutAtomicWrite(t *testing.T) {
+	writeState = writeStateInPlace
+	t.Cleanup(func() { writeState = writeStateAtomically })
+	path := fixtureLargeFakeState(t)
+	stop := make(chan struct{})
+	wg, writes := startMutatingWriteLoop(t, stop)
+	reads, partial := countPartialRecallReads(path, os.ReadFile, 3*time.Second)
+	close(stop)
+	wg.Wait()
+	requireMutatingWrites(t, writes)
+	if reads == 0 {
+		t.Fatal("lock-free reader made no successful reads")
+	}
+	if partial == 0 {
+		t.Fatalf("in-place writer produced no torn reads in %d lock-free attempts; the lock-free regression is not exercising a rewrite", reads)
+	}
+}
+
 // #109: the harness (fakeRecall, fakeEnvelope) must take the same flock as the
-// fake Codex writer, not just rely on atomic rename.
+// fake Codex writer, not just rely on atomic rename, and must stay clean while
+// the writer is actually rewriting the file.
 func TestFakeStateFlockedReaderNeverSeesPartialFile(t *testing.T) {
 	path := fixtureLargeFakeState(t)
 	stop := make(chan struct{})
-	wg := startLoadLoop(t, stop)
-	deadline := time.Now().Add(3 * time.Second)
-	reads, partial := 0, 0
-	for time.Now().Before(deadline) {
-		body, err := fakestate.ReadFile(path)
-		if err != nil {
-			continue
-		}
-		reads++
-		var state struct {
-			Recalls map[string]string `json:"recalls"`
-		}
-		if json.Unmarshal(body, &state) != nil || state.Recalls["shared"] == "" {
-			partial++
-		}
-	}
+	wg, writes := startMutatingWriteLoop(t, stop)
+	reads, partial := countPartialRecallReads(path, fakestate.ReadFile, 3*time.Second)
 	close(stop)
 	wg.Wait()
+	requireMutatingWrites(t, writes)
 	if reads == 0 {
 		t.Fatal("flocked reader made no successful reads")
 	}

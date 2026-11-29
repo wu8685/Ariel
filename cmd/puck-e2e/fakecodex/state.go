@@ -81,12 +81,17 @@ func mutateState(path string, update func(*world)) {
 		if err != nil || bytes.Equal(body, before) {
 			return
 		}
-		_ = writeStateAtomically(path, body)
+		_ = writeState(path, body)
 		return
 	}
 	copied := state
 	memory = &copied
 }
+
+// writeState replaces fake-state.json. Tests may swap it for an in-place
+// truncate-then-write to show lock-free readers still observe torn files
+// when the atomic writer is disabled (#109).
+var writeState = writeStateAtomically
 
 // writeStateAtomically replaces the state file with rename. Combined with the
 // writer's flock, a harness reader that takes the same lock never sees a torn
