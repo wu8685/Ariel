@@ -45,13 +45,13 @@ func prepareRepoTools(iso Isolation) (string, error) {
 			return "", err
 		}
 	}
-	for _, name := range []string{".zshenv", ".zprofile", ".zshrc"} {
+	for _, name := range []string{".zprofile"} {
 		body := "PATH=" + quote(path) + "\nexport PATH\n"
 		if err := os.WriteFile(filepath.Join(zdot, name), []byte(body), 0o600); err != nil {
 			return "", err
 		}
 	}
-	for _, name := range []string{".bash_profile", ".bashrc", ".profile"} {
+	for _, name := range []string{".bashrc", ".profile"} {
 		body := "PATH=" + quote(path) + "\nexport PATH\n"
 		if err := os.WriteFile(filepath.Join(iso.Root, name), []byte(body), 0o600); err != nil {
 			return "", err
