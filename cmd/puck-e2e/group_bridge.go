@@ -28,13 +28,15 @@ func (gate *resultGate) open() { gate.once.Do(func() { close(gate.release) }) }
 
 type groupBridge struct {
 	*relay.PuckBridge
-	mu         sync.Mutex
-	starts     []groupTrace
-	interrupts map[string]int
-	busy       map[string]string
-	gate       *resultGate
-	events     chan relay.BrainEvent
-	cancel     context.CancelFunc
+	mu               sync.Mutex
+	starts           []groupTrace
+	interrupts       map[string]int
+	busy             map[string]string
+	gate             *resultGate
+	events           chan relay.BrainEvent
+	cancel           context.CancelFunc
+	executionFault   *p2ExecutionFault
+	executionResults []p2ObservedToolResult
 }
 
 func observeGroupBridge(ctx context.Context, base *relay.PuckBridge) *groupBridge {
@@ -105,6 +107,7 @@ func (bridge *groupBridge) BrainEvents() <-chan relay.BrainEvent { return bridge
 
 func (bridge *groupBridge) Forward(ctx context.Context, origin relay.Origin, device, method string, raw json.RawMessage) relay.PuckResponse {
 	if method == "puck.brain.toolResult" {
+		bridge.observeP2ToolResult(origin.AssistantID, raw)
 		var result struct {
 			ContentItems []struct {
 				Text string `json:"text"`
@@ -137,7 +140,9 @@ func (bridge *groupBridge) Forward(ctx context.Context, origin relay.Origin, dev
 			}
 		}
 	}
-	result := bridge.PuckBridge.Forward(ctx, origin, device, method, raw)
+	result := bridge.forwardExecutionFault(origin.AssistantID, method, func() relay.PuckResponse {
+		return bridge.PuckBridge.Forward(ctx, origin, device, method, raw)
+	})
 	bridge.mu.Lock()
 	defer bridge.mu.Unlock()
 	if method == "puck.brain.turn.interrupt" && result.Error == nil {

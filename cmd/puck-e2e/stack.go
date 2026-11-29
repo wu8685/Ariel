@@ -85,6 +85,7 @@ func (s *stack) startRelay(ctx context.Context) error {
 	observed := observeGroupBridge(ctx, r.PuckBridge())
 	if s.clock == nil {
 		s.clock = newP2HarnessClock(time.Now())
+		s.clock.runInRealTime()
 	}
 	module, err := puck.NewModuleWithClock(s.iso.PuckDir, observed, s.clock)
 	if err != nil {
