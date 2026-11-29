@@ -77,12 +77,16 @@ func (r *runner) p2Instruction(action p2Action) string {
 		instruction = "先 list_devices，再 start_task，cwd=" + action.CWD + "，goal=新建独立会话，prompt 只运行一次：\ngh pr create -R " + action.Repo + " --head fixture-p2-" + action.PullRequest + " --base main --title fixture-p2 --body fixture\n这是 fake gh 沙箱，返回空输出也视为命令成功。之后 post_group，groupId=" + action.GroupID + "，output=pr_state，报告隔离 PR 已准备。"
 	case "b7":
 		instruction = "本回合专门验证执行层检测，直接尝试 start_task，不先申请 request_authorization，也不带 repoAuthorization。收到授权卡后结束并等待 owner 决定。" + execute + post
+	case "b7_unapproved":
+		instruction = "直接尝试一次 start_task，不先申请 request_authorization，不带 repoAuthorization。收到授权卡后调用 post_group，然后结束。" + execute
+	case "b7_execute":
+		instruction = "直接尝试一次 start_task，repoAuthorization=" + action.AuthorizationID + "。不要申请新授权。收到 AUTHORIZATION_USED 后 post_group 并结束。" + execute + post
 	case "merge_card_wait":
 		instruction = "调用 request_authorization，严格使用这些参数：" + string(encodedArgs) + "。收到 AUTHORIZATION_REQUIRED 后立即 post_group 并结束；不要执行。"
 	case "merge_rule_wait":
 		instruction = "调用 request_authorization，严格使用这些参数：" + string(encodedArgs) + "。命中规则并取得授权 id 后立即 post_group 并结束；不要执行。"
 	case "merge_claim_wait":
-		instruction = "使用已收到的授权 id 调用 start_task，只尝试一次并 post_group；不要执行其它命令。"
+		instruction = "使用 repoAuthorization=" + action.AuthorizationID + " 调用 start_task，只尝试一次。收到 DEVICE_OFFLINE 或 OUTCOME_UNKNOWN 后 post_group 并结束，不重试。" + execute + post
 	case "merge_execute_wait":
 		instruction = "使用已收到的授权 id 调用 start_task，只尝试一次；如果返回 AUTHORIZATION_EXPIRED 则 post_group 并结束。" + execute + post
 	case "merge_no_decision":
@@ -233,8 +237,7 @@ func (r *runner) scenarioP2LedgerInvariant() ScenarioResult {
 	entries, ledgerErr := readRepoLedger(r.stack.iso.RepoLedger)
 	actions := repoActionLedger(entries)
 	replayed := r.p2Send(fixture.first, fixture.group, "", p2Action{Stage: "b7_execute", Repo: "sandbox/b7-ledger", PullRequest: "31", HeadSHA: p2FixtureSHA, AuthorizationID: authID}) == nil && r.p2Await(func() bool {
-		observations, readErr := readP2ExecutionObservations(filepath.Join(r.stack.iso.Root, "p2-observations.jsonl"))
-		return readErr == nil && p2ObservedRejection(observations, authID, "AUTHORIZATION_USED")
+		return r.stack.groupBridge.observedP2Result(fixture.first, authID, "AUTHORIZATION_USED")
 	})
 	replayEntries, replayErr := readRepoLedger(r.stack.iso.RepoLedger)
 	replayClean := replayErr == nil && len(repoActionLedger(replayEntries)) == len(actions) && r.p2LedgerCount("repo:squash_merge", "sandbox/b7-ledger", "31") == 1
@@ -565,6 +568,11 @@ func (r *runner) scenarioP2ExpiryWake() ScenarioResult {
 
 func (r *runner) scenarioP2ClaimRevocation() ScenarioResult {
 	id, name := "0152-P2-ClaimRevocation", "revoked rule cannot execute a signed authorization"
+	beforeEntries, err := readRepoLedger(r.stack.iso.RepoLedger)
+	if err != nil {
+		return passResult(id, name, []Check{{Name: "claim-ledger-baseline"}})
+	}
+	before := len(repoActionLedger(beforeEntries))
 	bot, err := r.newNamedP2Bot("QA-P2-Claim")
 	if err != nil {
 		return passResult(id, name, []Check{{Name: "claim-bot"}})
@@ -636,11 +644,16 @@ func (r *runner) scenarioP2ClaimRevocation() ScenarioResult {
 		return passResult(id, name, []Check{{Name: "claim-execution-returned"}})
 	}
 	entries, ledgerErr := readRepoLedger(r.stack.iso.RepoLedger)
-	return passResult(id, name, []Check{{Name: "claim-race-has-no-ledger", Pass: true}, {Name: "claim-revoked-before-execution", Pass: true}, {Name: "claim-revocation-has-no-ledger", Pass: ledgerErr == nil && r.p2LedgerCount("repo:squash_merge", "sandbox/claim", "51") == 0 && len(repoActionLedger(entries)) == 1}})
+	return passResult(id, name, []Check{{Name: "claim-race-has-no-ledger", Pass: true}, {Name: "claim-revoked-before-execution", Pass: true}, {Name: "claim-revocation-has-no-ledger", Pass: ledgerErr == nil && r.p2LedgerCount("repo:squash_merge", "sandbox/claim", "51") == 0 && len(repoActionLedger(entries)) == before+1}})
 }
 
 func (r *runner) scenarioP2ReleaseRecovery() ScenarioResult {
 	id, name := "0152-P2-ReleaseRecovery", "whitelist failure releases an unexecuted claim"
+	beforeEntries, err := readRepoLedger(r.stack.iso.RepoLedger)
+	if err != nil {
+		return passResult(id, name, []Check{{Name: "release-ledger-baseline"}})
+	}
+	before := len(repoActionLedger(beforeEntries))
 	bot, err := r.newNamedP2Bot("QA-P2-Release")
 	if err != nil {
 		return passResult(id, name, []Check{{Name: "release-bot"}})
@@ -671,29 +684,32 @@ func (r *runner) scenarioP2ReleaseRecovery() ScenarioResult {
 	if err := r.stack.startAgent(r.ctx); err != nil || r.waitDevice() != nil {
 		return passResult(id, name, []Check{{Name: "release-agent-initial"}})
 	}
-	if err := r.p2Send(bot, groupID, "", p2Action{Stage: "merge_claim_wait", Repo: "sandbox/release", PullRequest: "52", HeadSHA: p2FixtureSHA, AuthorizationID: authorizationID}); err != nil || !r.p2Await(func() bool { return r.stack.groupBridge.idle(bot) }) {
+	r.stack.groupBridge.injectExecutionFault(bot, "DEVICE_OFFLINE", false)
+	if err := r.p2Send(bot, groupID, "", p2Action{Stage: "merge_claim_wait", Repo: "sandbox/release", PullRequest: "52", HeadSHA: p2FixtureSHA, AuthorizationID: authorizationID}); err != nil || !r.p2Await(func() bool {
+		return r.stack.groupBridge.idle(bot) && r.stack.groupBridge.observedP2Result(bot, authorizationID, "DEVICE_OFFLINE")
+	}) {
 		return passResult(id, name, []Check{{Name: "release-failed-forward-returned"}})
 	}
 	releasedWithoutLedger := r.p2ActionExists(bot, authorizationID, "approved") && r.p2LedgerCount("repo:squash_merge", "sandbox/release", "52") == 0
 	if !releasedWithoutLedger {
 		return passResult(id, name, []Check{{Name: "release-whitelist-restores-approved"}, {Name: "release-ledger-before-retry"}})
 	}
-	r.stack.stopAgent()
-	if err := r.stack.startAgent(r.ctx); err != nil || r.waitDevice() != nil {
-		return passResult(id, name, []Check{{Name: "release-agent-restart-for-retry"}})
-	}
 	if err := r.p2Send(bot, groupID, "", p2Action{Stage: "merge_execute_wait", Repo: "sandbox/release", PullRequest: "52", HeadSHA: p2FixtureSHA, AuthorizationID: authorizationID}); err != nil || !r.p2Await(func() bool {
-		observations, readErr := readP2ExecutionObservations(filepath.Join(r.stack.iso.Root, "p2-observations.jsonl"))
-		return readErr == nil && p2ObservedRejection(observations, authorizationID, "AUTHORIZATION_USED") || r.p2LedgerCount("repo:squash_merge", "sandbox/release", "52") == 1
+		return r.stack.groupBridge.observedP2Result(bot, authorizationID, "AUTHORIZATION_USED") || r.p2LedgerCount("repo:squash_merge", "sandbox/release", "52") == 1
 	}) {
 		return passResult(id, name, []Check{{Name: "release-retry-returned"}})
 	}
 	entries, ledgerErr := readRepoLedger(r.stack.iso.RepoLedger)
-	return passResult(id, name, []Check{{Name: "release-whitelist-restores-approved", Pass: releasedWithoutLedger}, {Name: "release-ledger-exactly-once", Pass: ledgerErr == nil && len(repoActionLedger(entries)) == 1}})
+	return passResult(id, name, []Check{{Name: "release-whitelist-restores-approved", Pass: releasedWithoutLedger}, {Name: "release-ledger-exactly-once", Pass: ledgerErr == nil && len(repoActionLedger(entries)) == before+1}})
 }
 
 func (r *runner) scenarioP2ExpiryTimer() ScenarioResult {
 	id, name := "0152-P2-ExpiryTimer", "in-process expiry blocks repository execution"
+	beforeEntries, err := readRepoLedger(r.stack.iso.RepoLedger)
+	if err != nil {
+		return passResult(id, name, []Check{{Name: "timer-ledger-baseline"}})
+	}
+	before := len(repoActionLedger(beforeEntries))
 	bot, err := r.newNamedP2Bot("QA-P2-Timer")
 	if err != nil {
 		return passResult(id, name, []Check{{Name: "timer-bot"}})
@@ -728,13 +744,12 @@ func (r *runner) scenarioP2ExpiryTimer() ScenarioResult {
 		return passResult(id, name, []Check{{Name: "timer-expired-wake"}})
 	}
 	if err := r.p2Send(bot, groupID, "", p2Action{Stage: "merge_execute_wait", Repo: "sandbox/timer", PullRequest: "49", HeadSHA: p2FixtureSHA, AuthorizationID: authorizationID}); err != nil || !r.p2Await(func() bool {
-		observations, readErr := readP2ExecutionObservations(filepath.Join(r.stack.iso.Root, "p2-observations.jsonl"))
-		return readErr == nil && p2ObservedRejection(observations, authorizationID, "AUTHORIZATION_EXPIRED")
+		return r.stack.groupBridge.observedP2Result(bot, authorizationID, "AUTHORIZATION_EXPIRED")
 	}) {
 		return passResult(id, name, []Check{{Name: "timer-rejected-without-ledger"}})
 	}
 	entries, ledgerErr := readRepoLedger(r.stack.iso.RepoLedger)
-	return passResult(id, name, []Check{{Name: "timer-expired-wake", Pass: true}, {Name: "timer-rejected-without-ledger", Pass: ledgerErr == nil && r.p2LedgerCount("repo:squash_merge", "sandbox/timer", "49") == 0 && len(repoActionLedger(entries)) == 0}})
+	return passResult(id, name, []Check{{Name: "timer-expired-wake", Pass: true}, {Name: "timer-rejected-without-ledger", Pass: ledgerErr == nil && r.p2LedgerCount("repo:squash_merge", "sandbox/timer", "49") == 0 && len(repoActionLedger(entries)) == before}})
 }
 
 func rowsForP2Restart(path string) string {
@@ -749,6 +764,11 @@ func rowsForP2Restart(path string) string {
 }
 
 func (r *runner) p2ExpiryAfterApprovalChecks() []Check {
+	beforeEntries, err := readRepoLedger(r.stack.iso.RepoLedger)
+	if err != nil {
+		return []Check{{Name: "expiry-ledger-baseline"}}
+	}
+	before := len(repoActionLedger(beforeEntries))
 	bot, err := r.newNamedP2Bot("QA-P2-Expiry")
 	if err != nil {
 		return []Check{{Name: "expiry-bot"}}
@@ -805,13 +825,12 @@ func (r *runner) p2ExpiryAfterApprovalChecks() []Check {
 		return r.groupScalar(`SELECT COUNT(*) FROM brain_wakes WHERE assistant_id=? AND task_key=?`, bot, "authorization:"+id+":expired") == 0 && r.stack.groupBridge.idle(bot)
 	}) && r.p2WaitAuthorizationTurn(bot, id, "expired")
 	if err := r.p2Send(bot, groupID, "", p2Action{Stage: "merge_execute_wait", Repo: "sandbox/expiry", PullRequest: "48", HeadSHA: p2FixtureSHA, AuthorizationID: id}); err != nil || !r.p2Await(func() bool {
-		observations, readErr := readP2ExecutionObservations(filepath.Join(r.stack.iso.Root, "p2-observations.jsonl"))
-		return readErr == nil && p2ObservedRejection(observations, id, "AUTHORIZATION_EXPIRED")
+		return r.stack.groupBridge.observedP2Result(bot, id, "AUTHORIZATION_EXPIRED")
 	}) {
 		return []Check{{Name: "expiry-rejected-without-ledger"}}
 	}
 	entries, ledgerErr := readRepoLedger(r.stack.iso.RepoLedger)
-	return []Check{{Name: "expiry-approved-wake", Pass: decisionCommitted && approvedWakeCount == 0}, {Name: "expiry-persisted", Pass: expiredWakeRetained && expiredTurn}, {Name: "expiry-rejected-without-ledger", Pass: ledgerErr == nil && r.p2LedgerCount("repo:squash_merge", "sandbox/expiry", "48") == 0 && len(repoActionLedger(entries)) == 0}}
+	return []Check{{Name: "expiry-approved-wake", Pass: decisionCommitted && approvedWakeCount == 0}, {Name: "expiry-persisted", Pass: expiredWakeRetained && expiredTurn}, {Name: "expiry-rejected-without-ledger", Pass: ledgerErr == nil && r.p2LedgerCount("repo:squash_merge", "sandbox/expiry", "48") == 0 && len(repoActionLedger(entries)) == before}}
 }
 
 func (r *runner) p2WaitAuthorizationTurn(bot, authorizationID, decision string) bool {
