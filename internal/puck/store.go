@@ -16,13 +16,16 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const storeSchemaVersion = 14
+const storeSchemaVersion = 15
+
+var migrateToVersionForTest int
 
 type Store struct {
 	db       *sql.DB
 	notifyMu sync.Mutex
 	notify   chan struct{}
 	revision atomic.Uint64
+	now      func() time.Time
 }
 
 var ErrAssistantLimitReached = errors.New("active assistant limit reached")
@@ -61,6 +64,19 @@ type Task struct {
 type Authorization struct {
 	ID, AssistantID, SourceMessageID, ActionJSON, ActionHash, RulesHit, Status string
 	ExpiresAt, DecidedAt                                                       time.Time
+	Kind, IssuedBy, RuleID, Decision, ActionType                               string
+	Repo, Tag, HeadSHA, Target                                                 string
+	PullRequest                                                                int
+	B7, RejectOnly                                                             bool
+	GroupID, ChainKey, GroupMessageID                                          string
+	ExpiresAtMS                                                                int64
+	ApprovedAt, UsedAt                                                         *time.Time
+	UsedAtMS                                                                   *int64
+	ClaimToken, ClaimedTool                                                    string
+}
+
+func (a Authorization) RepoObject() RepoObject {
+	return RepoObject{ActionType: a.ActionType, Repo: a.Repo, Tag: a.Tag, HeadSHA: a.HeadSHA, Target: a.Target, PullRequest: a.PullRequest}
 }
 
 type AuthorizationRule struct {
@@ -70,6 +86,8 @@ type AuthorizationRule struct {
 	DeviceID    string    `json:"deviceId"`
 	CWD         string    `json:"cwd"`
 	CreatedAt   time.Time `json:"createdAt"`
+	Repo        string    `json:"repo"`
+	Host        string    `json:"host"`
 }
 
 type AuditEntry struct {
@@ -89,7 +107,7 @@ func OpenStore(path string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	store := &Store{db: db, notify: make(chan struct{})}
+	store := &Store{db: db, notify: make(chan struct{}), now: time.Now}
 	if err := store.migrate(context.Background()); err != nil {
 		db.Close()
 		return nil, err
@@ -133,6 +151,13 @@ func (s *Store) migrate(ctx context.Context) error {
 		return fmt.Errorf("Puck database schema %d is newer than supported %d", version, storeSchemaVersion)
 	}
 	if version == storeSchemaVersion {
+		return nil
+	}
+	targetVersion := storeSchemaVersion
+	if migrateToVersionForTest > 0 {
+		targetVersion = migrateToVersionForTest
+	}
+	if version == targetVersion {
 		return nil
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -316,12 +341,17 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 	}
-	if version < 14 {
+	if version < 14 && targetVersion >= 14 {
 		if err := migrateGroupRelay(ctx, tx); err != nil {
 			return err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, storeSchemaVersion)); err != nil {
+	if targetVersion >= 15 {
+		if err := migrateAuthorizations15(ctx, tx, version); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, targetVersion)); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -759,20 +789,73 @@ func (s *Store) SetTaskStatus(ctx context.Context, assistantID, taskID, status s
 }
 
 func (s *Store) InsertAuthorization(ctx context.Context, a Authorization) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO authorizations(id,assistant_id,action_json,action_hash,source_message_id,rules_hit,status,expires_at,decided_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)`, a.ID, a.AssistantID, a.ActionJSON, a.ActionHash, a.SourceMessageID, a.RulesHit, a.Status, nowText(a.ExpiresAt), nullTimeText(a.DecidedAt), nowText(time.Time{}))
+	kind := a.Kind
+	if kind == "" {
+		kind = "execution"
+	}
+	issuedBy := a.IssuedBy
+	if issuedBy == "" {
+		issuedBy = "card"
+	}
+	expiresAtMS := a.ExpiresAtMS
+	if expiresAtMS == 0 && !a.ExpiresAt.IsZero() {
+		expiresAtMS = a.ExpiresAt.UnixMilli()
+	}
+	var action FrozenAction
+	_ = json.Unmarshal([]byte(a.ActionJSON), &action)
+	actionType := a.ActionType
+	if actionType == "" {
+		actionType = action.ActionType
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT INTO authorizations(id,assistant_id,action_json,action_hash,source_message_id,rules_hit,status,expires_at,decided_at,created_at,kind,issued_by,rule_id,decision,action_type,repo,tag,head_sha,target,pull_request,b7,group_id,chain_key,group_message_id,expires_at_ms,approved_at,used_at,used_at_ms,claim_token,claimed_tool) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, a.ID, a.AssistantID, a.ActionJSON, a.ActionHash, a.SourceMessageID, a.RulesHit, a.Status, nowText(a.ExpiresAt), nullTimeText(a.DecidedAt), nowText(time.Time{}), kind, issuedBy, a.RuleID, a.Decision, actionType, a.Repo, a.Tag, a.HeadSHA, a.Target, a.PullRequest, boolInt(a.B7), a.GroupID, a.ChainKey, a.GroupMessageID, expiresAtMS, nullTimeTextPtr(a.ApprovedAt), nullTimeTextPtr(a.UsedAt), a.UsedAtMS, a.ClaimToken, a.ClaimedTool)
 	return s.changed(err)
 }
 
 func (s *Store) Authorization(ctx context.Context, assistantID, authorizationID string) (Authorization, error) {
 	var a Authorization
-	var expires string
+	var expires, approved, used sql.NullString
 	var decided sql.NullString
-	err := s.db.QueryRowContext(ctx, `SELECT id,assistant_id,source_message_id,action_json,action_hash,rules_hit,status,expires_at,decided_at FROM authorizations WHERE assistant_id=? AND id=?`, assistantID, authorizationID).Scan(&a.ID, &a.AssistantID, &a.SourceMessageID, &a.ActionJSON, &a.ActionHash, &a.RulesHit, &a.Status, &expires, &decided)
-	a.ExpiresAt, _ = time.Parse(time.RFC3339Nano, expires)
+	var usedMS sql.NullInt64
+	var expiresAtMS int64
+	var b7 int
+	err := s.db.QueryRowContext(ctx, `SELECT id,assistant_id,source_message_id,action_json,action_hash,rules_hit,status,expires_at,decided_at,kind,issued_by,rule_id,decision,action_type,repo,tag,head_sha,target,pull_request,b7,group_id,chain_key,group_message_id,expires_at_ms,approved_at,used_at,used_at_ms,claim_token,claimed_tool FROM authorizations WHERE assistant_id=? AND id=?`, assistantID, authorizationID).Scan(&a.ID, &a.AssistantID, &a.SourceMessageID, &a.ActionJSON, &a.ActionHash, &a.RulesHit, &a.Status, &expires, &decided, &a.Kind, &a.IssuedBy, &a.RuleID, &a.Decision, &a.ActionType, &a.Repo, &a.Tag, &a.HeadSHA, &a.Target, &a.PullRequest, &b7, &a.GroupID, &a.ChainKey, &a.GroupMessageID, &expiresAtMS, &approved, &used, &usedMS, &a.ClaimToken, &a.ClaimedTool)
+	a.ExpiresAtMS = expiresAtMS
+	a.ExpiresAt, _ = time.Parse(time.RFC3339Nano, expires.String)
 	if decided.Valid {
 		a.DecidedAt, _ = time.Parse(time.RFC3339Nano, decided.String)
 	}
+	a.B7 = b7 != 0
+	var action FrozenAction
+	_ = json.Unmarshal([]byte(a.ActionJSON), &action)
+	a.RejectOnly = action.RejectOnly
+	a.ApprovedAt = parseNullTime(approved)
+	a.UsedAt = parseNullTime(used)
+	if usedMS.Valid {
+		a.UsedAtMS = &usedMS.Int64
+	}
 	return a, err
+}
+
+func boolInt(value bool) int {
+	if value {
+		return 1
+	}
+	return 0
+}
+
+func nullTimeTextPtr(value *time.Time) any {
+	if value == nil {
+		return nil
+	}
+	return nowText(*value)
+}
+
+func parseNullTime(value sql.NullString) *time.Time {
+	if !value.Valid {
+		return nil
+	}
+	parsed, _ := time.Parse(time.RFC3339Nano, value.String)
+	return &parsed
 }
 
 func (s *Store) UpsertAuthorizationRule(ctx context.Context, rule AuthorizationRule) (AuthorizationRule, error) {
@@ -782,13 +865,13 @@ func (s *Store) UpsertAuthorizationRule(ctx context.Context, rule AuthorizationR
 	if rule.CreatedAt.IsZero() {
 		rule.CreatedAt = time.Now()
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO authorization_rules(id,assistant_id,action_type,device_id,cwd_root,created_at) VALUES(?,?,?,?,?,?)
-		ON CONFLICT(assistant_id,action_type,device_id,cwd_root) DO NOTHING`, rule.ID, rule.AssistantID, rule.ActionType, rule.DeviceID, rule.CWD, nowText(rule.CreatedAt))
+	_, err := s.db.ExecContext(ctx, `INSERT INTO authorization_rules(id,assistant_id,action_type,device_id,cwd_root,repo,host,created_at) VALUES(?,?,?,?,?,?,?,?)
+		ON CONFLICT(assistant_id,action_type,device_id,cwd_root,repo) DO NOTHING`, rule.ID, rule.AssistantID, rule.ActionType, rule.DeviceID, rule.CWD, rule.Repo, rule.Host, nowText(rule.CreatedAt))
 	if err != nil {
 		return AuthorizationRule{}, err
 	}
 	var created string
-	err = s.db.QueryRowContext(ctx, `SELECT id,assistant_id,action_type,device_id,cwd_root,created_at FROM authorization_rules WHERE assistant_id=? AND action_type=? AND device_id=? AND cwd_root=?`, rule.AssistantID, rule.ActionType, rule.DeviceID, rule.CWD).Scan(&rule.ID, &rule.AssistantID, &rule.ActionType, &rule.DeviceID, &rule.CWD, &created)
+	err = s.db.QueryRowContext(ctx, `SELECT id,assistant_id,action_type,device_id,cwd_root,repo,host,created_at FROM authorization_rules WHERE assistant_id=? AND action_type=? AND device_id=? AND cwd_root=? AND repo=?`, rule.AssistantID, rule.ActionType, rule.DeviceID, rule.CWD, rule.Repo).Scan(&rule.ID, &rule.AssistantID, &rule.ActionType, &rule.DeviceID, &rule.CWD, &rule.Repo, &rule.Host, &created)
 	rule.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
 	if err == nil {
 		s.markChanged()
@@ -797,7 +880,7 @@ func (s *Store) UpsertAuthorizationRule(ctx context.Context, rule AuthorizationR
 }
 
 func (s *Store) AuthorizationRules(ctx context.Context, assistantID string) ([]AuthorizationRule, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,assistant_id,action_type,device_id,cwd_root,created_at FROM authorization_rules WHERE assistant_id=? ORDER BY created_at,id`, assistantID)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,assistant_id,action_type,device_id,cwd_root,repo,host,created_at FROM authorization_rules WHERE assistant_id=? ORDER BY created_at,id`, assistantID)
 	if err != nil {
 		return nil, err
 	}
@@ -806,7 +889,7 @@ func (s *Store) AuthorizationRules(ctx context.Context, assistantID string) ([]A
 	for rows.Next() {
 		var rule AuthorizationRule
 		var created string
-		if err := rows.Scan(&rule.ID, &rule.AssistantID, &rule.ActionType, &rule.DeviceID, &rule.CWD, &created); err != nil {
+		if err := rows.Scan(&rule.ID, &rule.AssistantID, &rule.ActionType, &rule.DeviceID, &rule.CWD, &rule.Repo, &rule.Host, &created); err != nil {
 			return nil, err
 		}
 		rule.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
@@ -835,15 +918,22 @@ func (s *Store) MatchAuthorizationRule(ctx context.Context, assistantID, actionT
 }
 
 func (s *Store) RevokeAuthorizationRule(ctx context.Context, assistantID, ruleID string) error {
-	result, err := s.db.ExecContext(ctx, `DELETE FROM authorization_rules WHERE assistant_id=? AND id=?`, assistantID, ruleID)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `DELETE FROM authorization_rules WHERE assistant_id=? AND id=?`, assistantID, ruleID)
 	if err != nil {
 		return err
 	}
 	if affected, _ := result.RowsAffected(); affected != 1 {
 		return sql.ErrNoRows
 	}
-	s.markChanged()
-	return nil
+	if _, err := tx.ExecContext(ctx, `UPDATE authorizations SET status='expired',decision='expired' WHERE rule_id=? AND status='approved'`, ruleID); err != nil {
+		return err
+	}
+	return s.changed(tx.Commit())
 }
 
 func (s *Store) LatestUserMessageID(ctx context.Context, assistantID string) (string, error) {

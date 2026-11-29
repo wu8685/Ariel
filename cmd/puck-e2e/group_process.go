@@ -42,6 +42,9 @@ func buildRelayFixture(ctx context.Context, root string, legacy bool) (string, e
 		archive := filepath.Join(root, "legacy.tar")
 		command := exec.CommandContext(ctx, "git", "archive", "--output", archive, "1a8612adaedffa05317fccfcf20c48608648251d")
 		command.Dir = moduleRoot()
+		if err := isolateRepositoryCommand(command, root, "/usr/bin:/bin:/usr/sbin:/sbin", ""); err != nil {
+			return "", err
+		}
 		if command.Run() != nil {
 			return "", errors.New("legacy git archive failed")
 		}
@@ -199,7 +202,7 @@ func (r *runner) scenario0152Rollback() ScenarioResult {
 	if err != nil {
 		return passResult(id, name, []Check{{Name: "legacy-build", Detail: err.Error()}})
 	}
-	current, err := buildRelayFixture(r.ctx, root, false)
+	current, err := buildP2RelayAt(root, "e1c4ad3")
 	if err != nil {
 		return passResult(id, name, []Check{{Name: "current-build", Detail: err.Error()}})
 	}

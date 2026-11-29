@@ -511,6 +511,98 @@ describe("PuckWorkspace", () => {
 		expect(await screen.findByText("尚未保存规则")).toBeTruthy();
 	});
 
+	it("renders repository authorization scope and the Full Access rule", async () => {
+		const request = vi.fn(async (method: string) => {
+			if (method === "puck.list") return accepted({ assistants: [{ assistantId: "a-1", name: "QA-P2", brainDeviceId: "brain-a", status: "ready" }] });
+			if (method === "puck.history") return accepted({ messages: [{ id: "repo", role: "assistant", kind: "authorization", text: "合并请求", cardJSON: JSON.stringify({ authorizationId: "repo-auth", actionType: "repo:squash_merge", repo: "owner/repo", pullRequest: 27, headSha: "0123456789abcdef0123456789abcdef01234567" }) }] });
+			return accepted({});
+		});
+		render(<PuckWorkspace request={request} state="ready" devices={[]} />);
+		const card = await screen.findByRole("group", { name: "授权卡片" });
+		expect(card.textContent).toContain("仓库 owner/repo · squash merge · PR #27 · head 0123456");
+		expect(card.textContent).toContain("合并和打 tag 一律需要规则或你的确认（Full Access 也一样）");
+		expect(card.textContent).toContain("此 Bot 在 owner/repo 上的 squash merge");
+	});
+
+	it("renders the frozen target SHA on a tag authorization card", async () => {
+		const request = vi.fn(async (method: string) => {
+			if (method === "puck.list") return accepted({ assistants: [{ assistantId: "a-1", name: "QA-P2", brainDeviceId: "brain-a", status: "ready" }] });
+			if (method === "puck.history") return accepted({ messages: [{ id: "tag", role: "assistant", kind: "authorization", text: "tag fixture", cardJSON: JSON.stringify({ authorizationId: "tag-auth", actionType: "repo:create_tag", repo: "owner/repo", tag: "stable", target: "a".repeat(40) }) }] });
+			return accepted({});
+		});
+		render(<PuckWorkspace request={request} state="ready" devices={[]} />);
+		const card = await screen.findByRole("group", { name: "授权卡片" });
+		expect(card.textContent).toContain("仓库 owner/repo · 打 tag stable · 目标 aaaaaaa");
+	});
+
+	it("restricts B7 release and attachment cards", async () => {
+		const messages = [
+			{ id: "release", role: "assistant", kind: "authorization", text: "release", cardJSON: JSON.stringify({ authorizationId: "release", b7: true, actionType: "start_task", commandFamily: "create_tag", tag: "v0.3.0", notice: "批准后将在 GitHub 上发布正式 release", commandSnippet: "gh release create v0.3.0" }) },
+			{ id: "attachment", role: "assistant", kind: "authorization", text: "release attachment", cardJSON: JSON.stringify({ authorizationId: "attachment", b7: true, rejectOnly: true, notice: "批准后将在 GitHub 上发布正式 release", commandSnippet: "gh release create v0.3.0 asset.zip" }) },
+		];
+		const request = vi.fn(async (method: string) => method === "puck.list" ? accepted({ assistants: [{ assistantId: "a-1", name: "QA-P2", brainDeviceId: "brain-a", status: "ready" }] }) : method === "puck.history" ? accepted({ messages }) : accepted({}));
+		render(<PuckWorkspace request={request} state="ready" devices={[]} />);
+		expect((await screen.findAllByText("执行层检测到合并或打 tag")).length).toBe(2);
+		expect(screen.getAllByText("仓库未知").length).toBe(2);
+		expect(screen.getAllByText("Full 模式下执行层检测只是尽力而为，请配合 GitHub 分支保护").length).toBe(2);
+		expect(screen.getAllByText("批准后将在 GitHub 上发布正式 release").length).toBe(2);
+		expect(screen.getByText(/仓库 仓库未知 · 打 tag v0.3.0/)).toBeTruthy();
+		expect(screen.getByText("不允许随 release 上传附件")).toBeTruthy();
+		expect(screen.queryByRole("button", { name: "以后都允许" })).toBeNull();
+		expect(screen.getByRole("button", { name: "仅这一次允许" })).toBeTruthy();
+		expect(screen.getAllByRole("button", { name: "拒绝" })).toHaveLength(2);
+	});
+
+	it("labels approved repository cards as waiting for execution", async () => {
+		const request = vi.fn(async (method: string) => {
+			if (method === "puck.list") return accepted({ assistants: [{ assistantId: "a-1", name: "小帕", brainDeviceId: "brain-a", status: "ready" }] });
+			if (method === "puck.history") return accepted({ messages: [{ id: "repo-approved", role: "assistant", kind: "authorization", text: "合并请求", cardJSON: JSON.stringify({ authorizationId: "repo-auth", actionType: "repo:squash_merge", repo: "owner/repo", cardState: "approved", decision: "approve_once" }) }] });
+			return accepted({});
+		});
+		render(<PuckWorkspace request={request} state="ready" devices={[]} />);
+		expect(await screen.findByText("已批准，等待执行")).toBeTruthy();
+		expect(screen.queryByRole("button", { name: "仅这一次允许" })).toBeNull();
+	});
+
+	it("shows when an approved repository turn ended without execution", async () => {
+		const request = vi.fn(async (method: string) => {
+			if (method === "puck.list") return accepted({ assistants: [{ assistantId: "a-1", name: "小帕", brainDeviceId: "brain-a", status: "ready" }] });
+			if (method === "puck.history") return accepted({ messages: [{ id: "repo-unclaimed", role: "assistant", kind: "authorization", text: "已批准，未执行", cardJSON: JSON.stringify({ authorizationId: "repo-auth", actionType: "repo:squash_merge", repo: "owner/repo", cardState: "approved", decision: "approve_once", executionState: "not_executed" }) }] });
+			return accepted({});
+		});
+		render(<PuckWorkspace request={request} state="ready" devices={[]} />);
+		expect(await screen.findByText("已批准，未执行；未收到匹配的仓库调用")).toBeTruthy();
+	});
+
+	it("keeps the approved response state after deciding a repository card", async () => {
+		const request = vi.fn(async (method: string) => {
+			if (method === "puck.list") return accepted({ assistants: [{ assistantId: "a-1", name: "小帕", brainDeviceId: "brain-a", status: "ready" }] });
+			if (method === "puck.history") return accepted({ messages: [{ id: "repo-pending", role: "assistant", kind: "authorization", text: "合并请求", cardJSON: JSON.stringify({ authorizationId: "repo-auth", actionType: "repo:squash_merge", repo: "owner/repo", cardState: "pending" }) }] });
+			if (method === "puck.authorization.decide") return accepted({ state: "approved", decision: "approve_once" });
+			return accepted({});
+		});
+		render(<PuckWorkspace request={request} state="ready" devices={[]} />);
+		const allow = await screen.findByRole("button", { name: "仅这一次允许" });
+		fireEvent.click(allow);
+		await screen.findByText("已批准，等待执行");
+		expect(screen.queryByRole("button", { name: "仅这一次允许" })).toBeNull();
+	});
+
+	it("renders repository rule host, timestamp and legacy-rule warning", async () => {
+		const rules = [
+			{ id: "repo-rule", assistantId: "a-1", actionType: "repo:squash_merge", deviceId: "", cwd: "", repo: "owner/repo", host: "brain-a", createdAt: "2026-11-28T10:00:00Z" },
+			{ id: "legacy-rule", assistantId: "a-1", actionType: "request_authorization:squash_merge", deviceId: "exec-a", cwd: "/work", repo: "", host: "", createdAt: "2026-11-28T10:00:00Z" },
+		];
+		const request = vi.fn(async (method: string) => method === "puck.list" ? accepted({ assistants: [{ assistantId: "a-1", name: "QA-P2", brainDeviceId: "brain-a", status: "ready" }] }) : method === "puck.authorization.rule.list" ? accepted({ rules }) : accepted({ messages: [] }));
+		render(<PuckWorkspace request={request} state="ready" devices={[]} />);
+		await screen.findByRole("button", { name: "给 Puck 发消息" }).catch(() => undefined);
+		openBotConfig(/QA-P2/);
+		expect(await screen.findByText("owner/repo")).toBeTruthy();
+		expect(screen.getByText("创建于主机 brain-a")).toBeTruthy();
+		expect(screen.getByText("旧规则，不再放行合并")).toBeTruthy();
+		expect(screen.getAllByText(new Date("2026-11-28T10:00:00Z").toLocaleString("zh-CN")).length).toBe(2);
+	});
+
   it("explains unavailable deployment prerequisites", async () => {
     render(<PuckWorkspace request={vi.fn()} state="unavailable" reason="PUCK_REQUIRES_PASSKEY_HTTPS" devices={[]} />);
     expect(screen.getByText("Puck 仅支持 Passkey + HTTPS")).toBeTruthy();

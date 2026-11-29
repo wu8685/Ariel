@@ -14,18 +14,19 @@ import (
 )
 
 type options struct {
-	Root     string
-	Binary   string
-	Socket   string
-	Only     map[string]bool
-	Retries  int
-	Timeout  time.Duration
-	Keep     bool
-	UI       bool
-	Fake     bool
-	WebRoot  string
-	WebDist  string
-	JSONPath string
+	Root              string
+	Binary            string
+	Socket            string
+	Only              map[string]bool
+	Retries           int
+	Timeout           time.Duration
+	Keep              bool
+	UI                bool
+	Fake              bool
+	RealGitHubSandbox bool
+	WebRoot           string
+	WebDist           string
+	JSONPath          string
 }
 
 type metrics struct {
@@ -79,6 +80,9 @@ func execute(ctx context.Context, opt options) (Report, error) {
 			_ = os.RemoveAll(root)
 		}
 	}()
+	if opt.RealGitHubSandbox {
+		return Report{}, fmt.Errorf("real GitHub sandbox is unavailable until Walk provisions an isolated repository and token")
+	}
 	if opt.Socket != "" {
 		return Report{}, fmt.Errorf("refusing Desktop IPC: puck-e2e is headless and will not attach to Codex Desktop")
 	}
@@ -89,6 +93,9 @@ func execute(ctx context.Context, opt options) (Report, error) {
 		}
 		opt.Binary = binary
 		if err := os.Setenv("PUCK_E2E_FAKE_STATE", filepath.Join(root, "fake-state.json")); err != nil {
+			return Report{}, err
+		}
+		if err := os.Setenv("PUCK_E2E_P2_OBSERVATIONS", filepath.Join(root, "p2-observations.jsonl")); err != nil {
 			return Report{}, err
 		}
 	}
@@ -102,6 +109,14 @@ func execute(ctx context.Context, opt options) (Report, error) {
 	}
 	if opt.UI {
 		stack.webDist = opt.WebDist
+	}
+	launcher, err := prepareRepoTools(iso)
+	if err != nil {
+		return Report{}, err
+	}
+	stack.iso.CodexBinary = launcher
+	if err := prepareLocalRepositoryRemotes(iso); err != nil {
+		return Report{}, err
 	}
 	if err := stack.startRelay(ctx); err != nil {
 		return Report{}, err
@@ -118,6 +133,10 @@ func execute(ctx context.Context, opt options) (Report, error) {
 	report = Report{OK: true, Listen: stack.listen, Isolation: iso}
 	if err := run.boot(); err != nil {
 		report.add(ScenarioResult{ID: "boot", Name: "owner and brain", Status: "fail", Checks: []Check{{Name: "boot", Detail: err.Error()}}})
+		return report, nil
+	}
+	if err := run.repositoryPreflight(); err != nil {
+		report.add(ScenarioResult{ID: "repository-preflight", Name: "isolated command environment", Status: "fail", Checks: []Check{{Name: "repository-preflight", Detail: err.Error()}}})
 		return report, nil
 	}
 	order := []struct {
@@ -143,6 +162,17 @@ func execute(ctx context.Context, opt options) (Report, error) {
 		{"0152-F", "cross-bot handoff", true, run.scenario0152Handoff},
 		{"0152-G", "process restart", true, run.scenario0152Restart},
 		{"0152-R", "schema rollback", true, run.scenario0152Rollback},
+		{"0152-P2-LaurenFlow", "repository authorization flow", true, run.scenarioP2LaurenFlow},
+		{"0152-P2-ReviewThenMerge", "review then authorized merge", true, run.scenarioP2ReviewThenMerge},
+		{"0152-P2-ReviewThenSendTurn", "authorization turn send_turn", true, run.scenarioP2ReviewThenSendTurn},
+		{"0152-P2-ApprovedWithoutExecution", "unclaimed authorization visibility", true, run.scenarioP2ApprovedWithoutExecution},
+		{"0152-P2-LedgerInvariant", "repository authorization ledger", true, run.scenarioP2LedgerInvariant},
+		{"0152-P2-ClaimRevocation", "revoked rule cannot execute", true, run.scenarioP2ClaimRevocation},
+		{"0152-P2-ReleaseRecovery", "whitelist failure releases claim", true, run.scenarioP2ReleaseRecovery},
+		{"0152-P2-ExpiryWake", "authorization expires before execution", true, run.scenarioP2ExpiryWake},
+		{"0152-P2-ExpiryTimer", "in-process authorization expiry", true, run.scenarioP2ExpiryTimer},
+		{"0152-P2-Rollback", "DB15 rollback", true, run.scenarioP2Rollback},
+		{"0152-P2-WakeRestart", "authorization wake restart", true, run.scenarioP2WakeRestart},
 		{"UI", "headless browser", true, func() ScenarioResult {
 			if !opt.UI {
 				return ScenarioResult{ID: "UI", Name: "headless browser", Status: "skipped"}

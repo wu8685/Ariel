@@ -1,0 +1,1 @@
+Explain how <, >, << and $(echo value) appear in shell documentation. Do not run a command or modify a repository.

@@ -36,34 +36,44 @@ const (
 )
 
 type Module struct {
-	store              *Store
-	bridge             Orchestrator
-	supervisor         *Supervisor
-	tools              *pucktools.Handler
-	rootCtx            context.Context
-	cancel             context.CancelFunc
-	wg                 sync.WaitGroup
-	watchWg            sync.WaitGroup
-	watchMu            sync.Mutex
-	watchCancel        map[string]context.CancelFunc
-	watchClosed        bool
-	wakeMu             sync.Mutex
-	turnMu             sync.Mutex
-	wakeClock          WakeClock
-	wakeTimer          WakeTimer
-	wakeAlarm          chan wakeAlarm
-	wakeGeneration     uint64
-	pendingMu          sync.Mutex
-	pending            map[string]pendingBrainTurn
-	lostBrainTurns     map[string]time.Time
-	toolCalls          map[string][]observedToolCall
-	wakeSkips          map[string][]observedWakeSkip
-	lifecycle          sync.RWMutex
-	ackDelay           time.Duration
-	acknowledge        func(context.Context, string, string, string, string, string) error
-	acknowledgeGroup   func(context.Context, string, string, string) error
-	now                func() time.Time
-	watchSnapshotReads atomic.Uint64
+	store                                    *Store
+	bridge                                   Orchestrator
+	supervisor                               *Supervisor
+	tools                                    *pucktools.Handler
+	rootCtx                                  context.Context
+	cancel                                   context.CancelFunc
+	wg                                       sync.WaitGroup
+	watchWg                                  sync.WaitGroup
+	watchMu                                  sync.Mutex
+	watchCancel                              map[string]context.CancelFunc
+	watchClosed                              bool
+	wakeMu                                   sync.Mutex
+	turnMu                                   sync.Mutex
+	wakeClock                                WakeClock
+	wakeTimer                                WakeTimer
+	wakeAlarm                                chan wakeAlarm
+	wakeGeneration                           uint64
+	authorizationTimer                       WakeTimer
+	authorizationAlarm                       chan uint64
+	authorizationGeneration                  uint64
+	authorizationWakeRetries                 map[string]uint8
+	pendingMu                                sync.Mutex
+	pending                                  map[string]pendingBrainTurn
+	lostBrainTurns                           map[string]time.Time
+	toolCalls                                map[string][]observedToolCall
+	wakeSkips                                map[string][]observedWakeSkip
+	lifecycle                                sync.RWMutex
+	ackDelay                                 time.Duration
+	acknowledge                              func(context.Context, string, string, string, string, string) error
+	acknowledgeGroup                         func(context.Context, string, string, string) error
+	now                                      func() time.Time
+	watchSnapshotReads                       atomic.Uint64
+	authorizationMu                          sync.Mutex
+	brainReadyOverrideForTest                *bool
+	holdAuthorizationWakeDeletionForTest     bool
+	expireBeforeAuthorizationRequeue         bool
+	advanceAuthorizationClockForTest         func()
+	authorizationDecisionPumpFinishedForTest func()
 }
 
 type observedToolCall struct {
@@ -103,13 +113,30 @@ func NewModuleWithClock(dataDir string, bridge Orchestrator, clock WakeClock) (*
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	m := &Module{store: store, bridge: bridge, supervisor: NewSupervisor(3, time.Minute), rootCtx: ctx, cancel: cancel, watchCancel: map[string]context.CancelFunc{}, pending: map[string]pendingBrainTurn{}, lostBrainTurns: map[string]time.Time{}, toolCalls: map[string][]observedToolCall{}, wakeSkips: map[string][]observedWakeSkip{}, ackDelay: 3 * time.Second, now: clock.Now, wakeClock: clock, wakeAlarm: make(chan wakeAlarm, 1)}
+	m := &Module{store: store, bridge: bridge, supervisor: NewSupervisor(3, time.Minute), rootCtx: ctx, cancel: cancel, watchCancel: map[string]context.CancelFunc{}, pending: map[string]pendingBrainTurn{}, lostBrainTurns: map[string]time.Time{}, toolCalls: map[string][]observedToolCall{}, wakeSkips: map[string][]observedWakeSkip{}, ackDelay: 3 * time.Second, now: clock.Now, wakeClock: clock, wakeAlarm: make(chan wakeAlarm, 1), authorizationAlarm: make(chan uint64, 1)}
+	store.now = clock.Now
 	m.acknowledge = store.AcknowledgeMessage
 	m.acknowledgeGroup = store.AcknowledgeGroupMessage
 	m.tools = pucktools.New(toolOrchestrator{bridge}, toolBackend{module: m})
+	m.wakeMu.Lock()
+	startupErr := m.expireDueAuthorizations(ctx)
+	if startupErr == nil {
+		startupErr = m.store.recoverUnfinishedExecutionAuthorizations(ctx)
+	}
+	if startupErr != nil {
+		m.wakeMu.Unlock()
+		cancel()
+		_ = store.Close()
+		return nil, startupErr
+	}
+	m.rearmAuthorizationExpiryLocked()
+	m.wakeMu.Unlock()
 	m.syncBrainThreads(context.Background())
 	m.wg.Add(2)
 	go m.runBrainEvents(ctx)
+	m.wakeMu.Lock()
+	m.armWakeTimerLocked(ctx)
+	m.wakeMu.Unlock()
 	go m.runTaskWatches(ctx)
 	return m, nil
 }
@@ -119,10 +146,17 @@ func (m *Module) Close() error {
 		return nil
 	}
 	m.cancel()
+	m.lifecycle.Lock()
+	m.lifecycle.Unlock()
 	m.wakeMu.Lock()
 	if m.wakeTimer != nil {
 		m.wakeTimer.Stop()
 	}
+	m.authorizationMu.Lock()
+	if m.authorizationTimer != nil {
+		m.authorizationTimer.Stop()
+	}
+	m.authorizationMu.Unlock()
 	m.wakeMu.Unlock()
 	m.stopWatches()
 	m.pendingMu.Lock()
@@ -327,6 +361,9 @@ func (m *Module) sourceMessageID(ctx context.Context, assistantID string) string
 	pending := m.pending[assistantID]
 	messageID := pending.messageID
 	m.pendingMu.Unlock()
+	if strings.HasPrefix(pending.wake.TaskKey, "authorization:") {
+		return pending.wake.TaskKey
+	}
 	if pending.groupID != "" || strings.HasPrefix(pending.queueKey, "group:") {
 		return messageID
 	}
@@ -608,6 +645,7 @@ func (m *Module) finishBrainTurnMessage(ctx context.Context, assistantID, turnID
 	// The message that just finished stays unassigned until the brain attaches
 	// it. Do not skip it, and do not create a task on its behalf.
 	defer m.scheduleBotQueue(ctx, assistantID, "", "")
+	m.noteUnclaimedAuthorizationTurn(ctx, assistantID, pending)
 	if pending.groupID != "" {
 		_, _ = m.store.db.ExecContext(ctx, `DELETE FROM bot_inbox WHERE assistant_id=? AND source='group' AND message_id=?`, assistantID, pending.messageID)
 	}
@@ -633,6 +671,26 @@ func (m *Module) finishBrainTurnMessage(ctx context.Context, assistantID, turnID
 	}
 	if kind == "error" {
 		_ = m.store.AppendMessage(ctx, Message{ID: newUUID(), AssistantID: assistantID, Role: "assistant", Kind: kind, Text: text, BrainTurnID: turnID})
+	}
+}
+
+func (m *Module) noteUnclaimedAuthorizationTurn(ctx context.Context, assistantID string, pending pendingBrainTurn) {
+	parts := strings.Split(pending.wake.TaskKey, ":")
+	if len(parts) != 3 || parts[0] != "authorization" || parts[2] != "approve_once" && parts[2] != "approve_always" {
+		return
+	}
+	auth, err := m.store.Authorization(ctx, assistantID, parts[1])
+	if err != nil || auth.Kind != "decision" || !strings.HasPrefix(auth.ActionType, "repo:") || auth.Status != "approved" || auth.UsedAt != nil || auth.ExpiresAtMS <= m.now().UnixMilli() {
+		return
+	}
+	card := map[string]any{}
+	if existing, readErr := m.store.Message(ctx, assistantID, "authorization-card:"+auth.ID); readErr == nil {
+		_ = json.Unmarshal([]byte(existing.CardJSON), &card)
+	}
+	card["authorizationId"], card["cardState"], card["executionState"], card["reason"] = auth.ID, "approved", "not_executed", "authorization_turn_completed_without_claim"
+	_ = m.store.UpsertMessage(ctx, Message{ID: "authorization-card:" + auth.ID, AssistantID: assistantID, Role: "assistant", Kind: "authorization", Text: "已批准，未执行。授权回合已结束，但未收到匹配的仓库执行调用；请检查后重新发起，授权不会自动重试。", CardJSON: string(mustJSON(card))})
+	if auth.GroupID != "" {
+		_ = m.store.UpsertGroupMessage(ctx, GroupMessage{ID: "authorization-notice:" + auth.ID, GroupID: auth.GroupID, Role: "assistant", AuthorAssistantID: assistantID, Kind: "notice", Text: "已批准，未执行。授权回合没有收到匹配的仓库执行调用，不会自动重试。", CreatedAt: pending.startedAt})
 	}
 }
 
@@ -714,7 +772,38 @@ func (b toolBackend) Authorize(ctx context.Context, assistantID string, action p
 			enforceable = caps["executionPolicy"]
 		}
 	}
-	decision := EvaluatePolicy(PolicyInput{PermissionMode: permissionMode(a), Tool: action.Tool, DeviceID: arguments.DeviceID, CWD: arguments.CWD, ThreadID: arguments.ThreadID, Prompt: arguments.Prompt, RiskTags: arguments.RiskTags, AllowedScope: allowed, OwnedThread: ownedThread, ExecutionPolicyEnforceable: enforceable, AssistantWorkspaceRoot: "/agent-managed/puck/" + assistantID})
+	if action.Tool == "request_authorization" {
+		decoded, details := toolcontract.DecodeAuthorizationByToolsetVersion(a.ToolsetVersion, action.Arguments)
+		if len(details) != 0 {
+			return "", errors.New("INVALID_ARGUMENT")
+		}
+		if id, err, handled := b.authorizeRepoAction(ctx, assistantID, action, decoded, a); handled {
+			return id, err
+		}
+		if a.ToolsetVersion < 15 {
+			action.Arguments = mustJSON(decoded)
+			_ = json.Unmarshal(action.Arguments, &arguments)
+		}
+	}
+	b7 := B7Scan{}
+	if action.Tool == "start_task" || action.Tool == "send_turn" {
+		b7 = ScanB7Prompt(arguments.Prompt)
+		if b7.Detected {
+			var provided struct{ RepoAuthorization string }
+			_ = json.Unmarshal(action.Arguments, &provided)
+			if provided.RepoAuthorization != "" {
+				guard := toolBackend{module: b.module}
+				if err := guard.GuardExecutionAuthorization(ctx, assistantID, provided.RepoAuthorization, arguments.Prompt); err != nil {
+					if !errors.Is(err, ErrAuthorizationMismatch) {
+						return provided.RepoAuthorization, err
+					}
+				} else {
+					return "", nil
+				}
+			}
+		}
+	}
+	decision := EvaluatePolicy(PolicyInput{PermissionMode: permissionMode(a), Tool: action.Tool, DeviceID: arguments.DeviceID, CWD: arguments.CWD, ThreadID: arguments.ThreadID, Prompt: arguments.Prompt, RiskTags: arguments.RiskTags, AllowedScope: allowed, OwnedThread: ownedThread, ExecutionPolicyEnforceable: enforceable, AssistantWorkspaceRoot: "/agent-managed/puck/" + assistantID, B7: b7.Detected})
 	if decision.DeniedCode != "" {
 		return "", errors.New(decision.DeniedCode)
 	}
@@ -728,24 +817,41 @@ func (b toolBackend) Authorize(ctx context.Context, assistantID string, action p
 			actionType += ":" + specific
 		}
 	}
-	if matched, matchErr := b.module.store.MatchAuthorizationRule(ctx, assistantID, actionType, arguments.DeviceID, arguments.CWD); matchErr != nil {
-		return "", matchErr
-	} else if matched != nil {
-		text := fmt.Sprintf("已按“以后都允许”自动执行：%s", authorizationActionLabel(action.Tool, arguments.Action))
-		card, _ := json.Marshal(map[string]any{"action": actionType, "deviceId": arguments.DeviceID, "cwd": matched.CWD, "ruleId": matched.ID, "cardState": "auto_executed"})
-		_ = b.module.store.AppendMessage(ctx, Message{ID: newUUID(), AssistantID: assistantID, Role: "assistant", Kind: "notice", Text: text, CardJSON: string(card)})
-		return "", nil
+	if !b7.Detected {
+		if matched, matchErr := b.module.store.MatchAuthorizationRule(ctx, assistantID, actionType, arguments.DeviceID, arguments.CWD); matchErr != nil {
+			return "", matchErr
+		} else if matched != nil {
+			text := fmt.Sprintf("已按“以后都允许”自动执行：%s", authorizationActionLabel(action.Tool, arguments.Action))
+			card, _ := json.Marshal(map[string]any{"action": actionType, "deviceId": arguments.DeviceID, "cwd": matched.CWD, "ruleId": matched.ID, "cardState": "auto_executed"})
+			_ = b.module.store.AppendMessage(ctx, Message{ID: newUUID(), AssistantID: assistantID, Role: "assistant", Kind: "notice", Text: text, CardJSON: string(card)})
+			return "", nil
+		}
 	}
-	auth, err := NewAuthorizationService(b.module.store).Request(ctx, assistantID, FrozenAction{Tool: action.Tool, SourceMessageID: action.SourceMessageID, ActionType: actionType, DeviceID: arguments.DeviceID, CWD: filepath.Clean(arguments.CWD), Arguments: action.Arguments}, decision.Rules, 30*time.Minute)
+	frozen := FrozenAction{Tool: action.Tool, SourceMessageID: action.SourceMessageID, ActionType: actionType, DeviceID: arguments.DeviceID, CWD: filepath.Clean(arguments.CWD), Arguments: action.Arguments, B7: b7.Detected, Notice: B7CardNotice(arguments.Prompt)}
+	freezeAuthorizationGroupContext(b.module, assistantID, &frozen)
+	if b7.Detected {
+		frozen.Repo, frozen.PullRequest, frozen.HeadSHA, frozen.Tag, frozen.Target, frozen.RejectOnly = b7.Repo, b7.PullRequest, b7.HeadSHA, b7.Tag, b7.Target, b7.RejectOnly
+	}
+	var providedRepoAuthorization string
+	if b7.Detected {
+		var provided struct {
+			RepoAuthorization string
+			Mismatch          bool
+		}
+		_ = json.Unmarshal(action.Arguments, &provided)
+		providedRepoAuthorization = provided.RepoAuthorization
+	}
+	auth, err := NewAuthorizationService(b.module.store).Request(ctx, assistantID, frozen, decision.Rules, 30*time.Minute)
 	if err != nil {
 		return "", err
 	}
-	card, _ := json.Marshal(map[string]any{"authorizationId": auth.ID, "rules": decision.Rules, "actionHash": auth.ActionHash, "action": authorizationActionLabel(action.Tool, arguments.Action), "reason": arguments.Reason, "summary": arguments.Summary, "deviceId": arguments.DeviceID, "cwd": arguments.CWD, "riskTags": arguments.RiskTags, "expiresAt": auth.ExpiresAt, "cardState": "pending"})
+	b.module.rearmAuthorizationExpiry()
+	card, _ := json.Marshal(map[string]any{"authorizationId": auth.ID, "rules": decision.Rules, "actionHash": auth.ActionHash, "action": authorizationActionLabel(action.Tool, arguments.Action), "reason": arguments.Reason, "summary": arguments.Summary, "deviceId": arguments.DeviceID, "cwd": arguments.CWD, "riskTags": arguments.RiskTags, "expiresAt": auth.ExpiresAt, "cardState": "pending", "b7": auth.B7, "commandFamily": b7.Family, "actionType": auth.ActionType, "repo": auth.Repo, "pullRequest": auth.PullRequest, "headSha": auth.HeadSHA, "tag": auth.Tag, "target": auth.Target, "rejectOnly": auth.RejectOnly, "notice": B7CardNotice(arguments.Prompt), "commandSnippet": B7CommandSnippet(arguments.Prompt), "mismatch": providedRepoAuthorization != ""})
 	text := arguments.Summary
 	if text == "" {
 		text = "这个操作需要你确认后才能继续。"
 	}
-	_ = b.module.store.AppendMessage(ctx, Message{ID: "authorization-card:" + auth.ID, AssistantID: assistantID, Role: "assistant", Kind: "authorization", Text: text, CardJSON: string(card)})
+	_ = b.module.store.UpsertMessage(ctx, Message{ID: "authorization-card:" + auth.ID, AssistantID: assistantID, Role: "assistant", Kind: "authorization", Text: text, CardJSON: string(card)})
 	return auth.ID, pucktools.ErrAuthorizationRequired
 }
 
@@ -765,14 +871,18 @@ func (b toolBackend) PermissionMode(ctx context.Context, assistantID string) str
 }
 func (b toolBackend) SaveTask(ctx context.Context, task pucktools.Task) error {
 	pending := b.module.pendingTurn(task.AssistantID)
-	if task.Source == "" || task.SourceMessageID != "" && pending.messageID == task.SourceMessageID {
+	if task.Source == "" || b.isCurrentGroupSource(pending, task.SourceMessageID) {
 		task.Source = b.TaskSource(task.AssistantID, task.SourceMessageID)
 	}
 	groupID, chainKey := "", ""
-	if pending.groupID != "" && pending.messageID == task.SourceMessageID {
+	groupMessageID := task.SourceMessageID
+	if b.isCurrentGroupSource(pending, task.SourceMessageID) {
 		groupID, chainKey = pending.groupID, pending.chainKey
+		if strings.HasPrefix(pending.wake.TaskKey, "authorization:") && pending.wake.TaskKey == task.SourceMessageID {
+			groupMessageID = pending.messageID
+		}
 	}
-	if err := b.module.store.saveTaskOrigin(ctx, Task{ID: task.ID, AssistantID: task.AssistantID, Source: task.Source, SourceMessageID: task.SourceMessageID, DeviceID: task.DeviceID, CWD: task.CWD, NativeThreadID: task.NativeThreadID, Goal: task.Goal, Status: task.Status, LastTurnID: task.LastTurnID}, groupID, chainKey); err != nil {
+	if err := b.module.store.saveTaskOrigin(ctx, Task{ID: task.ID, AssistantID: task.AssistantID, Source: task.Source, SourceMessageID: task.SourceMessageID, DeviceID: task.DeviceID, CWD: task.CWD, NativeThreadID: task.NativeThreadID, Goal: task.Goal, Status: task.Status, LastTurnID: task.LastTurnID}, groupID, chainKey, groupMessageID); err != nil {
 		return err
 	}
 	card, _ := json.Marshal(map[string]any{"taskId": task.ID, "status": task.Status, "cardState": task.Status, "threadId": task.NativeThreadID, "deviceId": task.DeviceID, "cwd": task.CWD})
@@ -792,10 +902,13 @@ func (b toolBackend) Task(ctx context.Context, assistantID, taskID string) (puck
 }
 func (b toolBackend) TaskSource(assistantID, messageID string) string {
 	pending := b.module.pendingTurn(assistantID)
-	if pending.groupID != "" && pending.messageID == messageID {
+	if b.isCurrentGroupSource(pending, messageID) {
 		return "group"
 	}
 	return "conversation"
+}
+func (b toolBackend) isCurrentGroupSource(pending pendingBrainTurn, messageID string) bool {
+	return pending.groupID != "" && (pending.messageID == messageID || strings.HasPrefix(pending.wake.TaskKey, "authorization:") && pending.wake.TaskKey == messageID)
 }
 func (b toolBackend) TaskBySourceMessage(ctx context.Context, assistantID, sourceMessageID string) (pucktools.Task, error) {
 	task, err := b.module.store.taskBySource(ctx, assistantID, b.TaskSource(assistantID, sourceMessageID), sourceMessageID)
@@ -1326,6 +1439,9 @@ func (m *Module) update(ctx context.Context, raw json.RawMessage) relay.PuckResp
 }
 
 func (m *Module) brainReady(deviceID string) bool {
+	if m.brainReadyOverrideForTest != nil {
+		return *m.brainReadyOverrideForTest
+	}
 	for _, device := range m.bridge.Devices() {
 		if device["deviceId"] == deviceID {
 			caps, _ := device["capabilities"].(map[string]bool)
@@ -1512,9 +1628,13 @@ func (m *Module) message(ctx context.Context, raw json.RawMessage) relay.PuckRes
 	}
 	previous := m.clearPending(a.ID)
 	if previous.groupID != "" && previous.wake.ID != "" && !m.store.groupWakePosted(ctx, previous.wake.ID) {
-		previous.wake.NotBefore = m.nextWakeTimeLocked(ctx, a.ID, previous.wake.TaskKey, m.now())
-		if err := m.store.UpsertBrainWake(ctx, previous.wake); err != nil {
-			return moduleError("PUCK_UNAVAILABLE", err.Error())
+		if strings.HasPrefix(previous.wake.TaskKey, "authorization:") {
+			_, _ = m.store.db.ExecContext(ctx, `UPDATE brain_wakes SET not_before=? WHERE id=?`, nowText(m.nextWakeTimeLocked(ctx, a.ID, previous.wake.TaskKey, m.now())), previous.wake.ID)
+		} else {
+			previous.wake.NotBefore = m.nextWakeTimeLocked(ctx, a.ID, previous.wake.TaskKey, m.now())
+			if err := m.store.UpsertBrainWake(ctx, previous.wake); err != nil {
+				return moduleError("PUCK_UNAVAILABLE", err.Error())
+			}
 		}
 	} else if previous.groupID != "" && previous.wake.ID != "" {
 		_, _ = m.store.db.ExecContext(ctx, `DELETE FROM bot_inbox WHERE assistant_id=? AND source='group' AND message_id=?`, a.ID, previous.messageID)
@@ -1908,36 +2028,76 @@ func (m *Module) decideAuthorization(ctx context.Context, raw json.RawMessage) r
 	if err != nil {
 		return notFound()
 	}
-	service := NewAuthorizationService(m.store)
+	if (auth.Status == "pending" || auth.Status == "approved") && auth.ExpiresAtMS <= m.now().UnixMilli() {
+		if err := m.expireAuthorizationNow(ctx, auth, ""); err != nil && !errors.Is(err, ErrAuthorizationConsumed) {
+			return moduleError("PUCK_UNAVAILABLE", err.Error())
+		}
+		m.pumpAssistant(ctx, input.AssistantID)
+		return moduleError("AUTHORIZATION_EXPIRED", "authorization expired")
+	}
 	if input.Decision == "approve_always" {
 		var action FrozenAction
-		if json.Unmarshal([]byte(auth.ActionJSON), &action) != nil || !m.knownDevice(action.DeviceID) {
+		if json.Unmarshal([]byte(auth.ActionJSON), &action) != nil || !strings.HasPrefix(action.ActionType, "repo:") && !m.knownDevice(action.DeviceID) {
 			return moduleError("AUTHORIZATION_SCOPE_INVALID", "authorization scope is unavailable")
 		}
 	}
-	if err := service.Decide(ctx, input.AssistantID, input.AuthorizationID, input.Decision, auth.ActionHash); err != nil {
+	if err := m.decideStoredAuthorization(ctx, auth, input.Decision, aBrainHost(m, ctx, input.AssistantID)); err != nil {
 		code := "AUTHORIZATION_INVALID"
 		if errors.Is(err, ErrAuthorizationScopeInvalid) {
 			code = "AUTHORIZATION_SCOPE_INVALID"
+		} else if errors.Is(err, ErrAuthorizationExpired) {
+			code = "AUTHORIZATION_EXPIRED"
 		}
 		return moduleError(code, err.Error())
 	}
-	if input.Decision == "reject" {
-		_ = m.finalizeCard(ctx, input.AssistantID, "authorization-card:"+input.AuthorizationID, "rejected", nil)
-		return accepted(map[string]any{"state": "rejected"})
+	if auth.Kind == "decision" {
+		m.pumpAuthorizationDecision(input.AssistantID)
+		state := input.Decision
+		if input.Decision != "reject" {
+			state = "approved"
+		}
+		return accepted(map[string]any{"state": state, "decision": input.Decision})
 	}
-	action, err := service.Consume(ctx, input.AssistantID, input.AuthorizationID)
-	if err != nil {
+	var action FrozenAction
+	if err := json.Unmarshal([]byte(auth.ActionJSON), &action); err != nil {
 		return moduleError("AUTHORIZATION_INVALID", err.Error())
 	}
-	result := m.tools.ExecuteAuthorized(ctx, pucktools.Call{AssistantID: input.AssistantID, SourceMessageID: action.SourceMessageID, Tool: action.Tool, Arguments: action.Arguments})
+	result := pucktools.ToolResult{Success: true, Code: "REJECTED"}
+	if input.Decision != "reject" {
+		result = m.tools.ExecuteAuthorized(ctx, pucktools.Call{AssistantID: input.AssistantID, SourceMessageID: action.SourceMessageID, Tool: action.Tool, Arguments: action.Arguments})
+	}
 	if !result.Success {
 		_ = m.finalizeCard(ctx, input.AssistantID, "authorization-card:"+input.AuthorizationID, "failed", map[string]any{"error": result.Message})
-		_ = m.store.AppendMessage(ctx, Message{ID: newUUID(), AssistantID: input.AssistantID, Role: "assistant", Kind: "error", Text: result.Message})
 		return moduleError(result.Code, result.Message)
 	}
-	_ = m.finalizeCard(ctx, input.AssistantID, "authorization-card:"+input.AuthorizationID, "consumed", map[string]any{"decision": input.Decision})
-	return accepted(map[string]any{"state": "consumed", "result": result.Data})
+	if err := m.finalizeCard(ctx, input.AssistantID, "authorization-card:"+input.AuthorizationID, "used", map[string]any{"executionOutcome": "accepted"}); err != nil {
+		return moduleError("PUCK_UNAVAILABLE", "authorization execution receipt could not be recorded")
+	}
+	return accepted(map[string]any{"state": "used", "result": result.Data})
+}
+
+func (m *Module) pumpAuthorizationDecision(assistantID string) {
+	if m.rootCtx.Err() != nil {
+		return
+	}
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		if m.authorizationDecisionPumpFinishedForTest != nil {
+			defer m.authorizationDecisionPumpFinishedForTest()
+		}
+		m.lifecycle.RLock()
+		defer m.lifecycle.RUnlock()
+		m.pumpAssistant(m.rootCtx, assistantID)
+	}()
+}
+
+func aBrainHost(m *Module, ctx context.Context, assistantID string) string {
+	a, err := m.store.Assistant(ctx, assistantID)
+	if err != nil {
+		return ""
+	}
+	return a.BrainDeviceID
 }
 
 func (m *Module) knownDevice(deviceID string) bool {

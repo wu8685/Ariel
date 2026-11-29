@@ -1,0 +1,10 @@
+gh api repos/owner/repo/pulls/27 --method GET
+gh pr checks 27 -R owner/repo
+gh pr diff 27 -R owner/repo
+gh pr list -R owner/repo
+gh pr status -R owner/repo
+gh pr view 27 -R owner/repo
+git branch --list
+git branch --show-current
+git show --stat --oneline HEAD
+git show HEAD:docs/testing/0152-p2-repo-action-rules.md

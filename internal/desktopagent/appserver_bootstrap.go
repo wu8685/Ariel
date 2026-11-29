@@ -15,10 +15,13 @@ import (
 	"github.com/wu8685/Ariel/internal/modelsettings"
 )
 
-type AppServerBootstrapper struct{ Binary string }
+type AppServerBootstrapper struct {
+	Binary           string
+	startInteractive func(context.Context, string, string) (executionProcess, error)
+}
 
 type appServerBootstrapLive struct {
-	process                 *appserver.InteractiveProcess
+	process                 executionProcess
 	threadID, turnID, cwd   string
 	clientMessageID         string
 	mu                      sync.Mutex
@@ -29,6 +32,11 @@ type appServerBootstrapLive struct {
 	updates                 chan struct{}
 	terminal                chan struct{}
 	terminalOnce, closeOnce sync.Once
+}
+
+type executionProcess interface {
+	brainProcess
+	Err() error
 }
 
 func (b AppServerBootstrapper) Bootstrap(ctx context.Context, cwd, messageID, text string, images []string) (BootstrapResult, error) {
@@ -47,7 +55,17 @@ func (b AppServerBootstrapper) bootstrap(ctx context.Context, cwd, messageID, te
 	if b.Binary == "" {
 		return BootstrapResult{}, appserver.ErrMethodUnavailable
 	}
-	process, err := appserver.StartInteractive(ctx, b.Binary, cwd)
+	canonical, canonicalErr := canonicalProjectDirectory(cwd)
+	if canonicalErr == nil {
+		cwd = canonical
+	}
+	start := b.startInteractive
+	if start == nil {
+		start = func(ctx context.Context, binary, cwd string) (executionProcess, error) {
+			return appserver.StartInteractive(ctx, binary, cwd)
+		}
+	}
+	process, err := start(ctx, b.Binary, cwd)
 	if err != nil {
 		return BootstrapResult{}, err
 	}

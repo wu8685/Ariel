@@ -10,7 +10,7 @@
     "test": "vitest run",
     "test:ui": "playwright test",
     "test:ui:update": "playwright test --update-snapshots",
-    "generate:protocol": "json2ts -i ../protocol/v1.schema.json -o src/generated/protocol.d.ts"
+    "generate:protocol": "json2ts -i ../protocol/v1.schema.json -o src/generated/protocol.d.ts && node scripts/generate-puck-authorization.mjs"
   },
   "dependencies": {
     "@noble/hashes": "2.4.0",

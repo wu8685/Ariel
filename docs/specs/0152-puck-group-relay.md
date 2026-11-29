@@ -299,7 +299,7 @@ CREATE TABLE group_relay_chains (
 ## 12. 分期（每个阶段一个 PR）
 
 1. **P1**：只用 Codex。改掉 `groupMessage` 的广播与打断；inbox 来源列；`post_group`；`group:` 唤醒与群历史注入；不带 @ 的默认行为；禁止自己 @ 自己；同一消息多次 @ 去重；1:1 打断群唤醒后回队；群唤醒间隔；总开关；§10 的投递改造。**§8 链预算也在 P1**（2026-11-28 Walk 选方案 A）：`group_relay_chains` 链表随 schema 14 建立，按 issue／PR 分链计跳，6 跳上限，连续 2 跳无产出停止，停下时只 @Walk 一次，Walk 回复后清零续跑，多条 stopped 链须点名，全局与单群开关。验收按 §14.4 与 §14.6 的链字段条目。
-2. **P2**：0138 仓库动作规则（§9、§14.9）。用 lauren 风格的流程做真实验收。
+2. **P2**：0138 仓库动作规则（§9、§14.9）。用 lauren 风格的流程做真实验收。详细设计见 [0152-p2-repo-action-rules.md](0152-p2-repo-action-rules.md)（待批准）。
 3. **P3**：`start_task` 增加 `harness=codex|claude`，接上 Claude Code 执行会话。
 
 上线生产仍按 Ariel 现有的部署和回滚流程，由 Walk 点头再切。

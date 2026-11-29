@@ -31,13 +31,19 @@ type stack struct {
 
 	module       *puck.Module
 	groupBridge  *groupBridge
+	clock        *p2HarnessClock
 	relay        *relay.Server
 	server       *http.Server
 	listener     net.Listener
 	agentCancel  context.CancelFunc
 	agentDone    chan error
 	brainTurnsMu sync.Mutex
-	brainTurns   []string
+	brainTurns   []brainTurnObservation
+}
+
+type brainTurnObservation struct {
+	assistantID, clientMessageID string
+	wakeKey                      string
 }
 
 func newStack(iso Isolation) (*stack, error) {
@@ -77,7 +83,11 @@ func (s *stack) startRelay(ctx context.Context) error {
 		return err
 	}
 	observed := observeGroupBridge(ctx, r.PuckBridge())
-	module, err := puck.NewModule(s.iso.PuckDir, observed)
+	if s.clock == nil {
+		s.clock = newP2HarnessClock(time.Now())
+		s.clock.runInRealTime()
+	}
+	module, err := puck.NewModuleWithClock(s.iso.PuckDir, observed, s.clock)
 	if err != nil {
 		listener.Close()
 		return err
@@ -125,12 +135,7 @@ func (s *stack) startAgent(ctx context.Context) error {
 		done <- desktopagent.Run(agentCtx, desktopagent.Config{
 			URL: "ws://" + s.listen + "/ws", Token: s.token, DeviceID: s.deviceID, DeviceName: "Puck E2E",
 			Binary: s.iso.CodexBinary, CWD: s.iso.AgentStateDir,
-			PuckBrain: true, PuckRoot: s.iso.BrainRoot, Headless: true,
-			BrainTurnStarted: func(clientMessageID string) {
-				s.brainTurnsMu.Lock()
-				s.brainTurns = append(s.brainTurns, clientMessageID)
-				s.brainTurnsMu.Unlock()
-			},
+			PuckBrain: true, PuckRoot: s.iso.BrainRoot, Headless: true, BrainTurnObserved: s.recordBrainTurnWithWake,
 		})
 	}()
 	s.agentCancel, s.agentDone = cancel, done
@@ -140,8 +145,49 @@ func (s *stack) startAgent(ctx context.Context) error {
 func (s *stack) drainBrainTurns() []string {
 	s.brainTurnsMu.Lock()
 	defer s.brainTurnsMu.Unlock()
-	ids := s.brainTurns
+	ids := make([]string, 0, len(s.brainTurns))
+	for _, observation := range s.brainTurns {
+		ids = append(ids, observation.clientMessageID)
+	}
 	s.brainTurns = nil
+	return ids
+}
+
+func (s *stack) recordBrainTurn(assistantID, clientMessageID string) {
+	s.brainTurnsMu.Lock()
+	defer s.brainTurnsMu.Unlock()
+	s.brainTurns = append(s.brainTurns, brainTurnObservation{assistantID: assistantID, clientMessageID: clientMessageID})
+}
+
+func (s *stack) recordBrainTurnWithWake(assistantID, clientMessageID, wakeKey string) {
+	s.recordBrainTurn(assistantID, clientMessageID)
+	if wakeKey == "" {
+		return
+	}
+	s.brainTurnsMu.Lock()
+	defer s.brainTurnsMu.Unlock()
+	s.brainTurns[len(s.brainTurns)-1].wakeKey = wakeKey
+}
+
+func (s *stack) snapshotBrainTurns() []brainTurnObservation {
+	s.brainTurnsMu.Lock()
+	defer s.brainTurnsMu.Unlock()
+	return append([]brainTurnObservation(nil), s.brainTurns...)
+}
+
+func (s *stack) drainBrainTurnsFor(assistantID string) []string {
+	s.brainTurnsMu.Lock()
+	defer s.brainTurnsMu.Unlock()
+	var ids []string
+	var remaining []brainTurnObservation
+	for _, observation := range s.brainTurns {
+		if observation.assistantID == assistantID {
+			ids = append(ids, observation.clientMessageID)
+		} else {
+			remaining = append(remaining, observation)
+		}
+	}
+	s.brainTurns = remaining
 	return ids
 }
 

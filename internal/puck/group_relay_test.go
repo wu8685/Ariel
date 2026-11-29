@@ -220,7 +220,7 @@ func Test0152SchemaMigrationAtomicity(t *testing.T) {
 					t.Fatal("failed migration changed inbox columns")
 				}
 			} else {
-				if err != nil || version != 14 {
+				if err != nil || version != storeSchemaVersion {
 					t.Fatalf("migration version=%d err=%v", version, err)
 				}
 				var migrated int

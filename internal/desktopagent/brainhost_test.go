@@ -291,6 +291,35 @@ func TestBrainHostReportsSuccessfulTurnClientMessage(t *testing.T) {
 	}
 }
 
+func TestBrainHostObservesAcceptedTurnAssistantScope(t *testing.T) {
+	process := newFakeBrainProcess()
+	var observed [][3]string
+	host := NewBrainHost(BrainHostConfig{Enabled: true, Binary: "codex", Root: t.TempDir(), Start: func(context.Context, string, string) (brainProcess, error) {
+		return process, nil
+	}, TurnObserved: func(assistantID, clientMessageID, wakeKey string) {
+		observed = append(observed, [3]string{assistantID, clientMessageID, wakeKey})
+	}})
+	defer host.Close()
+	threadID, err := host.Ensure(context.Background(), BrainEnsure{AssistantID: "assistant-a", Name: "A", DeveloperInstructions: "fixture", ToolsetVersion: 15})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := host.Turn(context.Background(), "unknown", "rejected-message", "fixture", nil, "", ""); err == nil {
+		t.Fatal("unknown thread was accepted")
+	}
+	if len(observed) != 0 {
+		t.Fatal("rejected turn was reported as accepted")
+	}
+	text := "PUCK_ENVELOPE assistant=assistant-a nonce=fixture kind=authorization\n" +
+		`{"source":"authorization","authorizationId":"auth-a","decision":"reject"}` + "\nfixture"
+	if _, err := host.Turn(context.Background(), threadID, "accepted-message", text, nil, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if len(observed) != 1 || observed[0] != [3]string{"assistant-a", "accepted-message", "authorization:auth-a:reject"} {
+		t.Fatalf("accepted turn observations=%+v", observed)
+	}
+}
+
 func TestBrainHostTurnsFailedCompletionIntoSafeTerminalMessage(t *testing.T) {
 	capture := &capturedPhases{}
 	restore := SetPhaseLogger(slog.New(capture))

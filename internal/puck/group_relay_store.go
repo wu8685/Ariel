@@ -317,7 +317,7 @@ func (s *Store) groupWakePosted(ctx context.Context, wakeID string) bool {
 }
 
 func (s *Store) groupTaskWakeSuspended(ctx context.Context, wake BrainWake) (bool, error) {
-	if strings.HasPrefix(wake.TaskKey, "group:") {
+	if strings.HasPrefix(wake.TaskKey, "group:") || strings.HasPrefix(wake.TaskKey, "authorization:") {
 		return false, nil
 	}
 	var suspended bool
@@ -330,7 +330,11 @@ func (s *Store) groupTaskWakeSuspended(ctx context.Context, wake BrainWake) (boo
 	return suspended, err
 }
 
-func (s *Store) saveTaskOrigin(ctx context.Context, task Task, groupID, chainKey string) error {
+func (s *Store) saveTaskOrigin(ctx context.Context, task Task, groupID, chainKey string, originMessageIDs ...string) error {
+	groupMessageID := task.SourceMessageID
+	if len(originMessageIDs) != 0 {
+		groupMessageID = originMessageIDs[0]
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -342,7 +346,7 @@ func (s *Store) saveTaskOrigin(ctx context.Context, task Task, groupID, chainKey
 	if groupID != "" {
 		_, err = tx.ExecContext(ctx, `INSERT INTO task_group_context(task_id,group_id,message_id,chain_key)
 			VALUES(?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET group_id=excluded.group_id,message_id=excluded.message_id,chain_key=excluded.chain_key`,
-			task.ID, groupID, task.SourceMessageID, chainKey)
+			task.ID, groupID, groupMessageID, chainKey)
 	} else if task.Source == "conversation" {
 		_, err = tx.ExecContext(ctx, `DELETE FROM task_group_context WHERE task_id=?`, task.ID)
 	}

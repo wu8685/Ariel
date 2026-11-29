@@ -14,7 +14,7 @@ import (
 	"unicode/utf8"
 )
 
-const Version = 14
+const Version = 15
 const canonicalMutationToolVersion = 2
 
 const (
@@ -40,28 +40,31 @@ type FieldError struct {
 	Field    string `json:"field"`
 	Reason   string `json:"reason"`
 	Expected string `json:"expected"`
+	Code     string `json:"code,omitempty"`
 }
 
 type StartTaskRequest struct {
-	DeviceID         string   `json:"deviceId"`
-	CWD              string   `json:"cwd"`
-	Goal             string   `json:"goal"`
-	Prompt           string   `json:"prompt"`
-	RiskTags         []string `json:"riskTags"`
-	ClientTaskID     string   `json:"clientTaskId"`
-	IncludeMessages  []string `json:"includeMessages,omitempty"`
-	ReferenceThreads []string `json:"referenceThreads,omitempty"`
+	DeviceID          string   `json:"deviceId"`
+	CWD               string   `json:"cwd"`
+	Goal              string   `json:"goal"`
+	Prompt            string   `json:"prompt"`
+	RiskTags          []string `json:"riskTags"`
+	ClientTaskID      string   `json:"clientTaskId"`
+	IncludeMessages   []string `json:"includeMessages,omitempty"`
+	ReferenceThreads  []string `json:"referenceThreads,omitempty"`
+	RepoAuthorization string   `json:"repoAuthorization,omitempty"`
 }
 
 type SendTurnRequest struct {
-	TaskID           string   `json:"taskId,omitempty"`
-	DeviceID         string   `json:"deviceId,omitempty"`
-	ThreadID         string   `json:"threadId,omitempty"`
-	Text             string   `json:"text"`
-	RiskTags         []string `json:"riskTags"`
-	ClientMessageID  string   `json:"clientMessageId"`
-	IncludeMessages  []string `json:"includeMessages,omitempty"`
-	ReferenceThreads []string `json:"referenceThreads,omitempty"`
+	TaskID            string   `json:"taskId,omitempty"`
+	DeviceID          string   `json:"deviceId,omitempty"`
+	ThreadID          string   `json:"threadId,omitempty"`
+	Text              string   `json:"text"`
+	RiskTags          []string `json:"riskTags"`
+	ClientMessageID   string   `json:"clientMessageId"`
+	IncludeMessages   []string `json:"includeMessages,omitempty"`
+	ReferenceThreads  []string `json:"referenceThreads,omitempty"`
+	RepoAuthorization string   `json:"repoAuthorization,omitempty"`
 }
 
 type QuestionOption struct {
@@ -97,11 +100,16 @@ type ShareResultRequest struct {
 }
 
 type AuthorizationRequest struct {
-	Action   string `json:"action"`
-	Reason   string `json:"reason"`
-	DeviceID string `json:"deviceId,omitempty"`
-	CWD      string `json:"cwd,omitempty"`
-	Summary  string `json:"summary,omitempty"`
+	Action      string `json:"action"`
+	Reason      string `json:"reason"`
+	DeviceID    string `json:"deviceId,omitempty"`
+	CWD         string `json:"cwd,omitempty"`
+	Summary     string `json:"summary,omitempty"`
+	Repo        string `json:"repo,omitempty"`
+	PullRequest int    `json:"pullRequest,omitempty"`
+	HeadSHA     string `json:"headSha,omitempty"`
+	Tag         string `json:"tag,omitempty"`
+	Target      string `json:"target,omitempty"`
 }
 
 type Definition struct {
@@ -124,7 +132,11 @@ func DefinitionFor(version int, name string) (Definition, bool) {
 	case "share_result":
 		return Definition{Name: name, Description: "以结构化结果卡分享已经验证的文件、Diff、PR、thread 或 URL，不要在正文倾倒原始 JSON。", InputSchema: shareResultSchema()}, true
 	case "request_authorization":
-		return Definition{Name: name, Description: "请求用户授权敏感动作；说明 action、reason，并尽量提供 deviceId、绝对 cwd 与摘要供卡片展示。", InputSchema: authorizationSchema()}, true
+		description := "请求用户授权敏感动作；说明 action、reason，并尽量提供 deviceId、绝对 cwd 与摘要供卡片展示。"
+		if version >= 15 {
+			description = "合并只用 squash_merge，打 tag 只用 create_tag，并提供规范化 repo 与完整对象 SHA。后续命令必须使用显式 -R、--squash、--match-head-commit 或 --target。结果可能是立即放行、AUTHORIZATION_REQUIRED 后唤醒，或拒绝。合并和打 tag 一律走规则或卡片，Full Access 也不例外。本工具只取得授权，不执行合并；执行调用的 repoAuthorization 填授权 id。"
+		}
+		return Definition{Name: name, Description: description, InputSchema: authorizationSchema(version)}, true
 	case "watch_thread":
 		return Definition{Name: name, Description: "只读监听一条本助理没有启动的现有 Codex 会话。deviceId 可省略：这条会话只绑定过一台设备、只有一台设备在线，或能确定大脑自己的主机时会自动选。until 写用户要等的结果，例如“发布完成”或“卡住了”。中间进度不会打扰用户；出现明确结果、失败、卡住或停止时才通知，然后取消监听。不会发送 turn，也不授予执行权。只有返回 watching 为 true 之后，才能向用户承诺会主动通知。", InputSchema: watchThreadSchema()}, true
 	case "finish_task":
@@ -476,6 +488,10 @@ func DecodeShareResult(raw json.RawMessage) (ShareResultRequest, []FieldError) {
 }
 
 func DecodeAuthorization(raw json.RawMessage) (AuthorizationRequest, []FieldError) {
+	return DecodeAuthorizationByToolsetVersion(Version, raw)
+}
+
+func DecodeAuthorizationByToolsetVersion(version int, raw json.RawMessage) (AuthorizationRequest, []FieldError) {
 	var result AuthorizationRequest
 	fields, detail := decodeObject(raw)
 	if detail != nil {
@@ -490,7 +506,11 @@ func DecodeAuthorization(raw json.RawMessage) (AuthorizationRequest, []FieldErro
 	); len(details) != 0 {
 		return result, details
 	}
-	if details := rejectUnknown(fields, "action", "reason", "deviceId", "cwd", "summary"); len(details) != 0 {
+	allowed := []string{"action", "reason", "deviceId", "cwd", "summary"}
+	if version >= 15 {
+		allowed = append(allowed, "repo", "pullRequest", "headSha", "tag", "target")
+	}
+	if details := rejectUnknown(fields, allowed...); len(details) != 0 {
 		return result, details
 	}
 	if detail := requiredString(fields, "action", &result.Action, "non-empty string"); detail != nil {
@@ -513,16 +533,69 @@ func DecodeAuthorization(raw json.RawMessage) (AuthorizationRequest, []FieldErro
 	if result.CWD != "" && !filepath.IsAbs(result.CWD) {
 		return result, fieldError("cwd", "value must be absolute", "absolute path")
 	}
+	if version >= 15 {
+		for _, field := range []struct {
+			name   string
+			target *string
+		}{{"repo", &result.Repo}, {"headSha", &result.HeadSHA}, {"tag", &result.Tag}, {"target", &result.Target}} {
+			name, target := field.name, field.target
+			if value, ok := fields[name]; ok && (json.Unmarshal(value, target) != nil || *target == "") {
+				return result, fieldError(name, "value has invalid type or is empty", "non-empty string")
+			}
+		}
+		if value, ok := fields["pullRequest"]; ok && (json.Unmarshal(value, &result.PullRequest) != nil || result.PullRequest <= 0) {
+			return result, fieldError("pullRequest", "value has invalid type or range", "positive integer")
+		}
+		action, err := NormalizeRepoAction(result.Action)
+		if err != nil {
+			detail := FieldError{Field: "action", Reason: "unsupported repository action alias", Expected: "squash_merge or create_tag"}
+			if repositoryError, ok := err.(*RepoError); ok {
+				detail.Code = repositoryError.Code
+			}
+			return result, []FieldError{detail}
+		}
+		if action != "" {
+			reference, err := NormalizeRepo(result.Repo)
+			if err != nil {
+				detail := FieldError{Field: "repo", Reason: "invalid repository", Expected: "github.com owner/name"}
+				if repositoryError, ok := err.(*RepoError); ok {
+					detail.Code = repositoryError.Code
+				}
+				return result, []FieldError{detail}
+			}
+			if reference.PullRequest != 0 && result.PullRequest != 0 && reference.PullRequest != result.PullRequest {
+				return result, fieldError("pullRequest", "conflicts with repository PR link", "same pull request")
+			}
+			if result.PullRequest == 0 {
+				result.PullRequest = reference.PullRequest
+			}
+			if action == "repo:squash_merge" && (result.PullRequest <= 0 || !ValidSHA(result.HeadSHA)) {
+				return result, fieldError("headSha", "squash_merge requires a PR and a 40-character commit SHA", "pullRequest and headSha")
+			}
+			if action == "repo:create_tag" && (!ValidTag(result.Tag) || !ValidSHA(result.Target)) {
+				return result, fieldError("target", "create_tag requires a valid tag and a 40-character commit SHA", "tag and target")
+			}
+			result.HeadSHA, result.Target = strings.ToLower(result.HeadSHA), strings.ToLower(result.Target)
+		}
+	}
 	return result, nil
 }
 
 func DecodeStartTask(raw json.RawMessage) (StartTaskRequest, []FieldError) {
+	return DecodeStartTaskByToolsetVersion(Version, raw)
+}
+
+func DecodeStartTaskByToolsetVersion(version int, raw json.RawMessage) (StartTaskRequest, []FieldError) {
 	var value StartTaskRequest
 	fields, detail := decodeObject(raw)
 	if detail != nil {
 		return value, []FieldError{*detail}
 	}
-	if details := rejectUnknown(fields, "deviceId", "cwd", "goal", "prompt", "riskTags", "clientTaskId", "includeMessages", "referenceThreads"); len(details) != 0 {
+	allowed := []string{"deviceId", "cwd", "goal", "prompt", "riskTags", "clientTaskId", "includeMessages", "referenceThreads"}
+	if version >= 15 {
+		allowed = append(allowed, "repoAuthorization")
+	}
+	if details := rejectUnknown(fields, allowed...); len(details) != 0 {
 		return value, details
 	}
 	checks := []struct {
@@ -564,16 +637,29 @@ func DecodeStartTask(raw json.RawMessage) (StartTaskRequest, []FieldError) {
 	if details = decodeOptionalIDs(fields, "referenceThreads", &value.ReferenceThreads); len(details) != 0 {
 		return value, details
 	}
+	if version >= 15 {
+		if rawID, ok := fields["repoAuthorization"]; ok && (json.Unmarshal(rawID, &value.RepoAuthorization) != nil || value.RepoAuthorization == "" || len(value.RepoAuthorization) > maxIDLength) {
+			return value, fieldError("repoAuthorization", "value has invalid type or length", "non-empty authorization id")
+		}
+	}
 	return value, nil
 }
 
 func DecodeSendTurn(raw json.RawMessage) (SendTurnRequest, []FieldError) {
+	return DecodeSendTurnByToolsetVersion(Version, raw)
+}
+
+func DecodeSendTurnByToolsetVersion(version int, raw json.RawMessage) (SendTurnRequest, []FieldError) {
 	var value SendTurnRequest
 	fields, detail := decodeObject(raw)
 	if detail != nil {
 		return value, []FieldError{*detail}
 	}
-	if details := rejectUnknown(fields, "taskId", "deviceId", "threadId", "text", "riskTags", "clientMessageId", "includeMessages", "referenceThreads"); len(details) != 0 {
+	allowed := []string{"taskId", "deviceId", "threadId", "text", "riskTags", "clientMessageId", "includeMessages", "referenceThreads"}
+	if version >= 15 {
+		allowed = append(allowed, "repoAuthorization")
+	}
+	if details := rejectUnknown(fields, allowed...); len(details) != 0 {
 		return value, details
 	}
 	if detail := requiredString(fields, "text", &value.Text, "non-empty string with at most 65536 characters"); detail != nil {
@@ -612,6 +698,11 @@ func DecodeSendTurn(raw json.RawMessage) (SendTurnRequest, []FieldError) {
 	}
 	if details = decodeOptionalIDs(fields, "referenceThreads", &value.ReferenceThreads); len(details) != 0 {
 		return value, details
+	}
+	if version >= 15 {
+		if rawID, ok := fields["repoAuthorization"]; ok && (json.Unmarshal(rawID, &value.RepoAuthorization) != nil || value.RepoAuthorization == "" || len(value.RepoAuthorization) > maxIDLength) {
+			return value, fieldError("repoAuthorization", "value has invalid type or length", "non-empty authorization id")
+		}
 	}
 	return value, nil
 }
@@ -785,6 +876,9 @@ func startTaskSchema(version int) map[string]any {
 		properties["includeMessages"] = idListSchema("可选。这些 Ariel 消息里点名的、本助理拥有或监听过的会话会作为参考附上，不会把消息正文贴进子会话。")
 		properties["referenceThreads"] = idListSchema("可选。本助理自己的 taskId 或监听过的 threadId，作为参考会话附上。")
 	}
+	if version >= 15 {
+		properties["repoAuthorization"] = stringProperty(1, maxIDLength)
+	}
 	return map[string]any{
 		"type":                 "object",
 		"additionalProperties": false,
@@ -806,6 +900,9 @@ func sendTurnSchema(version int) map[string]any {
 	if version >= 10 {
 		properties["includeMessages"] = idListSchema("可选。这些 Ariel 消息里点名的、本助理拥有或监听过的会话会作为参考附上，不会把消息正文贴进子会话。")
 		properties["referenceThreads"] = idListSchema("可选。本助理自己的 taskId 或监听过的 threadId，作为参考会话附上。")
+	}
+	if version >= 15 {
+		properties["repoAuthorization"] = stringProperty(1, maxIDLength)
 	}
 	return map[string]any{
 		"type":                 "object",
@@ -872,10 +969,18 @@ func shareResultSchema() map[string]any {
 	}
 }
 
-func authorizationSchema() map[string]any {
-	return map[string]any{"type": "object", "additionalProperties": false, "required": []string{"action", "reason"}, "properties": map[string]any{
+func authorizationSchema(version int) map[string]any {
+	properties := map[string]any{
 		"action": stringProperty(1, 512), "reason": stringProperty(1, 2048), "deviceId": stringProperty(1, maxIDLength), "cwd": map[string]any{"type": "string", "minLength": 1, "maxLength": maxCWDLength, "pattern": "^/"}, "summary": stringProperty(1, 2048),
-	}, "examples": []any{map[string]any{"action": "deploy", "reason": "需要发布已验证版本", "deviceId": "desktop-local", "cwd": "/workspace", "summary": "部署测试环境"}}}
+	}
+	if version >= 15 {
+		properties["repo"] = stringProperty(1, 512)
+		properties["pullRequest"] = map[string]any{"type": "integer", "minimum": 1}
+		properties["headSha"] = stringProperty(40, 40)
+		properties["tag"] = stringProperty(1, 128)
+		properties["target"] = stringProperty(40, 40)
+	}
+	return map[string]any{"type": "object", "additionalProperties": false, "required": []string{"action", "reason"}, "properties": properties, "examples": []any{map[string]any{"action": "deploy", "reason": "需要发布已验证版本", "deviceId": "desktop-local", "cwd": "/workspace", "summary": "部署测试环境"}}}
 }
 
 type FinishTaskRequest struct {
