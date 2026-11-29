@@ -602,6 +602,32 @@ func (r *runner) scenarioP2ClaimRevocation() ScenarioResult {
 	if err != nil || ruleID == "" {
 		return passResult(id, name, []Check{{Name: "claim-rule-binding"}})
 	}
+	db, err = openStateDB(r.stack.iso.DBPath)
+	if err != nil {
+		return passResult(id, name, []Check{{Name: "claim-race-db"}})
+	}
+	_, err = db.Exec(`DELETE FROM authorization_rules WHERE id=? AND assistant_id=?`, ruleID, bot)
+	db.Close()
+	if err != nil {
+		return passResult(id, name, []Check{{Name: "claim-revoke-race"}})
+	}
+	if err := r.p2Send(bot, groupID, "", p2Action{Stage: "merge_execute_wait", Repo: "sandbox/claim", PullRequest: "51", HeadSHA: p2FixtureSHA, AuthorizationID: authorizationID}); err != nil || !r.p2Await(func() bool { return r.stack.groupBridge.idle(bot) }) {
+		return passResult(id, name, []Check{{Name: "claim-race-execution-returned"}})
+	}
+	_, raceErr := readRepoLedger(r.stack.iso.RepoLedger)
+	raceClean := raceErr == nil && r.p2LedgerCount("repo:squash_merge", "sandbox/claim", "51") == 0
+	if !raceClean {
+		return passResult(id, name, []Check{{Name: "claim-race-has-no-ledger"}})
+	}
+	db, err = openStateDB(r.stack.iso.DBPath)
+	if err != nil {
+		return passResult(id, name, []Check{{Name: "claim-restore-db"}})
+	}
+	_, err = db.Exec(`INSERT INTO authorization_rules(id,assistant_id,action_type,device_id,cwd_root,repo,host,created_at) VALUES(?,?,'repo:squash_merge','','','sandbox/claim','fixture',?)`, ruleID, bot, time.Now().Format(time.RFC3339Nano))
+	db.Close()
+	if err != nil {
+		return passResult(id, name, []Check{{Name: "claim-restore-rule"}})
+	}
 	_, err = r.client.call(r.ctx, "puck.authorization.rule.revoke", "relay", map[string]any{"assistantId": bot, "ruleId": ruleID}, r.step)
 	if err != nil || !r.p2ActionExists(bot, authorizationID, "expired") {
 		return passResult(id, name, []Check{{Name: "claim-revoked-before-execution"}})
@@ -610,7 +636,7 @@ func (r *runner) scenarioP2ClaimRevocation() ScenarioResult {
 		return passResult(id, name, []Check{{Name: "claim-execution-returned"}})
 	}
 	entries, ledgerErr := readRepoLedger(r.stack.iso.RepoLedger)
-	return passResult(id, name, []Check{{Name: "claim-revoked-before-execution", Pass: true}, {Name: "claim-revocation-has-no-ledger", Pass: ledgerErr == nil && r.p2LedgerCount("repo:squash_merge", "sandbox/claim", "51") == 0 && len(repoActionLedger(entries)) == 1}})
+	return passResult(id, name, []Check{{Name: "claim-race-has-no-ledger", Pass: true}, {Name: "claim-revoked-before-execution", Pass: true}, {Name: "claim-revocation-has-no-ledger", Pass: ledgerErr == nil && r.p2LedgerCount("repo:squash_merge", "sandbox/claim", "51") == 0 && len(repoActionLedger(entries)) == 1}})
 }
 
 func (r *runner) scenarioP2ReleaseRecovery() ScenarioResult {
@@ -629,6 +655,7 @@ func (r *runner) scenarioP2ReleaseRecovery() ScenarioResult {
 		return passResult(id, name, []Check{{Name: "release-card"}})
 	}
 	authorizationID, _ := r.p2LatestAuth(bot)
+	r.stack.stopAgent()
 	if err := r.p2Decide(bot, authorizationID, "approve_once"); err != nil {
 		return passResult(id, name, []Check{{Name: "release-approval"}})
 	}
@@ -641,8 +668,15 @@ func (r *runner) scenarioP2ReleaseRecovery() ScenarioResult {
 	if err != nil {
 		return passResult(id, name, []Check{{Name: "release-wake-fixture"}})
 	}
+	if err := r.stack.startAgent(r.ctx); err != nil || r.waitDevice() != nil {
+		return passResult(id, name, []Check{{Name: "release-agent-initial"}})
+	}
 	if err := r.p2Send(bot, groupID, "", p2Action{Stage: "merge_claim_wait", Repo: "sandbox/release", PullRequest: "52", HeadSHA: p2FixtureSHA, AuthorizationID: authorizationID}); err != nil || !r.p2Await(func() bool { return r.stack.groupBridge.idle(bot) }) {
 		return passResult(id, name, []Check{{Name: "release-failed-forward-returned"}})
+	}
+	releasedWithoutLedger := r.p2ActionExists(bot, authorizationID, "approved") && r.p2LedgerCount("repo:squash_merge", "sandbox/release", "52") == 0
+	if !releasedWithoutLedger {
+		return passResult(id, name, []Check{{Name: "release-whitelist-restores-approved"}, {Name: "release-ledger-before-retry"}})
 	}
 	r.stack.stopAgent()
 	if err := r.stack.startAgent(r.ctx); err != nil || r.waitDevice() != nil {
@@ -655,7 +689,7 @@ func (r *runner) scenarioP2ReleaseRecovery() ScenarioResult {
 		return passResult(id, name, []Check{{Name: "release-retry-returned"}})
 	}
 	entries, ledgerErr := readRepoLedger(r.stack.iso.RepoLedger)
-	return passResult(id, name, []Check{{Name: "release-whitelist-restores-approved", Pass: r.p2ActionExists(bot, authorizationID, "used") && r.p2LedgerCount("repo:squash_merge", "sandbox/release", "52") == 1}, {Name: "release-ledger-exactly-once", Pass: ledgerErr == nil && len(repoActionLedger(entries)) == 1}})
+	return passResult(id, name, []Check{{Name: "release-whitelist-restores-approved", Pass: releasedWithoutLedger}, {Name: "release-ledger-exactly-once", Pass: ledgerErr == nil && len(repoActionLedger(entries)) == 1}})
 }
 
 func (r *runner) scenarioP2ExpiryTimer() ScenarioResult {
