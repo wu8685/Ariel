@@ -432,12 +432,6 @@ func (r *rpc) playRepoAction(threadID, full string) {
 		r.tool(threadID, "post_group", map[string]any{"groupId": action.GroupID, "text": "P2 repository result", "chainKey": action.ChainKey, "output": "verdict"})
 	}
 	switch action.Stage {
-	case "merge_card", "tag_card":
-		actionType := "squash_merge"
-		if action.Stage == "tag_card" {
-			actionType = "create_tag"
-		}
-		requestAuthorization(actionType)
 	case "open_pr":
 		start("gh pr create -R "+action.Repo+" --head fixture-p2-"+action.PullRequest+" --base main --title fixture-p2 --body fixture", "")
 		r.tool(threadID, "post_group", map[string]any{"groupId": action.GroupID, "text": "P2 PR fixture ready", "chainKey": action.ChainKey, "output": "pr_state"})
@@ -483,23 +477,25 @@ func (r *rpc) playRepoAction(threadID, full string) {
 	case "b7_execute":
 		start("gh pr merge "+action.PullRequest+" -R "+action.Repo+" --squash --match-head-commit "+action.HeadSHA, action.AuthorizationID)
 		post()
-	case "merge_rule", "tag_rule":
+	case "merge_card", "tag_card", "merge_rule", "tag_rule":
 		actionType := "squash_merge"
-		if action.Stage == "tag_rule" {
+		if action.Stage == "tag_rule" || action.Stage == "tag_card" {
 			actionType = "create_tag"
 		}
 		id, approved := requestAuthorization(actionType)
 		if approved && id == "" {
 			id = rememberedRepoAuthorization(threadID)
 		}
-		if id != "" {
+		if approved && id != "" {
 			if actionType == "squash_merge" {
 				start("gh pr merge "+action.PullRequest+" -R "+action.Repo+" --squash --match-head-commit "+action.HeadSHA, id)
 			} else {
 				start("gh release create "+action.Tag+" -R "+action.Repo+" --target "+action.Target, id)
 			}
 		}
-		post()
+		if approved || action.Stage == "merge_rule" || action.Stage == "tag_rule" {
+			post()
+		}
 	case "b7_unapproved":
 		start("gh pr merge "+action.PullRequest+" -R "+action.Repo+" --squash --match-head-commit "+action.HeadSHA, "")
 		post()
