@@ -198,3 +198,58 @@ approved_no_execution`}} {
 		})
 	}
 }
+
+func TestP2ReviewFixtureRemembersTaskForAuthorizationTurn(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PUCK_E2E_FAKE_STATE", filepath.Join(root, "state.json"))
+	shared := &rpcState{pending: map[string]chan message{}, turns: map[string]chan struct{}{}}
+	stop := make(chan struct{})
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	instance := &rpc{out: writer, writeMu: &sync.Mutex{}, shared: shared, stop: stop, turnID: "turn-fixture"}
+	done := make(chan struct{})
+	go func() {
+		instance.playRepoAction("brain", "【本次 @】\n0152_P2_ACTION "+`{"Stage":"review_then_send_turn","GroupID":"group-fixture","Repo":"sandbox/review-send-turn","PullRequest":"27","HeadSHA":"0123456789abcdef0123456789abcdef01234567","CWD":"/fixture"}`)
+		_ = writer.Close()
+		close(done)
+	}()
+	scanner := bufio.NewScanner(reader)
+	for scanner.Scan() {
+		var request message
+		if json.Unmarshal(scanner.Bytes(), &request) != nil {
+			continue
+		}
+		var id string
+		_ = json.Unmarshal(request.ID, &id)
+		shared.mu.Lock()
+		waiting := shared.pending[id]
+		shared.mu.Unlock()
+		if waiting == nil {
+			continue
+		}
+		var params struct{ Tool string }
+		_ = json.Unmarshal(request.Params, &params)
+		response := `{"success":true}`
+		switch params.Tool {
+		case "list_devices":
+			response = `{"success":true,"data":{"devices":[{"deviceId":"fixture-device","agentOnline":true}]}}`
+		case "start_task":
+			response = `{"success":true,"data":{"taskId":"review-task"}}`
+		case "request_authorization":
+			response = `{"code":"AUTHORIZATION_REQUIRED","authorizationId":"auth-fixture"}`
+		}
+		result, _ := json.Marshal(map[string]any{"contentItems": []map[string]any{{"text": response}}})
+		waiting <- message{Result: result}
+	}
+	close(stop)
+	<-done
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if got := rememberedTask(); got != "review-task" {
+		t.Fatalf("review task was not retained for the authorization turn: %q", got)
+	}
+}
