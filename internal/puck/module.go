@@ -689,8 +689,8 @@ func (m *Module) noteUnclaimedAuthorizationTurn(ctx context.Context, assistantID
 	}
 	card["authorizationId"], card["cardState"], card["executionState"], card["reason"] = auth.ID, "approved", "not_executed", "authorization_turn_completed_without_claim"
 	_ = m.store.UpsertMessage(ctx, Message{ID: "authorization-card:" + auth.ID, AssistantID: assistantID, Role: "assistant", Kind: "authorization", Text: "已批准，未执行。授权回合已结束，但未收到匹配的仓库执行调用；请检查后重新发起，授权不会自动重试。", CardJSON: string(mustJSON(card))})
-	if pending.groupID != "" {
-		_ = m.store.UpsertGroupMessage(ctx, GroupMessage{ID: pending.responseID, GroupID: pending.groupID, Role: "assistant", AuthorAssistantID: assistantID, Kind: "notice", Text: "已批准，未执行。授权回合没有收到匹配的仓库执行调用，不会自动重试。", CreatedAt: pending.startedAt})
+	if auth.GroupID != "" {
+		_ = m.store.UpsertGroupMessage(ctx, GroupMessage{ID: "authorization-notice:" + auth.ID, GroupID: auth.GroupID, Role: "assistant", AuthorAssistantID: assistantID, Kind: "notice", Text: "已批准，未执行。授权回合没有收到匹配的仓库执行调用，不会自动重试。", CreatedAt: pending.startedAt})
 	}
 }
 

@@ -371,7 +371,8 @@ func (r *runner) scenarioP2ApprovedWithoutExecution() ScenarioResult {
 	visible := r.p2Await(func() bool {
 		return r.groupScalar(`SELECT COUNT(*) FROM conversation_messages WHERE assistant_id=? AND id=? AND json_extract(card_json,'$.executionState')='not_executed'`, fixture.first, "authorization-card:"+authID) == 1 && r.stack.groupBridge.idle(fixture.first)
 	})
-	return passResult(id, name, []Check{{Name: "unclaimed-approved-card-visible", Pass: visible}, {Name: "unclaimed-no-ledger", Pass: r.p2LedgerCount("repo:squash_merge", repo, "27") == before}, {Name: "unclaimed-remains-approved", Pass: r.p2ActionExists(fixture.first, authID, "approved")}, {Name: "unclaimed-no-automatic-retry", Pass: r.groupScalar(`SELECT COUNT(*) FROM brain_wakes WHERE assistant_id=? AND task_key=?`, fixture.first, "authorization:"+authID+":approve_once") == 0}})
+	groupVisible := r.groupScalar(`SELECT COUNT(*) FROM group_messages WHERE group_id=? AND id=? AND kind='notice'`, fixture.group, "authorization-notice:"+authID) == 1
+	return passResult(id, name, []Check{{Name: "unclaimed-approved-card-visible", Pass: visible}, {Name: "unclaimed-group-notice-visible-once", Pass: groupVisible}, {Name: "unclaimed-no-ledger", Pass: r.p2LedgerCount("repo:squash_merge", repo, "27") == before}, {Name: "unclaimed-remains-approved", Pass: r.p2ActionExists(fixture.first, authID, "approved")}, {Name: "unclaimed-no-automatic-retry", Pass: r.groupScalar(`SELECT COUNT(*) FROM brain_wakes WHERE assistant_id=? AND task_key=?`, fixture.first, "authorization:"+authID+":approve_once") == 0}})
 }
 
 func (r *runner) scenarioP2LaurenFlow() ScenarioResult {
