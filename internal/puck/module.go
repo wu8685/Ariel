@@ -361,11 +361,11 @@ func (m *Module) sourceMessageID(ctx context.Context, assistantID string) string
 	pending := m.pending[assistantID]
 	messageID := pending.messageID
 	m.pendingMu.Unlock()
-	if pending.groupID != "" || strings.HasPrefix(pending.queueKey, "group:") {
-		return messageID
-	}
 	if strings.HasPrefix(pending.wake.TaskKey, "authorization:") {
 		return pending.wake.TaskKey
+	}
+	if pending.groupID != "" || strings.HasPrefix(pending.queueKey, "group:") {
+		return messageID
 	}
 	if messageID != "" {
 		return messageID
@@ -850,14 +850,18 @@ func (b toolBackend) PermissionMode(ctx context.Context, assistantID string) str
 }
 func (b toolBackend) SaveTask(ctx context.Context, task pucktools.Task) error {
 	pending := b.module.pendingTurn(task.AssistantID)
-	if task.Source == "" || task.SourceMessageID != "" && pending.messageID == task.SourceMessageID {
+	if task.Source == "" || b.isCurrentGroupSource(pending, task.SourceMessageID) {
 		task.Source = b.TaskSource(task.AssistantID, task.SourceMessageID)
 	}
 	groupID, chainKey := "", ""
-	if pending.groupID != "" && pending.messageID == task.SourceMessageID {
+	groupMessageID := task.SourceMessageID
+	if b.isCurrentGroupSource(pending, task.SourceMessageID) {
 		groupID, chainKey = pending.groupID, pending.chainKey
+		if strings.HasPrefix(pending.wake.TaskKey, "authorization:") && pending.wake.TaskKey == task.SourceMessageID {
+			groupMessageID = pending.messageID
+		}
 	}
-	if err := b.module.store.saveTaskOrigin(ctx, Task{ID: task.ID, AssistantID: task.AssistantID, Source: task.Source, SourceMessageID: task.SourceMessageID, DeviceID: task.DeviceID, CWD: task.CWD, NativeThreadID: task.NativeThreadID, Goal: task.Goal, Status: task.Status, LastTurnID: task.LastTurnID}, groupID, chainKey); err != nil {
+	if err := b.module.store.saveTaskOrigin(ctx, Task{ID: task.ID, AssistantID: task.AssistantID, Source: task.Source, SourceMessageID: task.SourceMessageID, DeviceID: task.DeviceID, CWD: task.CWD, NativeThreadID: task.NativeThreadID, Goal: task.Goal, Status: task.Status, LastTurnID: task.LastTurnID}, groupID, chainKey, groupMessageID); err != nil {
 		return err
 	}
 	card, _ := json.Marshal(map[string]any{"taskId": task.ID, "status": task.Status, "cardState": task.Status, "threadId": task.NativeThreadID, "deviceId": task.DeviceID, "cwd": task.CWD})
@@ -877,10 +881,13 @@ func (b toolBackend) Task(ctx context.Context, assistantID, taskID string) (puck
 }
 func (b toolBackend) TaskSource(assistantID, messageID string) string {
 	pending := b.module.pendingTurn(assistantID)
-	if pending.groupID != "" && pending.messageID == messageID {
+	if b.isCurrentGroupSource(pending, messageID) {
 		return "group"
 	}
 	return "conversation"
+}
+func (b toolBackend) isCurrentGroupSource(pending pendingBrainTurn, messageID string) bool {
+	return pending.groupID != "" && (pending.messageID == messageID || strings.HasPrefix(pending.wake.TaskKey, "authorization:") && pending.wake.TaskKey == messageID)
 }
 func (b toolBackend) TaskBySourceMessage(ctx context.Context, assistantID, sourceMessageID string) (pucktools.Task, error) {
 	task, err := b.module.store.taskBySource(ctx, assistantID, b.TaskSource(assistantID, sourceMessageID), sourceMessageID)

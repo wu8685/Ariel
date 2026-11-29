@@ -313,10 +313,11 @@ func (r *runner) scenarioP2ReviewThenMerge() ScenarioResult {
 	if err := r.p2Decide(fixture.first, authID, "approve_once"); err != nil {
 		return passResult(id, name, []Check{{Name: "review-approval"}})
 	}
+	mergeTask := r.groupScalar(`SELECT COUNT(*) FROM tasks WHERE assistant_id=? AND source_message_id=?`, fixture.first, "authorization:"+authID+":approve_once")
 	executed := r.p2Await(func() bool {
+		mergeTask = r.groupScalar(`SELECT COUNT(*) FROM tasks WHERE assistant_id=? AND source_message_id=?`, fixture.first, "authorization:"+authID+":approve_once")
 		return r.p2ActionExists(fixture.first, authID, "used") && r.p2LedgerCount("repo:squash_merge", repo, "27") == before+1
 	})
-	mergeTask := r.groupScalar(`SELECT COUNT(*) FROM tasks WHERE assistant_id=? AND source_message_id=?`, fixture.first, "authorization:"+authID+":approve_once")
 	posted := r.groupScalar(`SELECT COUNT(*) FROM group_messages WHERE group_id=?`, fixture.group) > beforeMessages
 	return passResult(id, name, []Check{{Name: "review-task-created", Pass: reviewTasks == 1}, {Name: "approval-executes-merge-once", Pass: executed && mergeTask == 1}, {Name: "authorization-used-and-ledger-once", Pass: r.p2ActionExists(fixture.first, authID, "used") && r.p2LedgerCount("repo:squash_merge", repo, "27") == before+1}, {Name: "review-flow-posts-result", Pass: posted}})
 }
