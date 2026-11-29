@@ -103,6 +103,8 @@
 
 额外防御回归：`Test0152P2ExecutionGuardRequiresRepoAuthorization/terminal_status_before_same_target_idempotency` 保证已用授权不被同目标任务的幂等分支吞掉；`Test0152P2RejectedExecutionAuthorizationNeverForwards` 保证拒绝执行卡零 Forward。`TestMigrate14To15ExpiresInFlightAuthorizations` 还实际启动 Module，确认 schema_upgrade 不会被启动扫描再写一条 pending_expired。
 
+`Test0152P2DecisionDoesNotDeadlockDelete` 与 `Test0152P2DecisionDoesNotDeadlockClose` 在占用唯一 SQLite 连接后排入写者，覆盖 decide 异步投递与 lifecycle 写锁的交错；二者都有 5 秒超时并必须在 `-race` 下通过。`Test0152P2AuthorizationWakeDoesNotReuseReviewTask` 固定「先 review、后批准 merge」：授权唤醒使用独立来源 id，领用、bootstrap、turn.start 各发生一次，重放不再次转发。对应 fake／真实场景为 `0152-P2-ReviewThenMerge`。
+
 ## 工具契约与 Web
 
 - `Test0152P2ToolsetDefinitionSnapshots` 固定每个版本完整动态工具定义的 SHA-256，包含描述与 schema。1–14 的值直接来自本地 Git 对象 `e1c4ad3` 的独立源码构建；15 为本实现的新快照。不是用 15 的定义覆盖旧版本。
@@ -128,7 +130,11 @@ fake 与真实 Codex 使用同一套本地 fake `gh`／`git`。工具只加入�
 
 `TestGitInterceptionTable` 包含 `git -C`、`-c`、`--git-dir`、`--work-tree` 后的写操作；`TestRealGitLookupSkipsOwnExecutable` 用文件身份排除包装器自身，避免相对 argv[0] 导致递归执行。`TestClientCallTimeoutDoesNotReplayMutation` 确认 harness 超时不会自动重放决定请求。`TestP2LaurenRejectReturns` 固定完整 fake Lauren 流程，第二次 tag 的 id 与 pending 状态在同一次读取中取得。
 
-真实 Codex 档使用默认本机配置的无头 app-server；UI 为无头 Playwright。P2 检查只比较账本、卡片数、授权状态、唤醒数和群消息数，不比较模型正文。
+`TestB7CommandParserTable` 另外覆盖绝对可执行文件路径、`env`／`command`／`sudo` 前缀、git 的 `-C`／`-c`／`--git-dir` 全局选项，以及不可静态解析的命令替换；这些仓库写形态都必须至少触发 B7 卡。`TestB7HistoricalPromptsFalsePositiveRate` 当前读取 42 条样本，其中 26 条来自本机 Codex 命令历史脱敏提取的只读命令形态，其余为合成负例；样本只保留命令形态，不包含凭据、消息正文、设备标识或本机路径，误报率必须为 0。
+
+真实 Codex 档的 harness 将 `gh`／`git` 固定在隔离 tool-bin，两个 fixture remote 都指向隔离 bare 仓库；执行线程 preflight 验证 PATH、空 GitHub token、临时命令 HOME／CODEX_HOME／GH_CONFIG_DIR 和本地 remote，失败即硬失败。app-server 仍使用原模型 HOME，不复制认证或记忆文件。UI 为无头 Playwright。P2 检查只比较账本、卡片数、授权状态、唤醒数和群消息数，不比较模型正文。
+
+**需 Walk 决定**：当前本机模型配置含内联认证信息，且执行线程仍加载用户全局指令。未找到既保留模型访问、又完全不复制 secret 的受支持临时 CODEX_HOME 配置方式，因此没有复制任何凭据；此项是完整全局指令隔离的未决限制，不能把命令环境 preflight 通过等同于全局指令已隔离。真实场景中的模型可能选择不同工具路径，仍以账本、授权行与转发事实判定，不放宽断言。
 
 定向运行示例（`$E` 为调用方提供的证据目录）：
 
