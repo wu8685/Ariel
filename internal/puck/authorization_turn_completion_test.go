@@ -28,6 +28,25 @@ func Test0152P2AuthorizationTurnSendTurnClaimsAndForwardsOnce(t *testing.T) {
 	}
 }
 
+func Test0152P2AuthorizationTurnSendTurnClaimsCommandAfterInstructionPrefix(t *testing.T) {
+	fixture := newPolicyFixture(t, "full")
+	ctx := context.Background()
+	now := fixture.clock.Now()
+	auth := approvedRepoAuthorization(t, fixture.module.store, &now, "auth-send-turn-prefix")
+	if err := fixture.module.store.UpsertTask(ctx, Task{ID: "review-task", AssistantID: fixture.id, DeviceID: "exec-a", CWD: "/work", NativeThreadID: "review-thread", Goal: "review", Status: "review"}); err != nil {
+		t.Fatal(err)
+	}
+	prompt := "执行已批准的隔离仓库合并。gh/git 是本地 fake 账本，不连接 GitHub；不要运行其它命令。直接执行：gh pr merge 27 -R owner/repo --squash --match-head-commit " + fixtureSHA
+	result := fixture.execute(t, "send_turn", mustJSON(map[string]any{"taskId": "review-task", "text": prompt, "repoAuthorization": auth.ID, "riskTags": []string{}}))
+	if !result.Success || len(fixture.bridge.callsTo("turn.start")) != 1 {
+		t.Fatalf("send_turn=%+v forwards=%d", result, len(fixture.bridge.callsTo("turn.start")))
+	}
+	stored, err := fixture.module.store.Authorization(ctx, fixture.id, auth.ID)
+	if err != nil || stored.Status != "used" || stored.ClaimToken == "" {
+		t.Fatalf("authorization=%+v err=%v", stored, err)
+	}
+}
+
 func Test0152P2AuthorizationTurnApprovedWithoutClaimIsVisible(t *testing.T) {
 	fixture := newPolicyFixture(t, "full")
 	ctx := context.Background()

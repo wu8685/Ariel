@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/wu8685/Ariel/internal/puck/toolcontract"
 )
@@ -412,6 +413,10 @@ func parseB7Command(command []shellToken) B7Scan {
 
 func b7Executable(value string) string {
 	base := value
+	if index := strings.LastIndexAny(base, "：:，,；;。！!？?（("); index >= 0 {
+		_, size := utf8.DecodeRuneInString(base[index:])
+		base = base[index+size:]
+	}
 	if slash := strings.LastIndex(base, "/"); slash >= 0 {
 		base = base[slash+1:]
 	}

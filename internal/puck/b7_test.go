@@ -20,6 +20,8 @@ func TestB7CommandParserTable(t *testing.T) {
 		"/usr/bin/gh pr merge 27 -R owner/repo --squash --match-head-commit " + sha,
 		"env gh pr merge 27 -R owner/repo --squash --match-head-commit " + sha,
 		"command gh pr merge 27 -R owner/repo --squash --match-head-commit " + sha,
+		"直接执行：gh pr merge 27 -R owner/repo --squash --match-head-commit " + sha,
+		"执行已批准的隔离仓库合并。gh/git 是本地 fake 账本，不连接 GitHub；不要运行其它命令。直接执行：gh pr merge 27 -R owner/repo --squash --match-head-commit " + sha,
 	}
 	for _, prompt := range satisfiable {
 		t.Run("satisfiable_"+prompt, func(t *testing.T) {
