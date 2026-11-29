@@ -146,7 +146,7 @@
 | 0150 | [Puck Bot 配置栏默认收起](0150-puck-bot-config-column.md) | Implemented（2026-11-10） | 日常会话右侧配置栏默认收起；Bot 行右键「编辑」打开；× 或 Esc 关闭；空白处右键仍是「建分组」 |
 | 0151 | [Puck 主 Bot 的记忆](0151-puck-bot-memory.md) | Approved（2026-11-15 起不做嵌入） | 每 Bot 的 profile／journal 与共享层；`update_memory`／`recall_memory` 只用 FTS5；任务 `description` 由 Bot 写下，`list_bot_tasks` 给出 id 和 description，Bot 选定后 `get_bot_task` 读全文 |
 | 0152 | [Puck 群聊多 Bot 接力](0152-puck-group-relay.md) | Approved（2026-11-28 Walk 批准；P1 含 §8 链预算，P2 为 0138 仓库动作授权） | 群里 @ 唤醒走队列、只有大脑发言、复用 start_task／watch／handoff 接力；链预算与 0138 仓库动作授权；大脑仍用 Codex，Claude Code 只接执行层 |
-| 0152-P2 | [Puck 仓库动作授权规则（P2 详细设计）](0152-p2-repo-action-rules.md) | Approved（rev 4，Walk 2026-11-28 批准 D1–D7） | 合并与打 tag 的 Bot＋动作＋仓库规则；Full Access 不跳过；批准结果唤醒大脑；执行层守卫；schema 15／工具集 15 |
+| 0152-P2 | [Puck 仓库动作授权规则（P2 详细设计）](0152-p2-repo-action-rules.md) | Implemented（2026-11-29 #102 合并；部署见后续） | 合并与打 tag 的 Bot＋动作＋仓库规则；Full Access 不跳过；批准结果唤醒大脑；执行层守卫；schema 15／工具集 15 |
 
 ## 设计基线
 
