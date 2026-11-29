@@ -42,6 +42,9 @@ func buildRelayFixture(ctx context.Context, root string, legacy bool) (string, e
 		archive := filepath.Join(root, "legacy.tar")
 		command := exec.CommandContext(ctx, "git", "archive", "--output", archive, "1a8612adaedffa05317fccfcf20c48608648251d")
 		command.Dir = moduleRoot()
+		if err := isolateRepositoryCommand(command, root, "/usr/bin:/bin:/usr/sbin:/sbin", ""); err != nil {
+			return "", err
+		}
 		if command.Run() != nil {
 			return "", errors.New("legacy git archive failed")
 		}

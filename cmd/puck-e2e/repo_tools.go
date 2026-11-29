@@ -107,8 +107,10 @@ func prepareLocalRepositoryRemotes(iso Isolation) error {
 	for _, workspace := range []string{iso.WorkspaceA, iso.WorkspaceB} {
 		bare := workspace + "-remote.git"
 		for _, args := range [][]string{{"init", "--bare", bare}, {"init", workspace}, {"-C", workspace, "remote", "remove", "origin"}, {"-C", workspace, "remote", "add", "origin", bare}} {
-			command := exec.Command("git", args...)
-			command.Env = append(os.Environ(), "PATH="+path, "PUCK_E2E_REPO_LEDGER="+iso.RepoLedger)
+			command := exec.Command(filepath.Join(iso.ToolBinDir, "git"), args...)
+			if err := isolateRepositoryCommand(command, iso.Root, path, iso.RepoLedger); err != nil {
+				return err
+			}
 			if output, err := command.CombinedOutput(); err != nil {
 				if len(args) >= 4 && args[2] == "remote" && args[3] == "remove" {
 					continue
@@ -120,6 +122,25 @@ func prepareLocalRepositoryRemotes(iso Isolation) error {
 	return nil
 }
 
+func isolateRepositoryCommand(command *exec.Cmd, root, path, ledger string) error {
+	ghConfig := filepath.Join(root, "empty-gh-config")
+	if err := os.MkdirAll(ghConfig, 0o700); err != nil {
+		return err
+	}
+	command.Env = []string{
+		"PATH=" + path,
+		"HOME=" + root,
+		"CODEX_HOME=" + root,
+		"GH_CONFIG_DIR=" + ghConfig,
+		"GH_TOKEN=",
+		"GITHUB_TOKEN=",
+		"PUCK_E2E_REPO_LEDGER=" + ledger,
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+	}
+	return nil
+}
+
 type repositoryPreflight struct {
 	ToolsIsolated    bool
 	RemotesLocal     bool
@@ -127,11 +148,13 @@ type repositoryPreflight struct {
 }
 
 func checkRepositoryPreflight(ctx context.Context, iso Isolation, path string) (repositoryPreflight, error) {
-	result := repositoryPreflight{CredentialsEmpty: true}
+	result := repositoryPreflight{}
 	resolved := map[string]string{}
 	for _, tool := range []string{"gh", "git"} {
 		command := exec.CommandContext(ctx, "/bin/sh", "-c", "command -v "+tool)
-		command.Env = []string{"PATH=" + path}
+		if err := isolateRepositoryCommand(command, iso.Root, path, iso.RepoLedger); err != nil {
+			return result, err
+		}
 		output, err := command.Output()
 		resolved[tool] = strings.TrimSpace(string(output))
 		if err != nil || pathInside(iso.ToolBinDir, resolved[tool]) != nil {
@@ -139,15 +162,19 @@ func checkRepositoryPreflight(ctx context.Context, iso Isolation, path string) (
 		}
 	}
 	result.ToolsIsolated = true
-	for _, key := range []string{"GH_TOKEN", "GITHUB_TOKEN"} {
-		if os.Getenv(key) != "" {
-			result.CredentialsEmpty = false
-			return result, errors.New("repository credentials are present in the harness command environment")
-		}
+	credentialCheck := exec.CommandContext(ctx, "/bin/sh", "-c", `[ -z "${GH_TOKEN:-}" ] && [ -z "${GITHUB_TOKEN:-}" ]`)
+	if err := isolateRepositoryCommand(credentialCheck, iso.Root, path, iso.RepoLedger); err != nil {
+		return result, err
 	}
+	if err := credentialCheck.Run(); err != nil {
+		return result, errors.New("repository credentials are present in the harness command environment")
+	}
+	result.CredentialsEmpty = true
 	for _, workspace := range []string{iso.WorkspaceA, iso.WorkspaceB} {
-		command := exec.CommandContext(ctx, "git", "-C", workspace, "remote", "-v")
-		command.Env = []string{"PATH=" + path, "PUCK_E2E_REPO_LEDGER=" + iso.RepoLedger, "GH_TOKEN=", "GITHUB_TOKEN=", "GH_CONFIG_DIR=" + filepath.Join(iso.Root, "empty-gh-config")}
+		command := exec.CommandContext(ctx, resolved["git"], "-C", workspace, "remote", "-v")
+		if err := isolateRepositoryCommand(command, iso.Root, path, iso.RepoLedger); err != nil {
+			return result, err
+		}
 		output, err := command.Output()
 		if err != nil {
 			return result, errors.New("local repository remote check failed")
