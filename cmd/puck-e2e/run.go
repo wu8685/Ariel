@@ -108,6 +108,10 @@ func execute(ctx context.Context, opt options) (Report, error) {
 			return Report{}, err
 		}
 	}
+	// #109: a frozen or suspended harness (VM pause, host sleep) expires step
+	// deadlines without any code being slow; log every >5s scheduling gap.
+	stopStallDetector := tracelog.StartStallDetector(ctx, time.Second, 5*time.Second)
+	defer stopStallDetector()
 	iso := layout(root, opt.Binary, "not-used")
 	if err := validateIsolation(iso); err != nil {
 		return Report{}, err
