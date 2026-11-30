@@ -296,8 +296,11 @@ func (m *Module) handleBrainEvent(ctx context.Context, event relay.BrainEvent) {
 	if json.Unmarshal(event.Payload, &input) != nil || input.CallID == "" || input.Tool == "" {
 		return
 	}
+	lockRequested := time.Now()
 	m.turnMu.Lock()
+	turnLocked := time.Now()
 	m.wakeMu.Lock()
+	traceToolLockWait(event.AssistantID, input.Tool, turnLocked.Sub(lockRequested), time.Since(turnLocked))
 	m.pendingMu.Lock()
 	if pending, ok := m.pending[event.AssistantID]; ok {
 		pending.steps++
