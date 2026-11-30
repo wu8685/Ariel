@@ -202,3 +202,10 @@ func (bridge *groupBridge) idle(assistants ...string) bool {
 	}
 	return true
 }
+
+// busyTurn reports the turn the bridge still considers running for assistant.
+func (bridge *groupBridge) busyTurn(assistant string) string {
+	bridge.mu.Lock()
+	defer bridge.mu.Unlock()
+	return bridge.busy[assistant]
+}

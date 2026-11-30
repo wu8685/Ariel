@@ -96,7 +96,7 @@ func (m *Module) groupMessage(ctx context.Context, raw json.RawMessage) relay.Pu
 	if len(group.Members) < 2 {
 		return moduleError("INVALID_ARGUMENT", "group has no members")
 	}
-	m.wakeMu.Lock()
+	span := m.lockWakeTraced("group-message")
 	_, targets, err := m.store.commitGroupPost(ctx, groupPost{Message: GroupMessage{
 		ID: input.ClientMessageID, GroupID: group.ID, Role: "user", Kind: "text", Text: input.Text,
 	}}, m.now())
@@ -105,11 +105,11 @@ func (m *Module) groupMessage(ctx context.Context, raw json.RawMessage) relay.Pu
 			if m.pendingTurn(id).turnID != "" {
 				m.noteWakeSkip(id, "group:"+input.ClientMessageID, "turn_busy")
 			}
-			m.pumpLocked(ctx, id)
+			m.pumpMemberTraced(ctx, span, id)
 		}
 		m.armWakeTimerLocked(ctx)
 	}
-	m.wakeMu.Unlock()
+	m.unlockWakeTraced(span)
 	if err != nil {
 		return moduleError("PUCK_UNAVAILABLE", err.Error())
 	}
@@ -194,8 +194,8 @@ func groupMentions(members []GroupMember, author, text string) []string {
 
 func (b toolBackend) PostGroup(ctx context.Context, assistantID string, input toolcontract.PostGroupRequest) (map[string]any, error) {
 	m := b.module
-	m.wakeMu.Lock()
-	defer m.wakeMu.Unlock()
+	span := m.lockWakeTraced("post-group")
+	defer m.unlockWakeTraced(span)
 	assistant, err := m.store.Assistant(ctx, assistantID)
 	if err != nil {
 		return nil, err
@@ -244,7 +244,7 @@ func (b toolBackend) PostGroup(ctx context.Context, assistantID string, input to
 		return nil, err
 	}
 	for _, target := range targets {
-		m.pumpLocked(ctx, target)
+		m.pumpMemberTraced(ctx, span, target)
 	}
 	m.armWakeTimerLocked(ctx)
 	return data, nil

@@ -11,6 +11,8 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+
+	"github.com/wu8685/Ariel/cmd/puck-e2e/tracelog"
 )
 
 type client struct {
@@ -85,21 +87,35 @@ func transportError(err error) bool {
 	return strings.Contains(text, "closed network connection") || strings.Contains(text, "broken pipe") || strings.Contains(text, "use of closed") || strings.Contains(text, "connection reset") || strings.Contains(text, "websocket: close")
 }
 
-func (c *client) callOnce(ctx context.Context, method, deviceID string, params any, timeout time.Duration) (map[string]any, error) {
+func (c *client) callOnce(ctx context.Context, method, deviceID string, params any, timeout time.Duration) (response map[string]any, err error) {
 	c.seq++
 	requestID := fmt.Sprintf("00000000-0000-4000-8000-%012d", c.seq)
+	// #109: every harness RPC gets start/end lines, including how long the
+	// websocket write itself took (it is not covered by the call timeout).
+	writeStarted := time.Now()
+	var writeMs int64 = -1
+	done := tracelog.Step("harness", "rpc:"+method, map[string]any{"requestSeq": c.seq, "timeoutMs": timeout.Milliseconds()})
+	defer func() {
+		extra := map[string]any{"writeMs": writeMs, "outcome": outcomeCode(response)}
+		if err != nil {
+			extra["error"] = err.Error()
+		}
+		done(err == nil, extra)
+	}()
 	if err := wsjson.Write(ctx, c.conn, map[string]any{
 		"type": "request", "v": 1, "requestId": requestID, "deviceId": deviceID, "method": method, "params": params,
 	}); err != nil {
+		writeMs = time.Since(writeStarted).Milliseconds()
 		return nil, err
 	}
+	writeMs = time.Since(writeStarted).Milliseconds()
 	callCtx := ctx
 	cancel := func() {}
 	if timeout > 0 {
 		callCtx, cancel = context.WithTimeout(ctx, timeout)
 	}
 	defer cancel()
-	response, err := c.read(callCtx, requestID)
+	response, err = c.read(callCtx, requestID)
 	if err != nil && callCtx.Err() != nil && ctx.Err() == nil {
 		c.conn.CloseNow()
 		return nil, callCtx.Err()

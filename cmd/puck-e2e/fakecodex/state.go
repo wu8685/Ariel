@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/wu8685/Ariel/cmd/puck-e2e/fakestate"
 )
@@ -39,17 +41,29 @@ type world struct {
 
 var stateMu sync.Mutex
 
+// stateTraceThreshold is the total stateMu+flock wait+hold that gets a trace line.
+const stateTraceThreshold = 20 * time.Millisecond
+
 func statePath() string { return os.Getenv("PUCK_E2E_FAKE_STATE") }
 
 func withState(update func(*world)) {
+	waitStarted := time.Now()
 	stateMu.Lock()
 	defer stateMu.Unlock()
+	muWait := time.Since(waitStarted)
 	path := statePath()
 	if path != "" {
+		var locked time.Time
 		err := fakestate.WithLock(path, func() error {
+			locked = time.Now()
 			mutateState(path, update)
 			return nil
 		})
+		// Only slow lock use is traced: every call would flood the log and
+		// slow the writer enough to hide the races the tests look for.
+		if !locked.IsZero() && time.Since(waitStarted) >= stateTraceThreshold {
+			trace("state-lock", map[string]any{"caller": stateCaller(), "muWaitMs": muWait.Milliseconds(), "flockWaitMs": locked.Sub(waitStarted.Add(muWait)).Milliseconds(), "holdMs": time.Since(locked).Milliseconds()})
+		}
 		if err != nil {
 			// Keep going if the sidecar lock cannot be created, same as before.
 			mutateState(path, update)
@@ -289,4 +303,22 @@ func threadResponse(thread storedThread, read bool) map[string]any {
 	}
 	view["turns"] = thread.Turns
 	return view
+}
+
+// stateCaller names the fake-state user (loadThread, beginTurn, ...) for traces.
+func stateCaller() string {
+	for skip := 2; skip < 6; skip++ {
+		pc, _, _, ok := runtime.Caller(skip)
+		if !ok {
+			break
+		}
+		name := runtime.FuncForPC(pc).Name()
+		if index := strings.LastIndex(name, "."); index >= 0 {
+			name = name[index+1:]
+		}
+		if name != "withState" && !strings.HasPrefix(name, "func") {
+			return name
+		}
+	}
+	return "unknown"
 }

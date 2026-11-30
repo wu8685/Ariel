@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/wu8685/Ariel/cmd/puck-e2e/tracelog"
 	"github.com/wu8685/Ariel/internal/puck/toolcontract"
 )
 
@@ -70,11 +71,16 @@ func serve() {
 				select {
 				case waiting <- msg:
 				default:
+					trace("reply-dropped", map[string]any{"id": id, "reason": "full"})
 				}
+			} else {
+				trace("reply-dropped", map[string]any{"id": id, "reason": "no-waiter"})
 			}
 			continue
 		}
+		handled := time.Now()
 		peer.handle(msg)
+		trace("request-handled", map[string]any{"method": msg.Method, "durationMs": time.Since(handled).Milliseconds()})
 	}
 }
 
@@ -163,6 +169,7 @@ func (r *rpc) handle(msg message) {
 		worker := &rpc{out: r.out, writeMu: r.writeMu, shared: r.shared, stop: stop, turnID: turnID}
 		go worker.runTurn(msg.Params, turnID)
 	case "turn/interrupt":
+		trace("turn-interrupt", map[string]any{"turn": paramString(msg.Params, "turnId")})
 		r.shared.mu.Lock()
 		if stop := r.shared.turns[paramString(msg.Params, "turnId")]; stop != nil {
 			select {
@@ -181,11 +188,17 @@ func (r *rpc) handle(msg message) {
 }
 
 func (r *rpc) runTurn(params json.RawMessage, turnID string) {
-	problem := loadThread(paramString(params, "threadId")).BadSchema
+	started := time.Now()
+	threadID := paramString(params, "threadId")
+	trace("turn-start", map[string]any{"thread": threadID, "turn": turnID})
+	problem := loadThread(threadID).BadSchema
 	if problem == "" && strings.Contains(paramText(params), "PUCK_ENVELOPE") {
 		r.play(params, turnID)
 	}
-	r.executePromptCommands(paramString(params, "threadId"))
+	trace("turn-play-done", map[string]any{"thread": threadID, "turn": turnID, "durationMs": time.Since(started).Milliseconds()})
+	commands := time.Now()
+	r.executePromptCommands(threadID)
+	trace("turn-commands-done", map[string]any{"thread": threadID, "turn": turnID, "durationMs": time.Since(commands).Milliseconds()})
 	// Let Ariel record the turn before the completion, or the processing
 	// bubble stays up and the harness never sees idle.
 	select {
@@ -204,11 +217,13 @@ func (r *rpc) runTurn(params json.RawMessage, turnID string) {
 		turn["status"] = "failed"
 		turn["error"] = map[string]any{"codexErrorInfo": "invalid_tool_schema", "message": "invalid tool schema: " + problem}
 	}
+	writeStarted := time.Now()
 	r.write(map[string]any{"method": "turn/completed", "params": map[string]any{
 		"threadId": paramString(params, "threadId"),
 		"turnId":   turnID,
 		"turn":     turn,
 	}})
+	trace("turn-completed-written", map[string]any{"thread": threadID, "turn": turnID, "status": turn["status"], "writeMs": time.Since(writeStarted).Milliseconds(), "durationMs": time.Since(started).Milliseconds()})
 	r.shared.mu.Lock()
 	delete(r.shared.turns, turnID)
 	r.shared.mu.Unlock()
@@ -627,14 +642,18 @@ func (r *rpc) tool(threadID, name string, args any) map[string]any {
 	r.shared.mu.Unlock()
 	defer func() { r.shared.mu.Lock(); delete(r.shared.pending, id); r.shared.mu.Unlock() }()
 	encoded, _ := json.Marshal(args)
+	sent := time.Now()
+	trace("tool-call-sent", map[string]any{"id": id, "thread": threadID, "turn": r.turnID, "tool": name})
 	r.write(map[string]any{
 		"id": id, "method": "item/tool/call",
 		"params": map[string]any{"threadId": threadID, "turnId": r.turnID, "callId": "call-" + id, "tool": name, "arguments": json.RawMessage(encoded)},
 	})
 	select {
 	case msg := <-waiting:
+		trace("tool-result-received", map[string]any{"id": id, "thread": threadID, "tool": name, "waitMs": time.Since(sent).Milliseconds()})
 		return toolPayload(msg.Result)
 	case <-r.stop:
+		trace("tool-stopped", map[string]any{"id": id, "thread": threadID, "tool": name, "waitMs": time.Since(sent).Milliseconds()})
 		return map[string]any{}
 	}
 }
@@ -952,4 +971,9 @@ func newUUID() string {
 	buf[6] = (buf[6] & 0x0f) | 0x40
 	buf[8] = (buf[8] & 0x3f) | 0x80
 	return fmt.Sprintf("%x-%x-%x-%x-%x", buf[0:4], buf[4:6], buf[6:8], buf[8:10], buf[10:16])
+}
+
+// trace records fake Codex timings for #109 (see tracelog.FakeLogEnv).
+func trace(event string, fields map[string]any) {
+	tracelog.Event("fake-codex", "fakecodex", event, fields)
 }

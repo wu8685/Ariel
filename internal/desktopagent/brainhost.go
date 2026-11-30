@@ -59,10 +59,12 @@ type BrainHostEvent struct {
 }
 
 type pendingBrainCall struct {
-	id     json.RawMessage
-	timer  *time.Timer
-	thread string
-	callID string
+	id      json.RawMessage
+	timer   *time.Timer
+	thread  string
+	callID  string
+	tool    string
+	started time.Time
 }
 
 type BrainHost struct {
@@ -523,7 +525,7 @@ func (h *BrainHost) handleFrame(process brainProcess, frame brainFrame) {
 			return
 		}
 		timer := time.AfterFunc(h.cfg.ToolTimeout, func() { h.timeoutCall(call.CallID) })
-		h.pending[call.CallID] = pendingBrainCall{id: append(json.RawMessage(nil), frame.ID...), timer: timer, thread: call.ThreadID, callID: call.CallID}
+		h.pending[call.CallID] = pendingBrainCall{id: append(json.RawMessage(nil), frame.ID...), timer: timer, thread: call.ThreadID, callID: call.CallID, tool: call.Tool, started: time.Now()}
 		h.mu.Unlock()
 		logPhase("brain-tool-call", call.ThreadID, "ok", true, "tool", call.Tool, "argumentBytes", len(call.Arguments))
 		if h.cfg.Emit != nil {
@@ -738,9 +740,19 @@ func (h *BrainHost) timeoutCall(callID string) {
 	}
 	process := h.process
 	h.mu.Unlock()
-	if ok && process != nil {
-		_ = process.Reply(context.Background(), pending.id, map[string]any{"contentItems": []map[string]any{{"type": "inputText", "text": "Puck tool timed out"}}, "success": false}, nil)
+	if !ok {
+		return
 	}
+	// #109: a ToolTimeout used to be invisible in thread-pipeline logs. Record
+	// it so a long blank between brain-tool-call and the next event can be
+	// attributed (or ruled out) from logs alone.
+	attrs := []any{"durationMs", time.Since(pending.started).Milliseconds(), "ok", false, "tool", pending.tool, "error", "TOOL_TIMEOUT", "timeoutMs", h.cfg.ToolTimeout.Milliseconds()}
+	if process == nil {
+		logPhase("brain-tool-timeout", pending.thread, append(attrs, "replied", false)...)
+		return
+	}
+	err := process.Reply(context.Background(), pending.id, map[string]any{"contentItems": []map[string]any{{"type": "inputText", "text": "Puck tool timed out"}}, "success": false}, nil)
+	logPhase("brain-tool-timeout", pending.thread, append(attrs, "replied", err == nil)...)
 }
 
 func (h *BrainHost) Close() error {

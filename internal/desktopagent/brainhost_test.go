@@ -677,3 +677,88 @@ func TestBrainHostAllowsLocalCodexCommands(t *testing.T) {
 	default:
 	}
 }
+
+func TestBrainHostToolTimeoutLogsPipelineEvent(t *testing.T) {
+	capture := &capturedPhases{}
+	restore := SetPhaseLogger(slog.New(capture))
+	defer restore()
+	process := newFakeBrainProcess()
+	host := NewBrainHost(BrainHostConfig{Enabled: true, Binary: "codex", Root: t.TempDir(), ToolTimeout: 20 * time.Millisecond, Start: func(context.Context, string, string) (brainProcess, error) { return process, nil }})
+	defer host.Close()
+	if _, err := host.Ensure(context.Background(), BrainEnsure{AssistantID: "assistant-a", Name: "A", DeveloperInstructions: "guard", ToolsetVersion: 1}); err != nil {
+		t.Fatal(err)
+	}
+	process.incoming <- brainFrame{ID: json.RawMessage(`1`), Method: "item/tool/call", Params: json.RawMessage(`{"threadId":"brain-thread","turnId":"brain-turn","callId":"call-a","tool":"post_group","arguments":{}}`)}
+	var fields map[string]slog.Value
+	for i := 0; i < 500 && fields == nil; i++ {
+		time.Sleep(2 * time.Millisecond)
+		capture.mu.Lock()
+		for _, record := range capture.records {
+			seen := map[string]slog.Value{}
+			record.Attrs(func(attr slog.Attr) bool { seen[attr.Key] = attr.Value; return true })
+			if seen["phase"].String() == "brain-tool-timeout" {
+				fields = seen
+			}
+		}
+		capture.mu.Unlock()
+	}
+	if fields == nil {
+		t.Fatalf("no brain-tool-timeout phase in %v", capture.phases())
+	}
+	if fields["tool"].String() != "post_group" || fields["error"].String() != "TOOL_TIMEOUT" || !fields["replied"].Bool() || fields["ok"].Bool() {
+		t.Fatalf("timeout fields=%v", fields)
+	}
+	if process.replyCount() != 1 {
+		t.Fatalf("timeout reply count=%d", process.replyCount())
+	}
+	// A late result after the timeout must still be rejected, not double-replied.
+	if err := host.ToolResult(context.Background(), "brain-thread", "call-a", true, nil); err == nil {
+		t.Fatal("late tool result was accepted after timeout")
+	}
+	if process.replyCount() != 1 {
+		t.Fatalf("late result replied again: %d", process.replyCount())
+	}
+}
+
+// #109: replays the stalled ExpiryTimer turn's tool sequence. request_authorization
+// and post_group each get a delivered result; neither pending entry nor its
+// ToolTimeout timer may survive, so no "Puck tool timed out" reply can follow.
+func TestBrainHostDeliveredResultsLeaveNoTimeoutBehind(t *testing.T) {
+	process := newFakeBrainProcess()
+	host := NewBrainHost(BrainHostConfig{Enabled: true, Binary: "codex", Root: t.TempDir(), ToolTimeout: 30 * time.Millisecond, Start: func(context.Context, string, string) (brainProcess, error) { return process, nil }})
+	defer host.Close()
+	if _, err := host.Ensure(context.Background(), BrainEnsure{AssistantID: "assistant-a", Name: "A", DeveloperInstructions: "guard", ToolsetVersion: 1}); err != nil {
+		t.Fatal(err)
+	}
+	deliver := func(id, callID, tool string, success bool) {
+		t.Helper()
+		process.incoming <- brainFrame{ID: json.RawMessage(`"` + id + `"`), Method: "item/tool/call", Params: json.RawMessage(`{"threadId":"brain-thread","turnId":"brain-turn","callId":"` + callID + `","tool":"` + tool + `","arguments":{}}`)}
+		deadline := time.Now().Add(2 * time.Second)
+		for host.ToolResult(context.Background(), "brain-thread", callID, success, []map[string]any{{"type": "inputText", "text": tool}}) != nil {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s pending call was never registered", tool)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	deliver("srv-5", "call-srv-5", "request_authorization", false)
+	deliver("srv-6", "call-srv-6", "post_group", true)
+	time.Sleep(10 * 30 * time.Millisecond)
+	process.mu.Lock()
+	replies := append([]string(nil), process.replies...)
+	process.mu.Unlock()
+	if len(replies) != 2 {
+		t.Fatalf("replies=%v, want exactly the two delivered results", replies)
+	}
+	for _, reply := range replies {
+		if strings.Contains(reply, "timed out") {
+			t.Fatalf("timeout reply after delivered result: %v", replies)
+		}
+	}
+	host.mu.Lock()
+	left := len(host.pending)
+	host.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("pending entries left=%d", left)
+	}
+}

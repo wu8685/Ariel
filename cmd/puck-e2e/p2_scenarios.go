@@ -833,8 +833,9 @@ func (r *runner) scenarioP2ExpiryTimer() ScenarioResult {
 		return passResult(id, name, []Check{{Name: "timer-group"}})
 	}
 	action := p2Action{Stage: "merge_card_wait", Repo: "sandbox/timer", PullRequest: "49", HeadSHA: p2FixtureSHA}
-	if err := r.p2Send(bot, groupID, "", action); err != nil || !r.p2WaitAuth(bot, "pending", 1) || !r.p2Await(func() bool { return r.stack.groupBridge.idle(bot) }) {
-		return passResult(id, name, []Check{{Name: "timer-card"}})
+	cardChecks, ok := r.p2CardSteps("timer-card", bot, groupID, action)
+	if !ok {
+		return passResult(id, name, cardChecks)
 	}
 	authorizationID, _ := r.p2LatestAuth(bot)
 	db, err := openStateDB(r.stack.iso.DBPath)
@@ -861,7 +862,7 @@ func (r *runner) scenarioP2ExpiryTimer() ScenarioResult {
 		return passResult(id, name, []Check{{Name: "timer-rejected-without-ledger"}})
 	}
 	entries, ledgerErr := readRepoLedger(r.stack.iso.RepoLedger)
-	return passResult(id, name, []Check{{Name: "timer-expired-wake", Pass: true}, {Name: "timer-rejected-without-ledger", Pass: ledgerErr == nil && r.p2LedgerCount("repo:squash_merge", "sandbox/timer", "49") == 0 && len(repoActionLedger(entries)) == before}})
+	return passResult(id, name, append(cardChecks, Check{Name: "timer-expired-wake", Pass: true}, Check{Name: "timer-rejected-without-ledger", Pass: ledgerErr == nil && r.p2LedgerCount("repo:squash_merge", "sandbox/timer", "49") == 0 && len(repoActionLedger(entries)) == before}))
 }
 
 func rowsForP2Restart(path string) string {
@@ -1094,4 +1095,45 @@ func buildP2RelayAt(root, revision string) (string, error) {
 		return "", err
 	}
 	return binary, nil
+}
+
+// p2CardSteps runs send -> wait for one pending card -> wait for the brain to
+// go idle as separate, timed checks (#109: timer-card used to fold all three
+// into one detail-less failure).
+func (r *runner) p2CardSteps(prefix, bot, groupID string, action p2Action) ([]Check, bool) {
+	started := time.Now()
+	sendErr := r.p2Send(bot, groupID, "", action)
+	sent := time.Since(started)
+	pending, pendingDetail := false, ""
+	var pendingFor time.Duration
+	if sendErr == nil {
+		waitStarted := time.Now()
+		pending = r.p2WaitAuth(bot, "pending", 1)
+		pendingFor = time.Since(waitStarted)
+		authID, status := r.p2LatestAuth(bot)
+		pendingDetail = fmt.Sprintf("latestStatus=%s latestSet=%t pendingCount=%d", status, authID != "", r.groupScalar(`SELECT COUNT(*) FROM authorizations WHERE assistant_id=? AND status='pending'`, bot))
+	}
+	idle, idleDetail := false, ""
+	var idleFor time.Duration
+	if pending {
+		waitStarted := time.Now()
+		idle = r.p2Await(func() bool { return r.stack.groupBridge.idle(bot) })
+		idleFor = time.Since(waitStarted)
+		idleDetail = "busyTurnSet=" + fmt.Sprint(r.stack.groupBridge.busyTurn(bot) != "")
+	}
+	return p2CardChecks(prefix, sendErr, sent, pending, pendingFor, pendingDetail, idle, idleFor, idleDetail)
+}
+
+func p2CardChecks(prefix string, sendErr error, sent time.Duration, pending bool, pendingFor time.Duration, pendingDetail string, idle bool, idleFor time.Duration, idleDetail string) ([]Check, bool) {
+	send := Check{Name: prefix + "-send", Pass: sendErr == nil, Detail: fmt.Sprintf("ms=%d", sent.Milliseconds())}
+	if sendErr != nil {
+		send.Detail += " error=" + sendErr.Error()
+		return []Check{send, {Name: prefix + "-pending", Detail: "not-run"}, {Name: prefix + "-idle", Detail: "not-run"}}, false
+	}
+	pendingCheck := Check{Name: prefix + "-pending", Pass: pending, Detail: fmt.Sprintf("ms=%d %s", pendingFor.Milliseconds(), pendingDetail)}
+	if !pending {
+		return []Check{send, pendingCheck, {Name: prefix + "-idle", Detail: "not-run"}}, false
+	}
+	idleCheck := Check{Name: prefix + "-idle", Pass: idle, Detail: fmt.Sprintf("ms=%d %s", idleFor.Milliseconds(), idleDetail)}
+	return []Check{send, pendingCheck, idleCheck}, idle
 }
