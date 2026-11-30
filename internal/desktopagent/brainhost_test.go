@@ -719,3 +719,46 @@ func TestBrainHostToolTimeoutLogsPipelineEvent(t *testing.T) {
 		t.Fatalf("late result replied again: %d", process.replyCount())
 	}
 }
+
+// #109: replays the stalled ExpiryTimer turn's tool sequence. request_authorization
+// and post_group each get a delivered result; neither pending entry nor its
+// ToolTimeout timer may survive, so no "Puck tool timed out" reply can follow.
+func TestBrainHostDeliveredResultsLeaveNoTimeoutBehind(t *testing.T) {
+	process := newFakeBrainProcess()
+	host := NewBrainHost(BrainHostConfig{Enabled: true, Binary: "codex", Root: t.TempDir(), ToolTimeout: 30 * time.Millisecond, Start: func(context.Context, string, string) (brainProcess, error) { return process, nil }})
+	defer host.Close()
+	if _, err := host.Ensure(context.Background(), BrainEnsure{AssistantID: "assistant-a", Name: "A", DeveloperInstructions: "guard", ToolsetVersion: 1}); err != nil {
+		t.Fatal(err)
+	}
+	deliver := func(id, callID, tool string, success bool) {
+		t.Helper()
+		process.incoming <- brainFrame{ID: json.RawMessage(`"` + id + `"`), Method: "item/tool/call", Params: json.RawMessage(`{"threadId":"brain-thread","turnId":"brain-turn","callId":"` + callID + `","tool":"` + tool + `","arguments":{}}`)}
+		deadline := time.Now().Add(2 * time.Second)
+		for host.ToolResult(context.Background(), "brain-thread", callID, success, []map[string]any{{"type": "inputText", "text": tool}}) != nil {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s pending call was never registered", tool)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	deliver("srv-5", "call-srv-5", "request_authorization", false)
+	deliver("srv-6", "call-srv-6", "post_group", true)
+	time.Sleep(10 * 30 * time.Millisecond)
+	process.mu.Lock()
+	replies := append([]string(nil), process.replies...)
+	process.mu.Unlock()
+	if len(replies) != 2 {
+		t.Fatalf("replies=%v, want exactly the two delivered results", replies)
+	}
+	for _, reply := range replies {
+		if strings.Contains(reply, "timed out") {
+			t.Fatalf("timeout reply after delivered result: %v", replies)
+		}
+	}
+	host.mu.Lock()
+	left := len(host.pending)
+	host.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("pending entries left=%d", left)
+	}
+}
