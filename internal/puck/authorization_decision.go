@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -189,11 +190,11 @@ func expireAuthorizationTx(ctx context.Context, tx *sql.Tx, store *Store, auth A
 func authorizationEnvelope(assistant Assistant, auth Authorization) string {
 	card := map[string]any{"source": "authorization", "authorizationId": auth.ID, "decision": auth.Decision, "actionType": auth.ActionType, "repo": auth.Repo, "pullRequest": auth.PullRequest, "tag": auth.Tag, "headSha": auth.HeadSHA, "target": auth.Target, "groupId": auth.GroupID, "chainKey": auth.ChainKey, "groupMessageId": auth.GroupMessageID}
 	encoded, _ := json.Marshal(card)
-	instruction := "授权已拒绝或过期，不得执行，并向 Walk 说明。"
+	instruction := "授权 " + auth.ID + "（" + authorizationActionSummary(auth) + "）已拒绝或已过期，不得执行，并向 Walk 说明。"
 	if assistant.ToolsetVersion < 15 {
 		instruction = "授权结果已返回。当前大脑还是工具集 14，请等待 Desktop Agent 升级到工具集 15 后再执行；直接执行合并或打 tag 仍会经过执行层卡片。"
 	} else if auth.Decision == "approve_once" || auth.Decision == "approve_always" {
-		instruction = "把该授权 id 填进执行调用的 repoAuthorization。拒绝或过期时不得执行，并向 Walk 说明。"
+		instruction = "Walk 已批准 " + authorizationActionSummary(auth) + "。本回合立即执行一次：如果可信上下文里有同设备、同目录的可复用线程就调用 send_turn，否则调用 start_task，并把 repoAuthorization 设为 " + auth.ID + "；" + authorizationCommandHint(auth) + "不要再调用 request_authorization，也不要只回复确认。执行完后在原群聊或原会话里汇报结果。"
 	}
 	return "PUCK_ENVELOPE assistant=" + assistant.ID + " nonce=" + newUUID() + " kind=authorization\n" + string(encoded) + "\n" + instruction + "\n" + envelopeContext(assistant)
 }
@@ -289,4 +290,24 @@ func (m *Module) expireAuthorizationNow(ctx context.Context, auth Authorization,
 	m.store.markChanged()
 	m.rearmAuthorizationExpiry()
 	return nil
+}
+
+func authorizationActionSummary(auth Authorization) string {
+	switch auth.ActionType {
+	case "repo:squash_merge":
+		return fmt.Sprintf("%s %s #%d（headSha %s）", auth.ActionType, auth.Repo, auth.PullRequest, auth.HeadSHA)
+	case "repo:create_tag":
+		return fmt.Sprintf("%s %s tag %s（target %s）", auth.ActionType, auth.Repo, auth.Tag, auth.Target)
+	}
+	return auth.ActionType
+}
+
+func authorizationCommandHint(auth Authorization) string {
+	switch auth.ActionType {
+	case "repo:squash_merge":
+		return fmt.Sprintf("命令必须带 -R、--squash、--match-head-commit，例如 gh pr merge %d -R %s --squash --match-head-commit %s。", auth.PullRequest, auth.Repo, auth.HeadSHA)
+	case "repo:create_tag":
+		return fmt.Sprintf("命令必须带 -R 和 --target，例如 gh release create %s -R %s --target %s。", auth.Tag, auth.Repo, auth.Target)
+	}
+	return ""
 }

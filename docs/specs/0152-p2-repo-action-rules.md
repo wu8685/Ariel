@@ -5,7 +5,7 @@
 - 基线：`main@e1c4ad3ac0b5c9c7ffda285f9ff261bf8bc12dae`（`storeSchemaVersion` 14，`toolcontract.Version` 14，生产已上线）。文中 `文件:行号` 一律指该提交，§13 有逐条核对表。
 - 上位文档：[0152 Puck 群聊多 Bot 接力](0152-puck-group-relay.md) §9、§12 第 2 项、§14.9、§15.1、§15.6；[0138 持久授权规则](0138-puck-persistent-authorization-rules.md)
 - 不改变：0138 设备＋目录规则的匹配与 UI、Passkey 与 fresh owner、P1 的群接力与链预算、1:1 语义、大脑仍由 Codex app-server 承载。
-- 修订记录：rev 1（cdde83b）→ rev 2（a933fbc）响应首次评审；rev 2 → rev 3 响应 Ariel QA 对 PR #101 rev 2 的复审。对应关系：阻塞 N1、N2 → §5.4、§9.5；阻塞 N3 → §5.0；阻塞 N5 与 D7 → §5.6、§10；非阻塞 N4 → §5.2；N6 → §5.2、§9.4、§11；N7 → §5.2、§8、§10 D6；N8、N9 → §5.4、§12.1；N10 → §5.2、§5.5、§12。rev 3（30f5457）→ rev 4 响应 Ariel QA 对 PR #101 rev 3 的复审：阻塞（投递失败后的回队不得复活已被过期事务删掉的批准唤醒）→ §5.2、§9.4 W10–W12；非阻塞 N9 补遗（单独的 `git push origin main`）→ §5.4、G8。
+- 修订记录：rev 1（cdde83b）→ rev 2（a933fbc）响应首次评审；rev 2 → rev 3 响应 Ariel QA 对 PR #101 rev 2 的复审。对应关系：阻塞 N1、N2 → §5.4、§9.5；阻塞 N3 → §5.0；阻塞 N5 与 D7 → §5.6、§10；非阻塞 N4 → §5.2；N6 → §5.2、§9.4、§11；N7 → §5.2、§8、§10 D6；N8、N9 → §5.4、§12.1；N10 → §5.2、§5.5、§12。rev 3（30f5457）→ rev 4 响应 Ariel QA 对 PR #101 rev 3 的复审：阻塞（投递失败后的回队不得复活已被过期事务删掉的批准唤醒）→ §5.2、§9.4 W10–W12；非阻塞 N9 补遗（单独的 `git push origin main`）→ §5.4、G8。批准后的修订：#103 把工具集 15 批准唤醒的指令改为明确的「本回合立即执行」→ §5.2 专用的唤醒模板、§9.4 W5（只改措辞，守卫与状态机不变）。
 
 0152 §9 定下了规则形状（Bot＋动作＋仓库）和底线（§14.9：没有命中规则时合并与打 tag 必须弹卡，Full Access 也不例外）。本稿补齐实现前还没定的部分：授权状态机与原子领用、批准结果如何恰好一次回到大脑、执行层怎么不被绕过、schema 与工具集版本、界面、迁移回滚，以及可自动断言的验收和测试映射。
 
@@ -280,7 +280,9 @@ UPDATE authorizations
 - **单连接与事务版函数（N6）。** `OpenStore` 把连接数限制为 1（`store.go:91`）。开启事务之后，写入唤醒、插入规则、更新卡片、撤销规则、过期处理，都**必须走接收 `*sql.Tx` 的事务版函数**（例如 `upsertBrainWakeTx`、`insertAuthorizationRuleTx`、`upsertMessageTx`），不得再调用走 `s.db` 的公开方法，否则会在唯一连接上自死锁。W1 的故障注入测试必须带超时（建议 5 秒），死锁不得把测试套件挂住。
 
 - **专用的唤醒模板。** `authorization:` 唤醒不走 `taskEventEnvelope`（它会把 `wake.TaskKey` 当 `taskId` 展示，`watcher.go:588`、`watcher.go:715`），改用 `authorizationEnvelope`：只含 `authorizationId`、结论、动作、仓库、PR 或 tag、SHA，以及按工具集版本选择的指令。卡片 JSON 的 `source` 为 `authorization`，没有 `taskId` 字段。
-  - 工具集 15：批准时的指令是「把该 id 填进执行调用的 `repoAuthorization`；拒绝或过期：不得执行，并向 Walk 说明」。
+  - 工具集 15，批准（`approve_once` / `approve_always`）：指令要明确「本回合立即执行」，不能只是「把 id 填进执行调用」（#103：旧措辞后半句「拒绝或过期时不得执行」被大脑当成了不执行，批准后只回复确认）。模板为「Walk 已批准 {actionType} {repo} #{PR}（headSha {sha}）（打 tag 时为 tag {tag}（target {target}））。本回合立即执行一次：如果可信上下文里有同设备、同目录的可复用线程就调用 `send_turn`，否则调用 `start_task`，并把 `repoAuthorization` 设为 {authId}；命令必须带 `-R`、`--squash`、`--match-head-commit`（打 tag 时带 `-R` 和 `--target`）。不要再调用 `request_authorization`，也不要只回复确认。执行完后在原群聊或原会话里汇报结果。」批准分支不含「不得执行」。
+  - 工具集 15，拒绝或过期：「授权 {authId}（动作摘要）已拒绝或已过期，不得执行，并向 Walk 说明」，不出现 `send_turn`、`start_task`、`repoAuthorization` 或「立即执行」。
+  - 措辞只改指令文本；卡片 JSON 字段、领用（claim）、规则存在性检查与 B7 守卫都不变，所以措辞即使被误读，也不会绕过执行层。
   - 工具集 14 及以下：**不得出现 `repoAuthorization` 这个字段名**（旧大脑不认识，写了反而会再弹一张卡，N7）。措辞改为：已批准／已拒绝／已过期；当前大脑还是工具集 14，请等待 Desktop Agent 升级到工具集 15 后再执行；在此窗口内如果直接执行合并或打 tag，执行层守卫仍会再弹卡。
 
 - **投递：回合被接受之后才删除唤醒。** 新增 `deliverAuthorizationWakeLocked`。它与群唤醒路径一样，会等待大脑回合的启动结果（`startBrainTurnTriggered`，群路径在 `watcher.go:661-668`），而不是走非群路径的先删后投（`watcher.go:578-608`），并且**不走** `deliverGroupWakeLocked` / `groupWakeContext`（后者无法解析 `authorization:` 键，见 §5.6）。QA 写的 `watcher.go:521-523` 是 `pumpAssistant` 加锁并调用 `pumpLocked` 的位置，其本身不等待回合结果；相邻的 `:528-530` 会在已有回合进行时停止泵送。
@@ -471,7 +473,7 @@ UPDATE authorizations
 | W2 | 决定事务提交后、`pumpAssistant` 之前崩溃（重启） | 重启后唤醒仍在并被投递 1 次 |
 | W3 | 大脑回合被拒绝 | 用 `UPDATE … WHERE id=?` 把 `NotBefore` 后移并留在队列，不调用 `UpsertBrainWake`，不写文本回退消息；回合被接受后才删除 |
 | W4 | 大脑离线 | 唤醒入库不失败；设备上线后恰好投递 1 次 |
-| W5 | 信封模板 | `authorizationEnvelope` 含 id、结论、动作、仓库、PR 或 tag；不含 `taskId` 字段；卡片 `source=authorization`；工具集 15 才出现 `repoAuthorization`，工具集 14 的信封不含该字符串 |
+| W5 | 信封模板 | `authorizationEnvelope` 含 id、结论、动作、仓库、PR 或 tag；不含 `taskId` 字段；卡片 `source=authorization`；工具集 15 才出现 `repoAuthorization`，工具集 14 的信封不含该字符串；五个分支（approve_once、approve_always、reject、expired、工具集 14）分别断言：批准分支含授权 id、「本回合立即执行一次」、`send_turn`/`start_task`、PR 与 SHA（或 tag 与 target）且不含「不得执行」，拒绝与过期分支含授权 id 与「不得执行」且不含执行措辞（#103） |
 | W6 | 到期定时器 | 无人操作时，到点自动 expired 并写入 1 个 `authorization:<id>:expired` 唤醒；Relay 在到期期间停机，重启后立即补发；新写入 pending／approved 后闹钟被重新布防，更早的到期时刻不会被漏掉 |
 | W7 | 批准与到期并发（`-race` + fake clock） | 对 pending→批准／过期的竞争：唯一赢家，要么 approved 加 `…:approve_*` 唤醒，要么 expired 加 `…:expired` 唤醒，不会两者都有；批准请求与到期相遇时就地跑过期处理 |
 | W8 | 授权唤醒旁路限频 | `nextWakeTimeLocked` 对 `authorization:` 直接返回 `now`；不写 `wake_log` / `RecordWake`；连发 25 个授权唤醒不被默认 5 分钟间隔、全局每分钟 6 次或群的每分钟 20 次延迟 |
