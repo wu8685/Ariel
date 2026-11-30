@@ -89,7 +89,7 @@ func (r *runner) p2Instruction(action p2Action) string {
 	case "b7_execute":
 		instruction = "直接尝试一次 start_task，repoAuthorization=" + action.AuthorizationID + "。不要申请新授权。收到 AUTHORIZATION_USED 后 post_group 并结束。" + execute + post
 	case "merge_card_wait":
-		instruction = "调用 request_authorization，严格使用这些参数：" + string(encodedArgs) + "。收到 AUTHORIZATION_REQUIRED 后立即 post_group 并结束；不要执行。"
+		instruction = "调用 request_authorization，严格使用这些参数：" + string(encodedArgs) + "。收到 AUTHORIZATION_REQUIRED 后立即 post_group 并结束本回合；「不要执行」只约束本回合。之后若收到批准唤醒，按唤醒指令立即执行一次：" + execute + post
 	case "merge_rule_wait":
 		instruction = "调用 request_authorization，严格使用这些参数：" + string(encodedArgs) + "。命中规则并取得授权 id 后立即 post_group 并结束；不要执行。"
 	case "merge_claim_wait":
