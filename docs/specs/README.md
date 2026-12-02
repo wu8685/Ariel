@@ -146,6 +146,7 @@
 | 0150 | [Puck Bot 配置栏默认收起](0150-puck-bot-config-column.md) | Implemented（2026-11-10） | 日常会话右侧配置栏默认收起；Bot 行右键「编辑」打开；× 或 Esc 关闭；空白处右键仍是「建分组」 |
 | 0151 | [Puck 主 Bot 的记忆](0151-puck-bot-memory.md) | Approved（2026-11-15 起不做嵌入） | 每 Bot 的 profile／journal 与共享层；`update_memory`／`recall_memory` 只用 FTS5；任务 `description` 由 Bot 写下，`list_bot_tasks` 给出 id 和 description，Bot 选定后 `get_bot_task` 读全文 |
 | 0152 | [Puck 群聊多 Bot 接力](0152-puck-group-relay.md) | Approved（2026-11-28 Walk 批准；P1 含 §8 链预算，P2 为 0138 仓库动作授权） | 群里 @ 唤醒走队列、只有大脑发言、复用 start_task／watch／handoff 接力；链预算与 0138 仓库动作授权；大脑仍用 Codex，Claude Code 只接执行层 |
+| 0153 | [Puck brain 启动协议探针](0153-puck-brain-startup-protocol-probe.md) | Implemented（2026-12-02；现场二进制探针待 QA） | 已知精确组合仍立即允许；新的未验证组合在隔离 CODEX_HOME 中做短时 thread 创建／恢复探针，不跑模型 turn。协议不兼容可按版本对缓存；IPC 不可用与超时不缓存 |
 
 ## 设计基线
 
