@@ -41,6 +41,10 @@ func TestPuckProbeRPCErrorClassSeparatesProtocolFromIPCAndLogin(t *testing.T) {
 	if errors.Is(login, ErrPuckProbeProtocol) || errors.Is(login, ErrPuckProbeIPCUnavailable) {
 		t.Fatal("login failure looked like a permanent protocol or IPC result")
 	}
+	rollout := puckProbeRPCError(-32600, "no rollout found for thread id probe-thread")
+	if errors.Is(rollout, ErrPuckProbeProtocol) || errors.Is(rollout, ErrPuckProbeIPCUnavailable) {
+		t.Fatal("no rollout found was cached as protocol incompatibility")
+	}
 }
 
 func TestPuckProbeHandshakeStaysIsolatedAndDoesNotStartATurn(t *testing.T) {
@@ -65,11 +69,11 @@ func TestPuckProbeHandshakeStaysIsolatedAndDoesNotStartATurn(t *testing.T) {
 	methods := make([]string, 0, len(got.Calls))
 	for _, call := range got.Calls {
 		methods = append(methods, call.Method)
-		if call.Method == "turn/start" || call.Method == "turn/complete" || strings.Contains(call.Method, "turn") {
-			t.Fatalf("startup probe sent a model turn: %#v", got.Calls)
+		if call.Method == "thread/resume" || call.Method == "turn/start" || call.Method == "turn/complete" || strings.Contains(call.Method, "turn") {
+			t.Fatalf("startup probe sent resume or a model turn: %#v", got.Calls)
 		}
 	}
-	if strings.Join(methods, ",") != "initialize,initialized,thread/start,thread/resume" {
+	if strings.Join(methods, ",") != "initialize,initialized,thread/start" {
 		t.Fatalf("methods = %s", strings.Join(methods, ","))
 	}
 	start := got.Calls[2].Params
@@ -96,8 +100,8 @@ func TestPuckProbeHandshakeStaysIsolatedAndDoesNotStartATurn(t *testing.T) {
 	}
 }
 
-func TestPuckProbeIgnoresBannersAndEmptyResumeResult(t *testing.T) {
-	for _, mode := range []string{"banner", "empty-resume"} {
+func TestPuckProbeIgnoresBannersAndEmptyUndecodedResult(t *testing.T) {
+	for _, mode := range []string{"banner", "null-init"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Setenv("ARIEL_PUCK_PROBE_MODE", mode)
 			t.Setenv("ARIEL_PUCK_PROBE_REPORT", filepath.Join(t.TempDir(), "report.json"))
@@ -108,6 +112,16 @@ func TestPuckProbeIgnoresBannersAndEmptyResumeResult(t *testing.T) {
 			}
 		})
 	}
+	t.Run("no-rollout", func(t *testing.T) {
+		t.Setenv("ARIEL_PUCK_PROBE_MODE", "no-rollout")
+		t.Setenv("ARIEL_PUCK_PROBE_REPORT", filepath.Join(t.TempDir(), "report.json"))
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		err := ProbePuckBrainProtocol(ctx, writePuckProbeWrapper(t))
+		if err == nil || errors.Is(err, ErrPuckProbeProtocol) {
+			t.Fatalf("no rollout found err = %v", err)
+		}
+	})
 	t.Run("null-start", func(t *testing.T) {
 		t.Setenv("ARIEL_PUCK_PROBE_MODE", "null-start")
 		t.Setenv("ARIEL_PUCK_PROBE_REPORT", filepath.Join(t.TempDir(), "report.json"))
@@ -276,12 +290,6 @@ func servePuckProbeFake() {
 		message := map[string]any{"id": id}
 		if rpcErr != nil {
 			message["error"] = rpcErr
-		} else if mode == "empty-resume" && result == nil && rpcErr == nil {
-			body := append([]byte(`{"id":`), id...)
-			body = append(body, '}', '\n')
-			_, _ = out.Write(body)
-			_ = out.Flush()
-			return
 		} else {
 			message["result"] = result
 		}
@@ -312,8 +320,13 @@ func servePuckProbeFake() {
 				continue
 			}
 		case "protocol":
-			if message.Method == "thread/resume" {
+			if message.Method == "thread/start" {
 				reply(message.ID, nil, map[string]any{"code": -32601, "message": "method not found"})
+				continue
+			}
+		case "no-rollout":
+			if message.Method == "thread/start" {
+				reply(message.ID, nil, map[string]any{"code": -32600, "message": "no rollout found for thread id probe-thread"})
 				continue
 			}
 		case "cwd-mismatch":
@@ -324,17 +337,14 @@ func servePuckProbeFake() {
 		}
 		switch message.Method {
 		case "initialize":
+			if mode == "null-init" {
+				reply(message.ID, nil, nil)
+				continue
+			}
 			reply(message.ID, map[string]any{}, nil)
 		case "initialized":
 		case "thread/start":
 			if mode == "null-start" {
-				reply(message.ID, nil, nil)
-				continue
-			}
-			cwd, _ := message.Params["cwd"].(string)
-			reply(message.ID, map[string]any{"thread": map[string]any{"id": "probe-thread", "cwd": cwd}}, nil)
-		case "thread/resume":
-			if mode == "banner" || mode == "empty-resume" {
 				reply(message.ID, nil, nil)
 				continue
 			}

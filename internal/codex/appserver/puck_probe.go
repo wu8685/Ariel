@@ -17,9 +17,9 @@ import (
 
 const puckProbeLineLimit = 1 << 20
 
-// ErrPuckProbeProtocol means the Codex app-server handshake, thread create, or
-// thread resume shape cannot host a Puck brain. Callers may remember it by
-// version pair. Login failures and transport loss are not this error.
+// ErrPuckProbeProtocol means the Codex app-server handshake or thread create
+// shape cannot host a Puck brain. Callers may remember it by version pair.
+// Login failures, transport loss, and "no rollout found" are not this error.
 var ErrPuckProbeProtocol = errors.New("puck brain protocol incompatible")
 
 // ErrPuckProbeIPCUnavailable means Desktop IPC could not be reached. It is not
@@ -27,9 +27,11 @@ var ErrPuckProbeProtocol = errors.New("puck brain protocol incompatible")
 var ErrPuckProbeIPCUnavailable = errors.New("desktop IPC unavailable")
 
 // ProbePuckBrainProtocol starts the selected Codex binary in a throwaway home
-// and checks the credential-free brain handshake: app-server initialize,
-// thread/start, and thread/resume. It does not send turn/start or wait for
-// turn/completed, and it does not declare the Puck tool catalog.
+// and checks the credential-free brain handshake: app-server initialize and
+// thread/start. It does not call thread/resume, send turn/start, or wait for
+// turn/completed, and it does not declare the Puck tool catalog. A thread that
+// has never started a turn has no rollout, so resume is left to pre-deploy
+// verification against an existing rollout.
 func ProbePuckBrainProtocol(ctx context.Context, binary string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -85,9 +87,7 @@ func ProbePuckBrainProtocol(ctx context.Context, binary string) error {
 	if started.Thread.ID == "" || started.Thread.CWD != workspace {
 		return ErrPuckProbeProtocol
 	}
-	return client.call(ctx, "thread/resume", map[string]any{
-		"threadId": started.Thread.ID, "cwd": workspace, "approvalPolicy": "never", "sandbox": "danger-full-access",
-	}, nil)
+	return nil
 }
 
 func mkPuckProbeRoot() (string, error) {
@@ -230,6 +230,12 @@ func puckProbeRPCError(code int, message string) error {
 	if puckProbeIPCUnavailable(message) {
 		return ErrPuckProbeIPCUnavailable
 	}
+	// A thread created with thread/start and no turn has no rollout. Codex
+	// reports that as JSON-RPC -32600. It is expected in an empty isolated
+	// home and must not be cached as a version incompatibility.
+	if strings.Contains(strings.ToLower(message), "no rollout found") {
+		return errors.New("codex app-server request failed")
+	}
 	switch code {
 	case -32600, -32601, -32602:
 		return ErrPuckProbeProtocol
@@ -359,8 +365,8 @@ func (c *puckProbeClient) call(ctx context.Context, method string, params any, d
 		if msg.Error != nil {
 			return puckProbeRPCError(msg.Error.Code, msg.Error.Message)
 		}
-		// thread/resume does not decode result. An empty or null result is a
-		// successful handshake, not a protocol incompatibility.
+		// Callers that do not decode result (initialize) accept an empty or null
+		// result. A missing thread id on thread/start is still incompatible.
 		if dest == nil {
 			return nil
 		}
