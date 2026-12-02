@@ -17,11 +17,11 @@ Desktop Agent 原先只用 `probedPuckBrainPairs` 做完整版本字符串相等
    - Desktop `26.1103.60933`／Codex `0.167.0-alpha.3.2`
 2. IPC profile 为 `verified` 时仍立即允许，不跑启动探针。`unsupported`、缺失或无法解析的 profile 仍关闭 brain，且不把这次拒绝写成版本不兼容缓存。
 3. 其余达到最低版本、profile 为 `unverified` 的新组合，不因版本号大小被允许或拒绝。Agent 对实际选中的 Codex 二进制做一次启动协议探针。
-4. 探针使用新建的临时目录作为 `HOME` 与 `CODEX_HOME`，工作目录也在该临时目录内。探针结束后删除临时目录。不得读写生产 `CODEX_HOME`、生产 `~/.codex` 或已有 rollout。协议失败缓存如果会落到 Codex 数据目录内，则放弃缓存，不改写到别处的 Codex 目录。
-5. 启动探针只做不需要 ChatGPT 登录的协议握手：`app-server` 进程起来、`initialize`／`initialized`、`thread/start`、`thread/resume`。`thread/start` 使用 brain 同一类非工具参数（`ephemeral:false`、`approvalPolicy:"never"`、`sandbox:"danger-full-access"`），以便发现这些字段被拒绝。探针不发送 `turn/start`，不等待 `turn/completed`，不申报 Puck 工具集。
+4. 探针使用新建的临时目录作为 `HOME` 与 `CODEX_HOME`，工作目录也在该临时目录内。探针结束后删除临时目录。不得读写生产 `CODEX_HOME`、生产 `~/.codex` 或已有 rollout。继承的环境里，指向生产 Codex 目录、`ipc.sock`、Desktop app-tools pipe 或 `ARIEL_IPC_SOCKET` 的变量要去掉；`TMPDIR` 与 `XDG_*` 改到同一临时目录，避免写到临时目录之外或连上 Desktop IPC。协议失败缓存如果会落到 Codex 数据目录内，则放弃缓存，不改写到别处的 Codex 目录。
+5. 启动探针只做不需要 ChatGPT 登录的协议握手：`app-server` 进程起来、`initialize`／`initialized`、`thread/start`、`thread/resume`。`thread/start` 使用 brain 同一类非工具参数（`ephemeral:false`、`approvalPolicy:"never"`、`sandbox:"danger-full-access"`），以便发现这些字段被拒绝。探针不发送 `turn/start`，不等待 `turn/completed`，不申报 Puck 工具集。stdout 上无法解析成 JSON 的行（日志、banner）直接跳过，不能当成协议不兼容。`thread/resume` 不解码 `result`；调用方不读取结果时，空 `result` 或 JSON `null` 是成功。只有需要解码的响应（`thread/start` 的 thread id 与 cwd）缺字段或为 null 才是协议错误。
 6. 探针有短超时。超时上限是数秒，远小于一次模型 turn。已知白名单组合不增加这段等待。新组合最多等待这段预算，然后 Agent 继续启动。
 7. 探针在预算内成功：本次进程启用 Puck brain。
-8. 探针确认协议不兼容（method 不存在、参数被拒绝、响应不是合法 JSON-RPC、thread id 缺失或 cwd 与请求不一致，或明确的 protocol incompatible）：本次进程关闭 brain，并可以按精确版本对缓存。下一次启动看到同一缓存后不再探测该组合。
+8. 探针确认协议不兼容（method 不存在、参数被拒绝、需要解码的 `thread/start` 缺少 thread id 或 cwd 不一致，或明确的 protocol incompatible）：本次进程关闭 brain，并可以按精确版本对缓存。非 JSON 日志、以及不解码结果时的空／null `result`，都不是协议不兼容。下一次启动看到同一缓存后不再探测该组合。
 9. Desktop IPC 不可用、超时、进程被取消、登录／其他远程错误、二进制起不来：本次进程关闭 brain，不写入版本不兼容缓存。下一次 Agent 启动必须重新探测。
 10. 缓存只记录版本对，不记录路径、会话正文、thread id 或凭据。
 
@@ -29,7 +29,7 @@ Desktop Agent 原先只用 `probedPuckBrainPairs` 做完整版本字符串相等
 
 - 白名单与 `verified` profile 的结果与本规格之前一致，且不调用探针。
 - 新组合不能靠 semver 区间、alpha 序号相邻或 Desktop build 相邻进入 brain。
-- 探针进程的 `HOME` 与 `CODEX_HOME` 都指向本次临时目录，不继承调用方的这两个变量。
+- 探针进程的 `HOME` 与 `CODEX_HOME` 都指向本次临时目录，不继承调用方的这两个变量，也不继承指向生产 Codex 目录或 Desktop IPC 的环境值。
 - 一次超时或 IPC 不可用不会让后续启动跳过探针。
 - 一次协议不兼容缓存只命中完全相同的版本对。
 - execution settings 与任务写门禁仍使用各自的原规则。
@@ -53,5 +53,5 @@ Desktop Agent 原先只用 `probedPuckBrainPairs` 做完整版本字符串相等
 2. `26.1120.50957`／`0.171.0-alpha.13.2` 不在白名单内；探针成功才允许，探针不被 semver 区间取代。相邻 alpha 与更新的 Desktop build（例如 `26.1123.91003`）同样不在白名单内。
 3. 协议不兼容会写入版本对缓存，同一组合的下一次判定不再调用探针；另一组合不受影响。
 4. IPC 不可用与超时不写入缓存，下一次判定会再次调用探针，并且超时路径在预算内返回。
-5. 假 Codex 二进制记录到的环境指向临时目录，调用方原来的 Codex 目录内容不变；请求序列只有 `initialize`、`initialized`、`thread/start`、`thread/resume`。
+5. 假 Codex 二进制记录到的环境指向临时目录，调用方原来的 Codex 目录内容不变；请求序列只有 `initialize`、`initialized`、`thread/start`、`thread/resume`。stdout banner 与 `thread/resume` 的空／null `result` 仍算成功；`thread/start` 的 null `result` 仍是协议错误。生产 Codex 路径、`ipc.sock` 和 Desktop pipe 不会出现在探针环境里。
 6. 现场对生产二进制的探针、模型 turn 与工具集 15 不在本规格的自动测试范围内。

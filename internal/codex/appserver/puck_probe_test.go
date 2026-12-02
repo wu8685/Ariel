@@ -96,6 +96,74 @@ func TestPuckProbeHandshakeStaysIsolatedAndDoesNotStartATurn(t *testing.T) {
 	}
 }
 
+func TestPuckProbeIgnoresBannersAndEmptyResumeResult(t *testing.T) {
+	for _, mode := range []string{"banner", "empty-resume"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("ARIEL_PUCK_PROBE_MODE", mode)
+			t.Setenv("ARIEL_PUCK_PROBE_REPORT", filepath.Join(t.TempDir(), "report.json"))
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := ProbePuckBrainProtocol(ctx, writePuckProbeWrapper(t)); err != nil {
+				t.Fatalf("mode %s was cached as a protocol failure: %v", mode, err)
+			}
+		})
+	}
+	t.Run("null-start", func(t *testing.T) {
+		t.Setenv("ARIEL_PUCK_PROBE_MODE", "null-start")
+		t.Setenv("ARIEL_PUCK_PROBE_REPORT", filepath.Join(t.TempDir(), "report.json"))
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := ProbePuckBrainProtocol(ctx, writePuckProbeWrapper(t)); !errors.Is(err, ErrPuckProbeProtocol) {
+			t.Fatalf("decoded thread/start with a null result err = %v", err)
+		}
+	})
+}
+
+func TestPuckProbeEnvDoesNotPointAtProductionCodexOrDesktopIPC(t *testing.T) {
+	report := filepath.Join(t.TempDir(), "report.json")
+	production := t.TempDir()
+	if err := os.WriteFile(filepath.Join(production, "canary"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", production)
+	t.Setenv("CODEX_HOME", production)
+	t.Setenv("ARIEL_IPC_SOCKET", filepath.Join(production, "ipc.sock"))
+	t.Setenv("CODEX_APP_TOOLS_PIPE_PATH", filepath.Join(production, "app-tools.pipe"))
+	t.Setenv("XDG_CONFIG_HOME", production)
+	t.Setenv("TMPDIR", production)
+	t.Setenv("CODEX_LOG_DIR", filepath.Join(production, "logs"))
+	t.Setenv("ARIEL_PUCK_PROBE_MODE", "ok")
+	t.Setenv("ARIEL_PUCK_PROBE_REPORT", report)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := ProbePuckBrainProtocol(ctx, writePuckProbeWrapper(t)); err != nil {
+		t.Fatal(err)
+	}
+	got := readPuckProbeReport(t, report)
+	for _, key := range []string{"ARIEL_IPC_SOCKET", "CODEX_APP_TOOLS_PIPE_PATH", "CODEX_LOG_DIR"} {
+		if _, ok := got.Env[key]; ok {
+			t.Fatalf("probe kept %s=%s", key, got.Env[key])
+		}
+	}
+	for _, key := range []string{"HOME", "CODEX_HOME", "TMPDIR", "XDG_CONFIG_HOME"} {
+		if got.Env[key] == "" || got.Env[key] == production || strings.HasPrefix(got.Env[key], production+string(os.PathSeparator)) {
+			t.Fatalf("%s still points at production Codex: %s", key, got.Env[key])
+		}
+	}
+	if got.Env["PATH"] == "" {
+		t.Fatal("probe dropped PATH")
+	}
+	for key, value := range got.Env {
+		if strings.Contains(value, production) || strings.Contains(value, "ipc.sock") {
+			t.Fatalf("probe env %s leaks production state: %s", key, value)
+		}
+	}
+	entries, err := os.ReadDir(production)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "canary" {
+		t.Fatalf("caller Codex directory changed: %v %v", entries, err)
+	}
+}
+
 func TestPuckProbeClassifiesProtocolIPCAndTimeout(t *testing.T) {
 	for _, tc := range []struct {
 		mode string
@@ -133,6 +201,7 @@ type puckProbeReport struct {
 	Home      string
 	CodexHome string
 	Args      []string
+	Env       map[string]string
 	Calls     []struct {
 		Method string
 		Params map[string]any
@@ -177,12 +246,20 @@ func servePuckProbeFake() {
 		Method string         `json:"method"`
 		Params map[string]any `json:"params"`
 	}
+	env := map[string]string{}
+	for _, value := range os.Environ() {
+		key, raw, ok := strings.Cut(value, "=")
+		if ok {
+			env[key] = raw
+		}
+	}
 	report := struct {
-		Home      string   `json:"home"`
-		CodexHome string   `json:"codexHome"`
-		Args      []string `json:"args"`
-		Calls     []call   `json:"calls"`
-	}{Home: os.Getenv("HOME"), CodexHome: os.Getenv("CODEX_HOME"), Args: args}
+		Home      string            `json:"home"`
+		CodexHome string            `json:"codexHome"`
+		Args      []string          `json:"args"`
+		Env       map[string]string `json:"env"`
+		Calls     []call            `json:"calls"`
+	}{Home: os.Getenv("HOME"), CodexHome: os.Getenv("CODEX_HOME"), Args: args, Env: env}
 	write := func() {
 		body, _ := json.Marshal(report)
 		_ = os.WriteFile(reportPath, body, 0o600)
@@ -193,9 +270,18 @@ func servePuckProbeFake() {
 	}
 	out := bufio.NewWriter(os.Stdout)
 	reply := func(id json.RawMessage, result any, rpcErr any) {
+		if mode == "banner" {
+			_, _ = out.WriteString("codex app-server: ready\n")
+		}
 		message := map[string]any{"id": id}
 		if rpcErr != nil {
 			message["error"] = rpcErr
+		} else if mode == "empty-resume" && result == nil && rpcErr == nil {
+			body := append([]byte(`{"id":`), id...)
+			body = append(body, '}', '\n')
+			_, _ = out.Write(body)
+			_ = out.Flush()
+			return
 		} else {
 			message["result"] = result
 		}
@@ -241,9 +327,17 @@ func servePuckProbeFake() {
 			reply(message.ID, map[string]any{}, nil)
 		case "initialized":
 		case "thread/start":
+			if mode == "null-start" {
+				reply(message.ID, nil, nil)
+				continue
+			}
 			cwd, _ := message.Params["cwd"].(string)
 			reply(message.ID, map[string]any{"thread": map[string]any{"id": "probe-thread", "cwd": cwd}}, nil)
 		case "thread/resume":
+			if mode == "banner" || mode == "empty-resume" {
+				reply(message.ID, nil, nil)
+				continue
+			}
 			cwd, _ := message.Params["cwd"].(string)
 			reply(message.ID, map[string]any{"thread": map[string]any{"id": "probe-thread", "cwd": cwd}}, nil)
 		default:

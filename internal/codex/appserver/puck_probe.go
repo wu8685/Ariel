@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -36,7 +37,7 @@ func ProbePuckBrainProtocol(ctx context.Context, binary string) error {
 	if strings.TrimSpace(binary) == "" {
 		return errors.New("codex binary unavailable")
 	}
-	root, err := os.MkdirTemp("", "ariel-puck-probe-")
+	root, err := mkPuckProbeRoot()
 	if err != nil {
 		return err
 	}
@@ -44,14 +45,15 @@ func ProbePuckBrainProtocol(ctx context.Context, binary string) error {
 	home := root + "/home"
 	codexHome := root + "/codex-home"
 	workspace := root + "/workspace"
-	for _, dir := range []string{home, codexHome, workspace} {
+	scratch := root + "/scratch"
+	for _, dir := range []string{home, codexHome, workspace, scratch} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err
 		}
 	}
 	cmd := exec.CommandContext(ctx, binary, "app-server", "--listen", "stdio://")
 	cmd.Dir = workspace
-	cmd.Env = isolatedPuckProbeEnv(home, codexHome)
+	cmd.Env = isolatedPuckProbeEnv(home, codexHome, scratch)
 	cmd.Stderr = io.Discard
 	client, err := startPuckProbe(ctx, cmd)
 	if err != nil {
@@ -88,19 +90,129 @@ func ProbePuckBrainProtocol(ctx context.Context, binary string) error {
 	}, nil)
 }
 
-func isolatedPuckProbeEnv(home, codexHome string) []string {
-	env := make([]string, 0, len(os.Environ())+2)
+func mkPuckProbeRoot() (string, error) {
+	root, err := os.MkdirTemp("", "ariel-puck-probe-")
+	if err != nil {
+		return "", err
+	}
+	if !puckProbeValueUsesProduction(root, puckProbeProductionRoots()) {
+		return root, nil
+	}
+	_ = os.RemoveAll(root)
+	// The process temp directory is inside production Codex state. A fixed
+	// system temp keeps the probe tree out of that state.
+	root, err = os.MkdirTemp("/tmp", "ariel-puck-probe-")
+	if err != nil {
+		return "", err
+	}
+	if puckProbeValueUsesProduction(root, puckProbeProductionRoots()) {
+		_ = os.RemoveAll(root)
+		return "", errors.New("isolated probe directory is unavailable")
+	}
+	return root, nil
+}
+
+func isolatedPuckProbeEnv(home, codexHome, scratch string) []string {
+	roots := puckProbeProductionRoots()
+	env := make([]string, 0, len(os.Environ())+8)
 	for _, value := range os.Environ() {
 		if !utf8.ValidString(value) {
 			continue
 		}
-		key, _, ok := strings.Cut(value, "=")
-		if !ok || key == "HOME" || key == "CODEX_HOME" {
+		key, raw, ok := strings.Cut(value, "=")
+		if !ok || puckProbeDroppedEnvKey(key) {
 			continue
 		}
-		env = append(env, value)
+		sanitized, keep := sanitizePuckProbeEnv(key, raw, roots)
+		if !keep {
+			continue
+		}
+		env = append(env, key+"="+sanitized)
 	}
-	return append(env, "HOME="+home, "CODEX_HOME="+codexHome)
+	return append(env,
+		"HOME="+home,
+		"USERPROFILE="+home,
+		"CODEX_HOME="+codexHome,
+		"TMPDIR="+scratch,
+		"TMP="+scratch,
+		"TEMP="+scratch,
+		"XDG_CONFIG_HOME="+scratch,
+		"XDG_DATA_HOME="+scratch,
+		"XDG_STATE_HOME="+scratch,
+		"XDG_CACHE_HOME="+scratch,
+	)
+}
+
+func puckProbeDroppedEnvKey(key string) bool {
+	switch key {
+	case "HOME", "USERPROFILE", "CODEX_HOME", "TMPDIR", "TMP", "TEMP",
+		"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
+		"CODEX_APP_TOOLS_PIPE_PATH", "ARIEL_IPC_SOCKET":
+		return true
+	default:
+		return false
+	}
+}
+
+func puckProbeProductionRoots() []string {
+	var roots []string
+	add := func(path string) {
+		path = filepath.Clean(path)
+		if path == "" || path == "." || path == string(os.PathSeparator) {
+			return
+		}
+		for _, existing := range roots {
+			if existing == path {
+				return
+			}
+		}
+		roots = append(roots, path)
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		add(filepath.Join(home, ".codex"))
+	}
+	if home := os.Getenv("HOME"); home != "" {
+		add(filepath.Join(home, ".codex"))
+	}
+	if codexHome := os.Getenv("CODEX_HOME"); codexHome != "" {
+		add(codexHome)
+	}
+	return roots
+}
+
+func sanitizePuckProbeEnv(key, value string, roots []string) (string, bool) {
+	if key == "PATH" {
+		var kept []string
+		for _, part := range filepath.SplitList(value) {
+			if part != "" && !puckProbeValueUsesProduction(part, roots) {
+				kept = append(kept, part)
+			}
+		}
+		if len(kept) == 0 {
+			return "", false
+		}
+		return strings.Join(kept, string(os.PathListSeparator)), true
+	}
+	if puckProbeValueUsesProduction(value, roots) {
+		return "", false
+	}
+	return value, true
+}
+
+func puckProbeValueUsesProduction(value string, roots []string) bool {
+	if strings.Contains(value, "ipc.sock") || strings.Contains(value, "ipc/ipc.sock") {
+		return true
+	}
+	for _, root := range roots {
+		if value == root || strings.Contains(value, root+string(os.PathSeparator)) {
+			return true
+		}
+		cleaned := filepath.Clean(value)
+		if cleaned == root || strings.HasPrefix(cleaned, root+string(os.PathSeparator)) {
+			return true
+		}
+	}
+	return false
 }
 
 func puckProbeIPCUnavailable(message string) bool {
@@ -181,17 +293,10 @@ func (c *puckProbeClient) read(stdout io.Reader) {
 	reader := bufio.NewReaderSize(stdout, 32<<10)
 	for {
 		line, err := reader.ReadBytes('\n')
-		if len(bytesTrimSpace(line)) > 0 {
-			item := puckProbeLine{}
-			if len(line) > puckProbeLineLimit || !utf8.Valid(line) || json.Unmarshal(bytesTrimSpace(line), &item.msg) != nil {
-				item.err = ErrPuckProbeProtocol
-			}
+		if message, ok := puckProbeJSONLine(line); ok {
 			select {
-			case c.lines <- item:
+			case c.lines <- puckProbeLine{msg: message}:
 			case <-c.quit:
-				return
-			}
-			if item.err != nil {
 				return
 			}
 		}
@@ -203,6 +308,20 @@ func (c *puckProbeClient) read(stdout io.Reader) {
 
 func bytesTrimSpace(line []byte) []byte {
 	return []byte(strings.TrimSpace(string(line)))
+}
+
+// Logs and banners are not JSON-RPC. Skipping them avoids caching a version
+// as incompatible because app-server printed a non-protocol line.
+func puckProbeJSONLine(line []byte) (puckProbeMessage, bool) {
+	trimmed := bytesTrimSpace(line)
+	if len(trimmed) == 0 || len(trimmed) > puckProbeLineLimit || !utf8.Valid(trimmed) {
+		return puckProbeMessage{}, false
+	}
+	var message puckProbeMessage
+	if json.Unmarshal(trimmed, &message) != nil {
+		return puckProbeMessage{}, false
+	}
+	return message, true
 }
 
 func (c *puckProbeClient) write(message any) error {
@@ -240,10 +359,12 @@ func (c *puckProbeClient) call(ctx context.Context, method string, params any, d
 		if msg.Error != nil {
 			return puckProbeRPCError(msg.Error.Code, msg.Error.Message)
 		}
-		if len(msg.Result) == 0 || string(msg.Result) == "null" {
-			return ErrPuckProbeProtocol
+		// thread/resume does not decode result. An empty or null result is a
+		// successful handshake, not a protocol incompatibility.
+		if dest == nil {
+			return nil
 		}
-		if dest != nil && json.Unmarshal(msg.Result, dest) != nil {
+		if len(msg.Result) == 0 || string(msg.Result) == "null" || json.Unmarshal(msg.Result, dest) != nil {
 			return ErrPuckProbeProtocol
 		}
 		return nil
