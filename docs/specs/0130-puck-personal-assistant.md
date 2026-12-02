@@ -309,7 +309,7 @@ flowchart LR
 5. 执行 thread：`thread/start` 的 on-request + workspace-write 生效（cwd 内写成功、cwd 外被沙箱拒绝，模型未请求提权）；Desktop 26.930.51102／Codex 0.160.0 的 follower 显式 policy fixture 创建与 seed 通过，但 follower probe 返回 `IPC protocol incompatible`，未取得 `latestThreadSettings` 兼容读回，结论为 **unverified**。P0 按 §4.4 第 4 条／B10 fail closed，不自动派发。
 6. 时延（热进程，trivial turn）：首个 delta 2543／2352／1545 ms，完成 2674／2928／1750 ms；含一次动态工具调用的 turn 约 12 s。
 
-2026-11-11 在工作 Mac 上对 Desktop `26.1103.60933`／Codex CLI `0.167.0-alpha.3.2`（IPC profile `unverified`）补做生产 brain 路径隔离写探针，详见 `docs/testing/0130-probe-results.md` 同日条目。该精确组合与 Desktop `26.930.51102`／CLI `0.160.0` 一样允许承载 Puck brain；比较是完整版本字符串相等。相邻 Desktop build、相邻 CLI（例如 `0.167.0-alpha.3.1`）与 `unsupported` profile 仍关闭 brain。该探针不放宽 execution settings 或任务写门禁，Q23 follower 路径仍为 unverified。
+2026-11-11 在工作 Mac 上对 Desktop `26.1103.60933`／Codex CLI `0.167.0-alpha.3.2`（IPC profile `unverified`）补做生产 brain 路径隔离写探针，详见 `docs/testing/0130-probe-results.md` 同日条目。该精确组合与 Desktop `26.930.51102`／CLI `0.160.0` 一样允许承载 Puck brain；比较是完整版本字符串相等。这两条已知组合继续立即允许。尚未记录的更高版本不再靠追加精确版本对，改由 [0153](0153-puck-brain-startup-protocol-probe.md) 的隔离启动探针决定；`unsupported` profile 仍关闭 brain。该探针不放宽 execution settings 或任务写门禁，Q23 follower 路径仍为 unverified。
 
 #### 4.2.1 一条对话消息的时序
 
