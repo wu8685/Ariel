@@ -245,9 +245,14 @@ func main() {
 		if profileStatus == probe.IPCProfileUnverified {
 			log.Printf("compatibility warning: Desktop %s / Codex %s is above the minimum profile and has not been verified version-by-version; incompatible IPC operations will fail", desktopVersion, cliVersion)
 		}
-		if cfg.puckBrain && !puckBrainAllowed(profileStatus, desktopVersion, cliVersion) {
-			cfg.puckBrain = false
-			log.Print("Puck brain disabled: this Codex/Desktop version has not passed the isolated Puck compatibility gate")
+		if cfg.puckBrain {
+			decision := applyPuckBrainGate(ctx, profileStatus, desktopVersion, cliVersion, resolvedBinary)
+			if !decision.Allowed {
+				cfg.puckBrain = false
+			}
+			if decision.Log != "" {
+				log.Print(decision.Log)
+			}
 		}
 		taskExecutionCheck = taskExecutionCheckForProfile(cfg.tasksEnabled, cfg.tasksManagerOnly, profileStatus)
 		if taskExecutionCheck != nil {
