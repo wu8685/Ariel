@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/wu8685/Ariel/internal/codex/appserver"
 	"github.com/wu8685/Ariel/internal/codex/desktopipc"
 	"github.com/wu8685/Ariel/internal/desktopagent"
 	"github.com/wu8685/Ariel/internal/filecontext"
@@ -218,53 +219,6 @@ func main() {
 			log.Fatal(err)
 		}
 	}
-	var binary string
-	var taskExecutionCheck func(context.Context, string, string) error
-	if !cfg.tasksManagerOnly {
-		desktopVersion, err := probe.DesktopVersion(ctx, cfg.appPath)
-		if err != nil {
-			log.Fatal("Desktop version unavailable")
-		}
-		selectedBinary, cliVersion, err := probe.SelectBinary(os.Getenv("ARIEL_CODEX_BINARY"), probe.BundledBinary(cfg.appPath), func(p string) (string, error) { return probe.BinaryVersion(ctx, p) })
-		if err != nil {
-			log.Fatal(err)
-		}
-		resolvedBinary, err := filepath.EvalSymlinks(selectedBinary)
-		if err != nil {
-			log.Fatal("selected Codex binary unavailable")
-		}
-		resolvedBinary, err = filepath.Abs(resolvedBinary)
-		if err != nil {
-			log.Fatal("selected Codex binary path unavailable")
-		}
-		log.Printf("Codex binary selected: path=%s version=%s", resolvedBinary, cliVersion)
-		profileStatus, err := probe.CheckIPCProfile(desktopVersion, cliVersion)
-		if err != nil {
-			log.Fatal(err)
-		}
-		if profileStatus == probe.IPCProfileUnverified {
-			log.Printf("compatibility warning: Desktop %s / Codex %s is above the minimum profile and has not been verified version-by-version; incompatible IPC operations will fail", desktopVersion, cliVersion)
-		}
-		if cfg.puckBrain {
-			decision := applyPuckBrainGate(ctx, profileStatus, desktopVersion, cliVersion, resolvedBinary)
-			if !decision.Allowed {
-				cfg.puckBrain = false
-			}
-			if decision.Log != "" {
-				log.Print(decision.Log)
-			}
-		}
-		taskExecutionCheck = taskExecutionCheckForProfile(cfg.tasksEnabled, cfg.tasksManagerOnly, profileStatus)
-		if taskExecutionCheck != nil {
-			log.Print("task writes disabled: native compatibility is unverified; management and read-only recovery remain available")
-		}
-		binary = resolvedBinary
-		if !desktopipc.SettingsProfileSupported(desktopVersion, cliVersion) {
-			*disableExecutionSettings = true
-			log.Print("execution settings disabled: this native version has not passed the isolated settings compatibility gate")
-		}
-	}
-	backoff := newReconnectBackoff()
 	readyFile := os.Getenv("ARIEL_READY_FILE")
 	if readyFile != "" {
 		_ = os.Remove(readyFile)
@@ -281,17 +235,78 @@ func main() {
 		}
 	}
 	defer clearReady()
+	base := desktopagent.Config{
+		URL: cfg.url, Token: cfg.token, DeviceID: cfg.deviceID, DeviceName: cfg.deviceName, Socket: cfg.socket,
+		FileContextEnabled: cfg.chillingEnabled, WorkspaceBrowserEnabled: *workspaceBrowser, DocumentAssetsEnabled: *documentAssets,
+		TasksEnabled: cfg.tasksEnabled, TasksManagerOnly: cfg.tasksManagerOnly, TaskEndpoint: cfg.taskEndpoint, TaskBackend: taskBackend,
+		TaskAllowedRoots: cfg.taskRoots, TaskAllowedManagers: cfg.taskManagers, CachePrewarmRecent: true, OnNotReady: clearReady, PuckRoot: cfg.puckRoot,
+	}
+	base.OnReady = markReady
+	if cfg.tasksManagerOnly {
+		runDesktopUntilSignal(ctx, base)
+		return
+	}
+	explicitBinary := os.Getenv("ARIEL_CODEX_BINARY")
+	forceDisableSettings := *disableExecutionSettings
+	turns := &desktopagent.BrainTurns{}
+	base.BrainTurns = turns
+	reader := &installedDesktopReader{}
+	err = superviseDesktop(ctx, supervisorConfig{
+		Options:   sessionOptions{TasksEnabled: cfg.tasksEnabled, TasksManagerOnly: cfg.tasksManagerOnly, ForceDisableSettings: forceDisableSettings},
+		BrainBusy: turns.Busy,
+		Observe: func(ctx context.Context) desktopObservation {
+			return reader.Observe(ctx, cfg.appPath, explicitBinary, cfg.socket)
+		},
+		Admit: func(ctx context.Context, view desktopObservation) brainVerdict {
+			return admitDesktopBrain(ctx, cfg.puckBrain, view, openPuckBrainProtocolCache(), appserver.ProbePuckBrainProtocol)
+		},
+		Run: func(ctx context.Context, session desktopSession) error {
+			log.Printf("Codex binary selected: path=%s version=%s desktop=%s", session.Binary, session.CLI, session.Desktop)
+			if session.BlockTaskWrites {
+				log.Print("task writes disabled: native compatibility is unverified; management and read-only recovery remain available")
+			}
+			if !desktopipc.SettingsProfileSupported(session.Desktop, session.CLI) {
+				log.Print("execution settings disabled: this native version has not passed the isolated settings compatibility gate")
+			}
+			runCfg := base
+			runCfg.Binary = session.Binary
+			runCfg.PuckBrain = session.Brain
+			runCfg.DisableExecutionSettings = session.DisableExecutionSettings
+			if session.BlockTaskWrites {
+				runCfg.TaskExecutionCheck = func(context.Context, string, string) error {
+					return errors.New("NATIVE_COMPATIBILITY_UNVERIFIED")
+				}
+			}
+			err := desktopagent.Run(ctx, runCfg)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			log.Printf("Desktop Agent disconnected: %v; reconnecting", err)
+			return err
+		},
+	})
+	if err != nil && ctx.Err() == nil {
+		log.Fatal(err)
+	}
+}
+
+func runDesktopUntilSignal(ctx context.Context, cfg desktopagent.Config) {
+	backoff := newReconnectBackoff()
+	onReady := cfg.OnReady
 	for ctx.Err() == nil {
-		onReady := func() error {
-			if err := markReady(); err != nil {
-				return err
+		attempt := cfg
+		attempt.OnReady = func() error {
+			if onReady != nil {
+				if err := onReady(); err != nil {
+					return err
+				}
 			}
 			backoff.connected()
 			return nil
 		}
-		err := desktopagent.Run(ctx, desktopagent.Config{DisableExecutionSettings: *disableExecutionSettings, URL: cfg.url, Token: cfg.token, DeviceID: cfg.deviceID, DeviceName: cfg.deviceName, Binary: binary, Socket: cfg.socket, FileContextEnabled: cfg.chillingEnabled, WorkspaceBrowserEnabled: *workspaceBrowser, DocumentAssetsEnabled: *documentAssets, TasksEnabled: cfg.tasksEnabled, TasksManagerOnly: cfg.tasksManagerOnly, TaskEndpoint: cfg.taskEndpoint, TaskBackend: taskBackend, TaskAllowedRoots: cfg.taskRoots, TaskAllowedManagers: cfg.taskManagers, TaskExecutionCheck: taskExecutionCheck, CachePrewarmRecent: true, OnReady: onReady, OnNotReady: clearReady, PuckBrain: cfg.puckBrain, PuckRoot: cfg.puckRoot})
+		err := desktopagent.Run(ctx, attempt)
 		if ctx.Err() != nil {
-			break
+			return
 		}
 		log.Printf("Desktop Agent disconnected: %v; reconnecting", err)
 		wait := backoff.nextDelay(rand.Float64())

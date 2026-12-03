@@ -62,4 +62,4 @@ P2 与 #116 所基于的 0152 Agent 有三处相关差异，本规格只说明�
 4. IPC 不可用与超时不写入缓存，下一次判定会再次调用探针，并且超时路径在预算内返回。预算是 8 秒。
 5. 假 Codex 二进制不需要实现 `thread/resume`。记录到的请求序列只有 `initialize`、`initialized`、`thread/start`。stdout banner 与不解码结果时的空／null `result` 仍算成功；`thread/start` 的 null `result` 仍是协议错误。`no rollout found` 不是协议不兼容。生产 Codex 路径、`ipc.sock` 和 Desktop pipe 不会出现在探针环境里。
 6. 探针成功不改变 `SettingsProfileSupported`，也不去掉 `NATIVE_COMPATIBILITY_UNVERIFIED` 任务写门禁。
-7. 现场对生产二进制的探针、`thread/resume`、模型 turn 与工具集 15 不在本规格的自动测试范围内。运行中的版本变化与 Desktop 未启动时的重新接入见后续规格，不在本规格把一次性启动判定改成轮询。
+7. 现场对生产二进制的探针、`thread/resume`、模型 turn 与工具集 15 不在本规格的自动测试范围内。运行中的版本变化与 Desktop 未启动时的重新接入见 [0154](0154-desktop-headless-launch-and-version-reattach.md)。本规格的单次判定规则不变。

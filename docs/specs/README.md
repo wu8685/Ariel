@@ -148,6 +148,7 @@
 | 0152 | [Puck 群聊多 Bot 接力](0152-puck-group-relay.md) | Approved（2026-11-28 Walk 批准；P1 含 §8 链预算，P2 为 0138 仓库动作授权） | 群里 @ 唤醒走队列、只有大脑发言、复用 start_task／watch／handoff 接力；链预算与 0138 仓库动作授权；大脑仍用 Codex，Claude Code 只接执行层 |
 | 0152-P2 | [Puck 仓库动作授权规则（P2 详细设计）](0152-p2-repo-action-rules.md) | Implemented（2026-11-29 #102 合并；部署见后续） | 合并与打 tag 的 Bot＋动作＋仓库规则；Full Access 不跳过；批准结果唤醒大脑；执行层守卫；schema 15／工具集 15 |
 | 0153 | [Puck brain 启动协议探针](0153-puck-brain-startup-protocol-probe.md) | Implemented（2026-12-03 迁入 P2；现场二进制探针待 QA） | 已知精确组合仍立即允许；未列入白名单的组合（含 0.171 alpha）在隔离 CODEX_HOME 中做 8 秒 initialize／thread/start 探针。只缓存明确协议错误；`no rollout found`、IPC 不可用与超时不缓存。不放宽 settings 与任务写门禁，不申报工具集 15 |
+| 0154 | [Desktop 无头启动与版本对重新接入](0154-desktop-headless-launch-and-version-reattach.md) | Implemented（2026-12-03；不部署） | launchd 只运行 Agent，不用 `open -gja` 拉起 GUI。Desktop 未启动或版本对变化时，同一进程重新做 0153 判定并重新接入。不改 Magpie，不关自动更新 |
 
 ## 设计基线
 
