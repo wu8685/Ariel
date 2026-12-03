@@ -102,3 +102,5 @@ Codex 文件能力现已内置于 Ariel Desktop Agent，不需要安装或运行
 若失败为 `HISTORY_TOO_LARGE`／`projected output exceeds 67108864`，说明 projected frame 在进入历史回收前已超限；0129 不解决这一层，也不会自动循环重传。请区分记录文件、wire frame、队列积压和回收后状态的字节数，不应仅更新 Relay 或反复重新登录来处理 Agent 接收侧问题。
 
 `ariel.sh` 本身不安装 launchd 服务；仅用脚本启动时，Mac 重启后需再次执行 `up`。已由 launchd 托管的 Agent 应通过对应服务更新，不能混用脚本接管。脚本也不自动部署公网 TLS 或外部 Relay。
+
+支持的 launchd 单元只运行 Desktop Agent 可执行文件，见 `deploy/macos/chat.kan.ariel.desktop-agent.plist`（把占位符换成实际二进制；不要把口令写进仓库）。单元里不要用 `open -gja`、`open -a` 或 AppleScript 去打开 ChatGPT／Codex Desktop，否则会把 GUI 叫到前台。Agent 不会为了就绪去启动 Desktop。Desktop 没开时进程保持运行；用户自己打开 Desktop 后，Agent 发现 IPC 会自行接上。Desktop 自动更新换了版本对之后，同一个 Agent 进程会重新做兼容判定并换上新的二进制，不需要为了这个目的再重启 Agent。Ariel 不修改 Desktop 的自动更新设置。细节见 [0154](../specs/0154-desktop-headless-launch-and-version-reattach.md)。
