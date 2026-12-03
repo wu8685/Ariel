@@ -16,7 +16,10 @@ const (
 	desktopObserveInterval  = 5 * time.Second
 	desktopProbeRetry       = 30 * time.Second
 	desktopIPCDownThreshold = 3
+	defaultBrainTurnWait    = 10 * time.Minute
 )
+
+const brainTurnWaitExpired = "warning: brain turn still in progress after the wait; switching the Desktop session"
 
 type desktopObservation struct {
 	Desktop, CLI, Binary string
@@ -63,11 +66,18 @@ type desktopReaders struct {
 	Select         func(explicit, bundled string) (string, string, error)
 	IPC            func(context.Context, string) bool
 	Stat           func(string) (time.Time, bool)
+	Link           func(string) (mod time.Time, target string, ok bool)
 }
 
 type desktopVersionCache struct {
-	valid              bool
-	plist, binaryMod   time.Time
+	valid bool
+	plist time.Time
+	// binaryMod is the resolved file. linkMod and linkTarget describe the
+	// explicit path when it is configured, including a symlink that has not
+	// been followed yet.
+	binaryMod, linkMod time.Time
+	linkTarget         string
+	trackLink          bool
 	desktop, cli, path string
 }
 
@@ -81,6 +91,37 @@ type supervisorConfig struct {
 	Now                  func() time.Time
 	Log                  func(string)
 	BrainBusy            func() bool
+	BrainTurnWait        time.Duration
+}
+
+type brainTurnHold struct {
+	on    bool
+	since time.Time
+}
+
+func (h *brainTurnHold) waiting(cfg supervisorConfig, live *liveSession, now time.Time) (bool, bool) {
+	if live == nil || live.finished() || cfg.BrainBusy == nil || !cfg.BrainBusy() {
+		h.on = false
+		return false, false
+	}
+	limit := cfg.BrainTurnWait
+	if limit <= 0 {
+		limit = defaultBrainTurnWait
+	}
+	if !h.on {
+		h.on = true
+		h.since = now
+	}
+	if now.Before(h.since.Add(limit)) {
+		return true, false
+	}
+	h.on = false
+	if cfg.Log != nil {
+		cfg.Log(brainTurnWaitExpired)
+	} else {
+		log.Print(brainTurnWaitExpired)
+	}
+	return false, true
 }
 
 type ipcState struct {
@@ -195,6 +236,7 @@ func (r *installedDesktopReader) Observe(ctx context.Context, app, explicit, soc
 		},
 		IPC:  desktopIPCReady,
 		Stat: fileModTime,
+		Link: fileLinkIdentity,
 	}, &r.cache)
 }
 
@@ -206,24 +248,35 @@ func fileModTime(path string) (time.Time, bool) {
 	return info.ModTime(), true
 }
 
+func fileLinkIdentity(path string) (time.Time, string, bool) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return time.Time{}, "", false
+	}
+	target, err := os.Readlink(path)
+	if err != nil {
+		return info.ModTime(), "", true
+	}
+	return info.ModTime(), target, true
+}
+
 func readCachedDesktopObservation(ctx context.Context, app, explicit, socket string, readers desktopReaders, cache *desktopVersionCache) desktopObservation {
 	if readers.Stat == nil || cache == nil {
 		return readDesktopObservation(ctx, app, explicit, socket, readers)
 	}
 	plistMod, plistOK := readers.Stat(filepath.Join(app, "Contents", "Info.plist"))
+	if explicit != "" && readers.Link != nil {
+		return readCachedExplicitBinary(ctx, app, explicit, socket, readers, cache, plistMod, plistOK)
+	}
 	candidate := explicit
-	if cache.valid {
+	if cache.valid && !cache.trackLink {
 		candidate = cache.path
 	} else if candidate == "" {
 		candidate = probe.BundledBinary(app)
 	}
 	binaryMod, binaryOK := readers.Stat(candidate)
-	if cache.valid && plistOK && binaryOK && cache.plist.Equal(plistMod) && cache.binaryMod.Equal(binaryMod) {
-		ipc := false
-		if readers.IPC != nil {
-			ipc = readers.IPC(ctx, socket)
-		}
-		return desktopObservation{Desktop: cache.desktop, CLI: cache.cli, Binary: cache.path, IPCUp: ipc}
+	if cache.valid && !cache.trackLink && plistOK && binaryOK && cache.plist.Equal(plistMod) && cache.binaryMod.Equal(binaryMod) {
+		return cachedDesktopObservation(ctx, socket, readers, cache)
 	}
 	obs := readDesktopObservation(ctx, app, explicit, socket, readers)
 	if obs.Unavailable {
@@ -232,11 +285,42 @@ func readCachedDesktopObservation(ctx context.Context, app, explicit, socket str
 	resolvedMod, resolvedOK := readers.Stat(obs.Binary)
 	cache.plist = plistMod
 	cache.binaryMod = resolvedMod
+	cache.trackLink = false
 	cache.desktop = obs.Desktop
 	cache.cli = obs.CLI
 	cache.path = obs.Binary
 	cache.valid = plistOK && resolvedOK
 	return obs
+}
+
+func readCachedExplicitBinary(ctx context.Context, app, explicit, socket string, readers desktopReaders, cache *desktopVersionCache, plistMod time.Time, plistOK bool) desktopObservation {
+	linkMod, linkTarget, linkOK := readers.Link(explicit)
+	resolvedMod, resolvedOK := readers.Stat(explicit)
+	if cache.valid && cache.trackLink && plistOK && linkOK && resolvedOK && cache.plist.Equal(plistMod) && cache.linkMod.Equal(linkMod) && cache.linkTarget == linkTarget && cache.binaryMod.Equal(resolvedMod) {
+		return cachedDesktopObservation(ctx, socket, readers, cache)
+	}
+	obs := readDesktopObservation(ctx, app, explicit, socket, readers)
+	if obs.Unavailable {
+		return obs
+	}
+	cache.plist = plistMod
+	cache.linkMod = linkMod
+	cache.linkTarget = linkTarget
+	cache.binaryMod = resolvedMod
+	cache.trackLink = true
+	cache.desktop = obs.Desktop
+	cache.cli = obs.CLI
+	cache.path = obs.Binary
+	cache.valid = plistOK && linkOK && resolvedOK
+	return obs
+}
+
+func cachedDesktopObservation(ctx context.Context, socket string, readers desktopReaders, cache *desktopVersionCache) desktopObservation {
+	ipc := false
+	if readers.IPC != nil {
+		ipc = readers.IPC(ctx, socket)
+	}
+	return desktopObservation{Desktop: cache.desktop, CLI: cache.cli, Binary: cache.path, IPCUp: ipc}
 }
 
 func desktopIPCReady(ctx context.Context, socket string) bool {
@@ -304,15 +388,16 @@ func superviseDesktop(ctx context.Context, cfg supervisorConfig) error {
 	var nextProbe time.Time
 	var lastLog string
 	var ipc ipcState
+	var turnHold brainTurnHold
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		now := cfg.Now()
 		view := cfg.Observe(ctx)
 		if observationReady(view) {
 			view.IPCUp = ipc.effective(view.IPCUp)
 			pair := strings.TrimPrefix(view.Desktop, "v") + "\x00" + strings.TrimPrefix(view.CLI, "v")
-			now := cfg.Now()
 			if !haveVerdict || pair != lastPair || (verdict.Retry && !now.Before(nextProbe)) {
 				verdict = cfg.Admit(ctx, view)
 				haveVerdict = true
@@ -328,7 +413,7 @@ func superviseDesktop(ctx context.Context, cfg supervisorConfig) error {
 		}
 		kind, next, fatal := planDesktopSession(view, verdict, cfg.Options)
 		if fatal != nil {
-			if holdForBrainTurn(cfg, live) {
+			if waiting, _ := turnHold.waiting(cfg, live, now); waiting {
 				if err := cfg.Sleep(ctx, cfg.Interval); err != nil {
 					return err
 				}
@@ -338,7 +423,7 @@ func superviseDesktop(ctx context.Context, cfg supervisorConfig) error {
 		}
 		switch kind {
 		case planIdle:
-			if holdForBrainTurn(cfg, live) {
+			if waiting, _ := turnHold.waiting(cfg, live, now); waiting {
 				break
 			}
 			stop()
@@ -353,9 +438,10 @@ func superviseDesktop(ctx context.Context, cfg supervisorConfig) error {
 			}
 		case planRun:
 			if live != nil && !live.finished() && live.session == next {
+				turnHold = brainTurnHold{}
 				break
 			}
-			if holdForBrainTurn(cfg, live) {
+			if waiting, _ := turnHold.waiting(cfg, live, now); waiting {
 				break
 			}
 			restartSame := live != nil && live.finished() && live.session == next
@@ -373,13 +459,6 @@ func superviseDesktop(ctx context.Context, cfg supervisorConfig) error {
 			return err
 		}
 	}
-}
-
-func holdForBrainTurn(cfg supervisorConfig, live *liveSession) bool {
-	if live == nil || live.finished() || cfg.BrainBusy == nil {
-		return false
-	}
-	return cfg.BrainBusy()
 }
 
 func startDesktopSession(ctx context.Context, cfg supervisorConfig, session desktopSession) *liveSession {
