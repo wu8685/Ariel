@@ -113,6 +113,31 @@ func TestBrainHostCreatesPrivateWorkspaceAndPolicyBoundThread(t *testing.T) {
 	}
 }
 
+func TestBrainTurnGateTracksStartAndCompletion(t *testing.T) {
+	process := newFakeBrainProcess()
+	turns := &BrainTurns{}
+	host := NewBrainHost(BrainHostConfig{
+		Enabled: true, Binary: "/fixture/codex", Root: filepath.Join(t.TempDir(), "puck"), Turns: turns,
+		Start: func(context.Context, string, string) (brainProcess, error) { return process, nil },
+	})
+	defer host.Close()
+	threadID, err := host.Ensure(context.Background(), BrainEnsure{AssistantID: "assistant-a", Name: "Helper", DeveloperInstructions: "guard", ToolsetVersion: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := host.Turn(context.Background(), threadID, "client-message-a", "hello", nil, "", ""); err != nil || !turns.Busy() {
+		t.Fatalf("busy=%v err=%v", turns.Busy(), err)
+	}
+	process.incoming <- brainFrame{Method: "turn/completed", Params: json.RawMessage(`{"threadId":"brain-thread","turn":{"id":"brain-turn","status":"completed"}}`)}
+	deadline := time.Now().Add(time.Second)
+	for turns.Busy() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if turns.Busy() {
+		t.Fatal("completed brain turn stayed in progress")
+	}
+}
+
 func TestBrainHostPublishesCanonicalMutationToolSchemas(t *testing.T) {
 	tools := puckDynamicTools(toolcontract.Version)
 	byName := map[string]map[string]any{}

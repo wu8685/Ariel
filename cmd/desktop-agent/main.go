@@ -248,10 +248,14 @@ func main() {
 	}
 	explicitBinary := os.Getenv("ARIEL_CODEX_BINARY")
 	forceDisableSettings := *disableExecutionSettings
+	turns := &desktopagent.BrainTurns{}
+	base.BrainTurns = turns
+	reader := &installedDesktopReader{}
 	err = superviseDesktop(ctx, supervisorConfig{
-		Options: sessionOptions{TasksEnabled: cfg.tasksEnabled, TasksManagerOnly: cfg.tasksManagerOnly, ForceDisableSettings: forceDisableSettings},
+		Options:   sessionOptions{TasksEnabled: cfg.tasksEnabled, TasksManagerOnly: cfg.tasksManagerOnly, ForceDisableSettings: forceDisableSettings},
+		BrainBusy: turns.Busy,
 		Observe: func(ctx context.Context) desktopObservation {
-			return observeInstalledDesktop(ctx, cfg.appPath, explicitBinary, cfg.socket)
+			return reader.Observe(ctx, cfg.appPath, explicitBinary, cfg.socket)
 		},
 		Admit: func(ctx context.Context, view desktopObservation) brainVerdict {
 			return admitDesktopBrain(ctx, cfg.puckBrain, view, openPuckBrainProtocolCache(), appserver.ProbePuckBrainProtocol)

@@ -5,7 +5,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -322,6 +325,207 @@ func TestDesktopObservationTreatsAMissingBundleAsUnavailable(t *testing.T) {
 	resolved, err := filepath.Abs(binary)
 	if err != nil || got.Unavailable || got.IPCUp || got.Desktop != "26.1120.50957" || got.CLI != "0.171.0-alpha.13.2" || got.Binary != resolved {
 		t.Fatalf("observation=%+v resolved=%s err=%v", got, resolved, err)
+	}
+}
+
+func TestQAOneIPCBlip(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ipc := []bool{true, true, false, true, true, true}
+	var tick, starts int32
+	err := superviseDesktop(ctx, supervisorConfig{
+		Interval: time.Millisecond,
+		Observe: func(context.Context) desktopObservation {
+			i := atomic.AddInt32(&tick, 1) - 1
+			if int(i) >= len(ipc) {
+				cancel()
+				return desktopObservation{Desktop: "26.1120.50957", CLI: "0.171.0-alpha.13.2", Binary: "/x/codex", IPCUp: true}
+			}
+			return desktopObservation{Desktop: "26.1120.50957", CLI: "0.171.0-alpha.13.2", Binary: "/x/codex", IPCUp: ipc[i]}
+		},
+		Admit: func(context.Context, desktopObservation) brainVerdict { return brainVerdict{Allowed: true} },
+		Run: func(ctx context.Context, s desktopSession) error {
+			atomic.AddInt32(&starts, 1)
+			<-ctx.Done()
+			return ctx.Err()
+		},
+		Sleep: func(ctx context.Context, d time.Duration) error { return ctx.Err() },
+	})
+	_ = err
+	if starts != 1 {
+		t.Fatalf("single IPC blip caused %d session starts", starts)
+	}
+}
+
+func TestIPCDowngradeWaitsForConsecutiveMisses(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	seq := []bool{true}
+	for i := 0; i < desktopIPCDownThreshold; i++ {
+		seq = append(seq, false)
+	}
+	var tick, starts int32
+	err := superviseDesktop(ctx, supervisorConfig{
+		Interval: time.Millisecond,
+		Observe: func(context.Context) desktopObservation {
+			i := int(atomic.AddInt32(&tick, 1) - 1)
+			up := false
+			if i < len(seq) {
+				up = seq[i]
+			} else {
+				cancel()
+			}
+			return desktopObservation{Desktop: "26.1120.50957", CLI: "0.171.0-alpha.13.2", Binary: "/x/codex", IPCUp: up}
+		},
+		Admit: func(context.Context, desktopObservation) brainVerdict { return brainVerdict{Allowed: true} },
+		Run: func(ctx context.Context, s desktopSession) error {
+			atomic.AddInt32(&starts, 1)
+			<-ctx.Done()
+			return ctx.Err()
+		},
+		Sleep: func(ctx context.Context, _ time.Duration) error { return ctx.Err() },
+	})
+	if !errors.Is(err, context.Canceled) || starts != 2 {
+		t.Fatalf("err=%v starts=%d observations=%d", err, starts, tick)
+	}
+}
+
+func TestSessionSwitchWaitsForTheBrainTurn(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	var mu sync.Mutex
+	view := desktopObservation{Desktop: "26.930.51102", CLI: "0.160.0", Binary: "codex-old", IPCUp: true}
+	busy := false
+	var runs []string
+	started := make(chan struct{}, 4)
+	phase := 0
+	err := superviseDesktop(ctx, supervisorConfig{
+		Interval:   time.Hour,
+		ProbeRetry: time.Hour,
+		Now:        time.Now,
+		BrainBusy: func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return busy
+		},
+		Observe: func(context.Context) desktopObservation {
+			mu.Lock()
+			defer mu.Unlock()
+			return view
+		},
+		Admit: func(ctx context.Context, view desktopObservation) brainVerdict {
+			profile, profileErr := probe.CheckIPCProfile(view.Desktop, view.CLI)
+			if profileErr != nil {
+				t.Fatal(profileErr)
+			}
+			return verdictFromDecision(admitPuckBrain(ctx, profile, view.Desktop, view.CLI, view.Binary, nil, func(context.Context, string) error {
+				return nil
+			}, time.Second))
+		},
+		Run: func(ctx context.Context, session desktopSession) error {
+			mu.Lock()
+			runs = append(runs, session.Binary)
+			mu.Unlock()
+			started <- struct{}{}
+			<-ctx.Done()
+			return ctx.Err()
+		},
+		Sleep: func(ctx context.Context, _ time.Duration) error {
+			mu.Lock()
+			step := phase
+			phase++
+			mu.Unlock()
+			switch step {
+			case 0:
+				select {
+				case <-started:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				mu.Lock()
+				busy = true
+				view = desktopObservation{Desktop: "26.1120.50957", CLI: "0.171.0-alpha.13.2", Binary: "codex-new", IPCUp: true}
+				mu.Unlock()
+				return nil
+			case 1:
+				deadline := time.Now().Add(50 * time.Millisecond)
+				for time.Now().Before(deadline) {
+					mu.Lock()
+					n := len(runs)
+					mu.Unlock()
+					if n != 1 {
+						t.Fatalf("switched during a brain turn: %v", runs)
+					}
+					runtime.Gosched()
+				}
+				mu.Lock()
+				busy = false
+				mu.Unlock()
+				return nil
+			default:
+				select {
+				case <-started:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				if len(runs) != 2 || runs[1] != "codex-new" {
+					t.Fatalf("turn end did not switch: %v", runs)
+				}
+				cancel()
+				return ctx.Err()
+			}
+		},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("supervisor exited on its own: %v", err)
+	}
+}
+
+func TestDesktopVersionRereadFollowsMtime(t *testing.T) {
+	plist := time.Unix(10, 0)
+	binary := time.Unix(20, 0)
+	var versionReads, ipcReads int
+	bin := filepath.Join(t.TempDir(), "codex")
+	if err := os.WriteFile(bin, []byte("x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	readers := desktopReaders{
+		DesktopVersion: func(context.Context, string) (string, error) {
+			versionReads++
+			return "26.1120.50957", nil
+		},
+		Select: func(string, string) (string, string, error) {
+			versionReads++
+			return bin, "0.171.0-alpha.13.2", nil
+		},
+		IPC: func(context.Context, string) bool {
+			ipcReads++
+			return true
+		},
+		Stat: func(path string) (time.Time, bool) {
+			if strings.HasSuffix(path, "Info.plist") {
+				return plist, true
+			}
+			return binary, true
+		},
+	}
+	var cache desktopVersionCache
+	first := readCachedDesktopObservation(context.Background(), "ChatGPT.app", "", "ipc.sock", readers, &cache)
+	second := readCachedDesktopObservation(context.Background(), "ChatGPT.app", "", "ipc.sock", readers, &cache)
+	if first.Unavailable || second.CLI != first.CLI || versionReads != 2 || ipcReads != 2 {
+		t.Fatalf("unchanged mtime re-read versions: reads=%d ipc=%d first=%+v second=%+v", versionReads, ipcReads, first, second)
+	}
+	plist = plist.Add(time.Second)
+	third := readCachedDesktopObservation(context.Background(), "ChatGPT.app", "", "ipc.sock", readers, &cache)
+	if third.CLI != "0.171.0-alpha.13.2" || versionReads != 4 || ipcReads != 3 {
+		t.Fatalf("plist mtime change did not re-read: reads=%d ipc=%d third=%+v", versionReads, ipcReads, third)
+	}
+	binary = binary.Add(time.Second)
+	fourth := readCachedDesktopObservation(context.Background(), "ChatGPT.app", "", "ipc.sock", readers, &cache)
+	if fourth.Binary == "" || versionReads != 6 {
+		t.Fatalf("binary mtime change did not re-read: reads=%d fourth=%+v", versionReads, fourth)
 	}
 }
 

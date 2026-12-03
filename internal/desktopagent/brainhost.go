@@ -45,6 +45,7 @@ type BrainHostConfig struct {
 	Emit           func(BrainHostEvent)
 	TurnStarted    func(string)
 	TurnObserved   func(string, string, string)
+	Turns          *BrainTurns
 }
 
 type BrainEnsure struct {
@@ -186,6 +187,21 @@ func puckDynamicTools(version int) []map[string]any {
 	return toolcontract.CodexWireTools(version)
 }
 
+func (h *BrainHost) trackTurnsLocked(delta int) {
+	if h == nil || h.cfg.Turns == nil || delta == 0 {
+		return
+	}
+	if delta > 0 {
+		for i := 0; i < delta; i++ {
+			h.cfg.Turns.Begin()
+		}
+		return
+	}
+	for i := 0; i < -delta; i++ {
+		h.cfg.Turns.End()
+	}
+}
+
 func (h *BrainHost) Turn(ctx context.Context, threadID, clientMessageID, text string, images []string, model, effort string) (string, error) {
 	startedAt := time.Now()
 	h.mu.Lock()
@@ -218,6 +234,7 @@ func (h *BrainHost) Turn(ctx context.Context, threadID, clientMessageID, text st
 	h.mu.Lock()
 	h.turnStarted[started.Turn.ID] = startedAt
 	h.turnThreads[started.Turn.ID] = threadID
+	h.trackTurnsLocked(1)
 	alive := h.process == process
 	select {
 	case <-process.Done():
@@ -227,6 +244,7 @@ func (h *BrainHost) Turn(ctx context.Context, threadID, clientMessageID, text st
 	if !alive {
 		delete(h.turnStarted, started.Turn.ID)
 		delete(h.turnThreads, started.Turn.ID)
+		h.trackTurnsLocked(-1)
 	}
 	h.mu.Unlock()
 	if !alive {
@@ -401,6 +419,7 @@ func (h *BrainHost) run(process brainProcess, exitCh <-chan brainProcessExitDiag
 				delete(h.pending, id)
 			}
 			h.turnStarted = map[string]time.Time{}
+			trackedTurns := len(h.turnThreads)
 			lost := make([]BrainHostEvent, 0, len(h.turnThreads))
 			for turnID, threadID := range h.turnThreads {
 				assistantID := h.threads[threadID]
@@ -410,6 +429,7 @@ func (h *BrainHost) run(process brainProcess, exitCh <-chan brainProcessExitDiag
 				lost = append(lost, BrainHostEvent{Kind: "puck.brain.status", AssistantID: assistantID, ThreadID: threadID, TurnID: turnID, Payload: map[string]any{"state": "degraded", "reason": "turn.lost", "turnId": turnID}})
 			}
 			h.turnThreads = map[string]string{}
+			h.trackTurnsLocked(-trackedTurns)
 			now := time.Now()
 			kept := h.failures[:0]
 			for _, at := range h.failures {
@@ -537,8 +557,12 @@ func (h *BrainHost) handleFrame(process brainProcess, frame brainFrame) {
 		failed := brainTurnCompletionFailed(frame.Params)
 		h.mu.Lock()
 		started, ok := h.turnStarted[identity.TurnID]
+		_, tracked := h.turnThreads[identity.TurnID]
 		delete(h.turnStarted, identity.TurnID)
 		delete(h.turnThreads, identity.TurnID)
+		if tracked {
+			h.trackTurnsLocked(-1)
+		}
 		h.mu.Unlock()
 		if ok {
 			attrs := []any{"durationMs", time.Since(started).Milliseconds(), "ok", !failed}
